@@ -10,7 +10,7 @@ import java.util.Objects;
 import club.heiqi.qz_architect.core.library.SharedContentAccess;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.SemanticValue;
-import club.heiqi.qz_architect.client.appearance.VanillaBlockAppearance;
+import club.heiqi.qz_architect.client.appearance.AppearanceSnapshots;
 
 /** 单后台线程消费；缓存按本体共享，有界且不保存实例变换或绘制条件。 */
 public final class PreviewPlanner {
@@ -19,7 +19,7 @@ public final class PreviewPlanner {
         @Override protected boolean removeEldestEntry(Map.Entry<CacheKey,PreviewPart> e) {return size()>2;}
     };
     public PreviewPart prepare(SharedContentAccess.Lease lease,PreviewPart.Key key) throws IOException {
-        CacheKey ck=new CacheKey(lease.cacheVersion(),key);
+        CacheKey ck=new CacheKey(lease.cacheVersion(),key,AppearanceSnapshots.revision());
         PreviewPart found=cache.get(ck); if(found!=null && lease.valid()) return found;
         PreviewPart result=lease.read(reader->{
             long x=key.x*PreviewPart.EDGE,y=key.y*PreviewPart.EDGE,z=key.z*PreviewPart.EDGE;
@@ -36,7 +36,7 @@ public final class PreviewPlanner {
                 PreviewPart.Key position=new PreviewPart.Key(cx,cy,cz);
                 // 邻域与实际格位使用同一主体解释，跨局部的床、箱子和楼梯才能正确连接。
                 try{
-                    SemanticValue visual=VanillaBlockAppearance.snapshot(local);
+                    SemanticValue visual=AppearanceSnapshots.snapshot(reader,cx,cy,cz,local);
                     if(visual!=null)appearanceData.put(position,visual);
                 }catch(IOException|RuntimeException error){
                     // 损坏的来源外观只影响本格，保留诊断，不丢掉其余有效预览。
@@ -50,6 +50,7 @@ public final class PreviewPlanner {
                     cells.add(new PreviewPart.Cell(cx,cy,cz,local));
                 }
             });
+            AppearanceNeighborhood.extend(reader,halo,appearanceData,appearanceProblems);
             List<PreviewPart.EntityMark> entities=new ArrayList<>();
             // 实体读取保留原有小区域与独立访问预算，绘制分区扩大不截断原先可显示的内容。
             boolean complete=true;
@@ -64,7 +65,7 @@ public final class PreviewPlanner {
         cache.put(ck,result);return result;
     }
     /** 来源外观只需身份与状态；原始 NBT 在 snapshot 提取后释放，库存等不进入共享预览缓存。 */
-    private static ContentRecord appearanceRecord(ContentRecord record){
+    static ContentRecord appearanceRecord(ContentRecord record){
         if(!"forge:block_source".equals(record.contract)||record.value.type!=SemanticValue.Type.PROPERTIES)return record;
         List<SemanticValue.Property> properties=new ArrayList<>();
         for(Map.Entry<String,SemanticValue> field:record.value.propertyValues().entrySet())
@@ -73,7 +74,7 @@ public final class PreviewPlanner {
     }
     /** 单次lease.read内解析当前实际格位；公共缓存仅保留局部主体，不复制完整组合模型。
      * 组合引用结构由正式reader校验，此处仍按精确类型匹配，不从角色反推选区外格位。 */
-    private static ContentRecord resolve(club.heiqi.qz_architect.core.storage.ContentReader reader,ContentRecord group,long x,long y,long z) throws IOException {
+    static ContentRecord resolve(club.heiqi.qz_architect.core.storage.ContentReader reader,ContentRecord group,long x,long y,long z) throws IOException {
         SemanticValue parts=group.value.propertyValues().get("parts");
         if(parts==null||parts.type!=SemanticValue.Type.LIST||parts.list().size()>64)
             throw new IOException("组合外观实际组成字段错误");
@@ -105,9 +106,9 @@ public final class PreviewPlanner {
     }
     public void clear() {cache.clear();}
     private static final class CacheKey {
-        final Object version;final PreviewPart.Key key;
-        CacheKey(Object version,PreviewPart.Key key){this.version=version;this.key=key;}
-        @Override public boolean equals(Object o){if(!(o instanceof CacheKey))return false;CacheKey k=(CacheKey)o;return version==k.version&&key.equals(k.key);}
-        @Override public int hashCode(){return Objects.hash(version,key);}
+        final Object version;final PreviewPart.Key key;final long appearanceRevision;
+        CacheKey(Object version,PreviewPart.Key key,long appearanceRevision){this.version=version;this.key=key;this.appearanceRevision=appearanceRevision;}
+        @Override public boolean equals(Object o){if(!(o instanceof CacheKey))return false;CacheKey k=(CacheKey)o;return version==k.version&&appearanceRevision==k.appearanceRevision&&key.equals(k.key);}
+        @Override public int hashCode(){return Objects.hash(version,key,appearanceRevision);}
     }
 }

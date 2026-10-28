@@ -26,6 +26,9 @@ public final class PreviewBackend {
         {1,0,1,1,1,1,0,1,1,0,0,1},
         {0,0,1,0,1,1,0,1,0,0,0,0},
         {1,0,0,1,1,0,1,1,1,1,0,1}};
+    public PreviewBackend(){
+        club.heiqi.qz_architect.client.appearance.MalisisDoorsAppearance.install(appearance);
+    }
     public Builder begin(PreviewPart part,PreviewSession session){return new Builder(part,session);}
     /** 客户端每 cell、占位格或合并矩形让出；单 cell 材质解析不可抢占，预算是协作式截止。 */
     public final class Builder {

@@ -66,7 +66,7 @@ public final class VanillaBlockAppearance {
         return output.build();
     }
     public boolean opaque(ContentRecord record){
-        BlockAccess.State state=state(record);
+        BlockAccess.State state=AppearanceStates.resolve(record);
         return state!=null&&state.block!=Blocks.air&&state.block.isOpaqueCube()&&state.block.renderAsNormalBlock();
     }
     static SemanticValue property(SemanticValue value,String key){return value!=null&&value.type==SemanticValue.Type.PROPERTIES?value.propertyValues().get(key):null;}

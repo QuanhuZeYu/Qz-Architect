@@ -20,13 +20,17 @@ final class BlockAccess implements IBlockAccess {
     private final Map<ContentRecord,State> resolved=new HashMap<>();
     private final PreviewPart.Key overrideKey;
     private final State override;
+    private NBTTagCompound overrideFields;
     BlockAccess(PreviewPart part,boolean terrain){this(part,terrain,null,null);}
     private BlockAccess(PreviewPart part,boolean terrain,PreviewPart.Key key,State state){this.part=part;this.terrain=terrain;overrideKey=key;override=state;}
     BlockAccess carried(ModelContext context,Block block,int metadata){return new BlockAccess(part,terrain,new PreviewPart.Key(context.getLocalX(),context.getLocalY(),context.getLocalZ()),new State(block,metadata));}
+    BlockAccess carried(ModelContext context,Block block,int metadata,NBTTagCompound fields){
+        BlockAccess copy=carried(context,block,metadata);copy.overrideFields=fields;return copy;
+    }
     State resolve(ContentRecord record){
         if(record==null)return null;
         if(resolved.containsKey(record))return resolved.get(record);
-        State state=VanillaBlockAppearance.state(record);resolved.put(record,state);return state;
+        State state=AppearanceStates.resolve(record);resolved.put(record,state);return state;
     }
     private State at(int x,int y,int z){
         PreviewPart.Key key=new PreviewPart.Key(x,y,z);
@@ -34,8 +38,10 @@ final class BlockAccess implements IBlockAccess {
         return resolve(part.neighbors.get(key));
     }
     NBTTagCompound fields(int x,int y,int z){
+        if(overrideFields!=null&&new PreviewPart.Key(x,y,z).equals(overrideKey))return overrideFields;
         SemanticValue value=part.appearanceData.get(new PreviewPart.Key(x,y,z));
         if(value==null)return null;
+        if(value.propertyValues().containsKey("raw"))return AppearanceSnapshots.nbt(value);
         NBTTagCompound fields=new NBTTagCompound();
         for(Map.Entry<String,SemanticValue> field:value.propertyValues().entrySet()){
             SemanticValue v=field.getValue();String key=field.getKey();

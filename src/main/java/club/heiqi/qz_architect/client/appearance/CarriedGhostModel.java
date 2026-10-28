@@ -8,6 +8,10 @@ final class CarriedGhostModel {
     private final VanillaBlockAppearance models;
     private final BlockAccess access;
     CarriedGhostModel(VanillaBlockAppearance models,BlockAccess access){this.models=models;this.access=access;}
+    boolean append(ModelContext context,AppearanceMesh.Builder output,Block block,int metadata,net.minecraft.nbt.NBTTagCompound fields){
+        if(block==null||block==Blocks.air||block==Blocks.piston_extension)return false;
+        return models.appendModel(context,output,access.carried(context,block,metadata,fields),block,metadata);
+    }
     boolean append(ModelContext context,AppearanceMesh.Builder output,Block block,int metadata){
         if(block==null||block==Blocks.air||block==Blocks.piston_extension)return false;
         return models.appendModel(context,output,access.carried(context,block,metadata),block,metadata);

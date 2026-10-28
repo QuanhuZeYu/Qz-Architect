@@ -95,6 +95,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         restores = new CreativeRestoreService(server, session, this::owner, constructionWorker, scheduler, snapshotBudget);
         materialDemands = new MaterialDemandService(temporary.resolve("material-demand"), materialWorker, this::post, () -> !closed);
         GregTechCaptureAdapter.register(adapter.registry());
+        club.heiqi.qz_architect.platform.forge.content.MalisisDoorsCaptureAdapter.register(adapter.registry());
         FMLCommonHandler.instance().bus().register(driver);
         metadataWorker.execute(() -> {
             try {

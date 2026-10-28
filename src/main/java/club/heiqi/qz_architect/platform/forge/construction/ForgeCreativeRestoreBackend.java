@@ -125,8 +125,13 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         if(!unit.read(point,reading.parts,deadline))return null;
         CellRead result=reading;reading=null;int[] p=result.worldPosition;long[] local=result.local;
         ForgeCreativeRestoreContent.Cell cell=ForgeCreativeRestoreContent.cell(reader,local[0],local[1],local[2],result.content,result.parts);
-        if(!facts.transform.isTranslation())cell=semantics.transform(reader,local[0],local[1],local[2],result.content,cell,facts.transform,workspaceLimit);
-        Block block=ForgeCreativeRestoreWorld.block(cell.identity);metadataStorage.require(cell.identity,cell.metadata);
+        // 注册对象已在宿主启动阶段完成装配；只读取实际 class 身份，不调用其动态渲染或世界方法。
+        Block block=ForgeCreativeRestoreWorld.block(cell.identity);String identity=cell.identity;
+        cell=new ForgeCreativeRestoreContent.Cell(cell.identity,cell.metadata,cell.tag,block.getClass().getName());
+        // 模组的绝对主格链接在纯平移时也必须按来源坐标重定位。
+        cell=semantics.transform(reader,local[0],local[1],local[2],result.content,cell,facts.transform,workspaceLimit);
+        if(!identity.equals(cell.identity))block=ForgeCreativeRestoreWorld.block(cell.identity);
+        metadataStorage.require(cell.identity,cell.metadata);
         if(cell.tag!=null){
             if(!block.hasTileEntity(cell.metadata))throw new IOException("原始TE资料与方块能力不符："+cell.identity);
             if(!cell.tag.hasKey("id",8))throw new IOException("原始TE缺少类型");

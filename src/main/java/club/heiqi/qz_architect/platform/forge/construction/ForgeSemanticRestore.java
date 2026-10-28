@@ -20,6 +20,7 @@ final class ForgeSemanticRestore {
     private final ContentRegistry<Capability> registry=new ContentRegistry<>("creative-restore:orientation");
     ForgeSemanticRestore(){
         for(String identity:VanillaSpatialContracts.identities().keySet())registry.register(identity,"qz:vanilla",null,this::vanilla);
+        MalisisDoorsRestore.install(registry);
     }
     ContentRegistry<Capability> registry(){return registry;}
     ForgeCreativeRestoreContent.Cell transform(BodyReader reader,long x,long y,long z,ContentRecord outer,
@@ -30,6 +31,7 @@ final class ForgeSemanticRestore {
     }
     private ForgeCreativeRestoreContent.Cell vanilla(BodyReader reader,long x,long y,long z,ContentRecord outer,
         ForgeCreativeRestoreContent.Cell source,SpatialTransform transform,long workspaceLimit)throws IOException{
+        if(transform.isTranslation())return source;
         Kind kind=VanillaSpatialContracts.kind(source.identity);
         if(kind==Kind.MOVING){ForgeCreativeRestoreContent.Cell moved=ForgeSpatialNbtRestore.transform(source,source.metadata,transform);return moved==null?source:moved;}
         int metadata=ForgeVanillaStateCodec.transformSpatial(source.identity,source.metadata,transform);if(metadata<0)return source;

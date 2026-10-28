@@ -99,15 +99,16 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
                 String name = (String) Block.blockRegistry.getNameForObject(block);
                 if (name == null) throw new IOException("方块没有注册身份：" + x + "," + y + "," + z);
                 ModContainer mod = Loader.instance().getIndexedModList().get(name.substring(0, name.indexOf(':')));
-                info = new String[] { name, mod == null ? "unknown" : mod.getVersion() }; identities.put(block, info);
+                info = new String[] { name, mod == null ? "unknown" : mod.getVersion(), block.getClass().getName() }; identities.put(block, info);
             }
-            String identity = info[0], version = info[1];
+            String identity = info[0], version = info[1], implementation = info[2];
             int metadata = section==null ? 0 : section.getExtBlockMetadata(x&15,y&15,z&15);
             // 世界入口保留待安装TE的宿主语义；普通方块不进入重复区块/TE查找。
             TileEntity tile = block.hasTileEntity(metadata) ? world.getTileEntity(x, y, z) : null;
             String machine = club.heiqi.qz_architect.platform.forge.content.GregTechCapture.basicMachineName(tile);
-            // 包含 Cell、列表/数组引用和字符串的保守计费；NBT 另计复制与序列化缓冲余量。
-            long base = 160L + identity.length() * 2L + version.length() * 2L + (machine == null ? 0 : machine.length() * 2L);
+            // 包含 Cell、列表/数组引用和字符串的保守计费；实现身份新增 8 字节引用、32 字节字符串结构及 UTF-16 正文。
+            // 实现字符串由身份缓存共享，这里仍逐格保守计费；NBT 另计复制与序列化缓冲余量。
+            long base = 200L + identity.length() * 2L + version.length() * 2L + implementation.length() * 2L + (machine == null ? 0 : machine.length() * 2L);
             if (base > availableBytes - occupied) {
                 if (!cells.isEmpty()) break;
                 throw tooLarge(x, y, z, availableBytes);
@@ -125,7 +126,7 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
                 nbt = bytes.bytes();
             }
             occupied += base + (nbt == null ? 0 : nbt.length * 4L);
-            cells.add(new Cell(identity, metadata, nbt, version, x - (long) request.minX, y - (long) request.minY, z - (long) request.minZ, machine)); cursor++; collected = Math.incrementExact(collected);
+            cells.add(new Cell(identity, metadata, nbt, version, x - (long) request.minX, y - (long) request.minY, z - (long) request.minZ, machine, implementation)); cursor++; collected = Math.incrementExact(collected);
         }
         if (cells.isEmpty()) return null;
         Batch batch = new Batch(px, py, pz, start, total, cells.toArray(new Cell[0]), occupied);
@@ -252,12 +253,17 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
     }
     public static final class Cell {
         public final String identity, modVersion, machineName;
+        /** 实现归属由宿主采集；后台识别原版注册名被替换的来源时不读取活跃注册表。 */
+        public final String implementation;
         public final long x, y, z;
         public final int metadata;
         public final byte[] nbt;
         Cell(String identity, int metadata, byte[] nbt, String modVersion, long x, long y, long z, String machineName) {
+            this(identity,metadata,nbt,modVersion,x,y,z,machineName,null);
+        }
+        Cell(String identity, int metadata, byte[] nbt, String modVersion, long x, long y, long z, String machineName, String implementation) {
             this.identity=identity; this.metadata=metadata; this.nbt=nbt; this.modVersion=modVersion;
-            this.x=x; this.y=y; this.z=z; this.machineName=machineName;
+            this.x=x; this.y=y; this.z=z; this.machineName=machineName; this.implementation=implementation;
         }
     }
     public static final class EntityCell {

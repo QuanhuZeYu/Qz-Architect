@@ -41,6 +41,35 @@ final class SourceAppearanceFields {
         for(Map.Entry<String,SemanticValue> field:fields.entrySet())output[cursor++]=SemanticValue.property(field.getKey(),field.getValue());
         return SemanticValue.properties(output);
     }
+    /** 保留明确外观字段的独立 NBT；所有声明长度先按真实输入校验，容器只递归允许的子字段。 */
+    static byte[] select(byte[] input, String[] names) throws IOException {
+        SourceAppearanceFields reader = new SourceAppearanceFields(input);
+        if (reader.u8() != 10) throw reader.invalid("外观 NBT 根标签不是 compound");
+        reader.utf(false);
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        java.io.DataOutputStream output = new java.io.DataOutputStream(bytes);
+        output.writeByte(10); output.writeUTF("");
+        reader.selectCompound(output, names, 0);
+        if (reader.position != input.length) throw reader.invalid("外观 NBT 根 compound 有尾随字节");
+        return bytes.toByteArray();
+    }
+    private void selectCompound(java.io.DataOutputStream output, String[] names, int depth) throws IOException {
+        if (depth > MAX_DEPTH) throw invalid("外观 NBT 嵌套深度超过上限");
+        while (true) {
+            int start = position, child = u8();
+            if (child == 0) { output.writeByte(0); return; }
+            type(child); String name = utf(true);
+            boolean retain = name != null && contains(names, name);
+            if (retain && child == 10) {
+                output.writeByte(child); output.writeUTF(name);
+                selectCompound(output, names, depth + 1);
+            } else {
+                skip(child, depth + 1);
+                // 外观快照不保留数组、列表或任意体积的二进制；必要数值和短文本按原编码保存。
+                if (retain && child <= 8 && child != 7) output.write(input, start, position - start);
+            }
+        }
+    }
     private static boolean contains(String[] names,String key){for(String name:names)if(name.equals(key))return true;return false;}
     private IOException invalid(String reason){return new IOException(reason+"（输入偏移 "+position+"）");}
     private void require(long count)throws IOException{

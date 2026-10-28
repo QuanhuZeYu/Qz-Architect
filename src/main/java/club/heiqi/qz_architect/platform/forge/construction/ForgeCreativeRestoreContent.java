@@ -15,8 +15,11 @@ import club.heiqi.qz_architect.platform.forge.content.ForgeVanillaStateCodec;
 /** 新捕获优先完整来源；旧捕获仅重组明确解释过的原版字段，未知字段绝不猜默认值。 */
 final class ForgeCreativeRestoreContent {
     static final class Cell {
-        final String identity;final int metadata;final NBTTagCompound tag;
-        Cell(String identity,int metadata,NBTTagCompound tag){this.identity=identity;this.metadata=metadata;this.tag=tag;}
+        final String identity,implementation;final int metadata;final NBTTagCompound tag;
+        Cell(String identity,int metadata,NBTTagCompound tag){this(identity,metadata,tag,"");}
+        Cell(String identity,int metadata,NBTTagCompound tag,String implementation){
+            this.identity=identity;this.metadata=metadata;this.tag=tag;this.implementation=java.util.Objects.requireNonNull(implementation);
+        }
     }
     private ForgeCreativeRestoreContent(){}
     static SemanticValue field(SemanticValue value,String key)throws IOException {
