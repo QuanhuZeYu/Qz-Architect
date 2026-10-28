@@ -40,11 +40,12 @@ final class CreativeRestoreService {
         CreativeRestoreJob job=jobs.get(instance);
         return job!=null && job.state()==CreativeRestoreJob.State.RUNNING;
     }
+    boolean busy(){return active!=null&&running(active);}
     private EntityPlayerMP authorize(InstanceFacts facts, boolean creative) {
         EntityPlayerMP player=owner.get();
         if(!facts.owner.equals(player.getUniqueID()))throw new IllegalArgumentException("只能操作自己的蓝图实例");
         if(player.dimension!=facts.dimension)throw new IllegalArgumentException("请回到实例所在维度操作");
-        if(creative && !player.capabilities.isCreativeMode)throw new IllegalArgumentException("创造复原需要当前玩家处于创造模式；生存建造尚未开放");
+        if(creative && !player.capabilities.isCreativeMode)throw new IllegalArgumentException("创造复原需要当前玩家处于创造模式");
         return player;
     }
     void restore(InstanceFacts facts, BlueprintLibrary library) {

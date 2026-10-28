@@ -13,7 +13,7 @@ import club.heiqi.qz_architect.core.tool.SingleplayerSession;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 
-/** 页面只持有交互状态；复原作业归服务器，关闭页面不发送停止命令。 */
+/** 页面只持有交互状态；建造作业归服务器，关闭页面不发送停止命令。 */
 final class InstanceInteraction implements AutoCloseable {
     final UUID id;
     final HorizontalFacing forward;
@@ -70,13 +70,14 @@ final class InstanceInteraction implements AutoCloseable {
         return a==b||a!=null&&b!=null&&a.instance.equals(b.instance)&&a.state.equals(b.state)&&Objects.equals(a.detail,b.detail)&&a.completed==b.completed&&a.total==b.total;
     }
     boolean running(){SingleplayerSession.RestoreStatus status=restore.get();return status!=null&&"RUNNING".equals(status.state);}
+    boolean stopping(){SingleplayerSession.RestoreStatus status=restore.get();return status!=null&&"STOPPING".equals(status.state);}
     boolean constructionBusy(){
         InstanceFacts item=facts.get();
-        return item!=null&&item.constructionBusy();
+        return stopping()||item!=null&&item.constructionBusy();
     }
     boolean actionable(){return current()&&ready.get()&&facts.get()!=null&&!operating.get();}
     boolean originalOrientation(){InstanceFacts item=facts.get();return item!=null&&item.transform.isTranslation();}
-    boolean canStart(){InstanceFacts item=facts.get();return actionable()&&creative.get()&&!running()&&!constructionBusy()&&item.contentAvailable();}
+    boolean canStart(){InstanceFacts item=facts.get();return actionable()&&!running()&&!constructionBusy()&&item.contentAvailable();}
     boolean canStop(){return actionable()&&running();}
     boolean canConfigure(){return actionable()&&!running()&&!constructionBusy()&&!confirming();}
     boolean canRemove(){return actionable()&&!running()&&!constructionBusy();}
@@ -88,12 +89,16 @@ final class InstanceInteraction implements AutoCloseable {
         if(facts.get()==null)return text.text("interaction_removed");
         if(!problem.get().isEmpty())return problem.get();
         if(!facts.get().contentAvailable())return facts.get().contentProblem;
-        return creative.get()?"":text.text("restore_creative_required");
+        return "";
     }
     void askRestore(){poll();if(canStart()){cancelConfirm();problem.set("");notice.set("");confirm.set(true);}}
     void askRemove(){poll();if(canRemove()){cancelConfirm();problem.set("");notice.set("");removeConfirm.set(true);}}
     void cancelConfirm(){confirm.set(false);removeConfirm.set(false);}
-    void start(){poll();if(confirm.get()&&canStart())submit("restore_submitting","",reply->session.restore(id,reply));}
+    void start(){
+        poll();if(!confirm.get()||!canStart())return;
+        if(creative.get())submit("restore_submitting","",reply->session.restore(id,reply));
+        else submit("survival_submitting","",reply->session.build(id,reply));
+    }
     void stop(){poll();if(canStop())submit("restore_stopping","",reply->session.stopRestore(id,reply));}
     void remove(){poll();if(removeConfirm.get()&&canRemove())submit("interaction_removing","interaction_remove_done",reply->session.remove(id,reply));}
     boolean canMove(){return canConfigure();}

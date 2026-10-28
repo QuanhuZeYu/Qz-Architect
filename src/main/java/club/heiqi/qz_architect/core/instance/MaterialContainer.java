@@ -11,6 +11,7 @@ public final class MaterialContainer {
         public final String key,identity;public final int damage;private final byte[] tag;
         public Key(String key,String identity,int damage,byte[] tag){this.key=Objects.requireNonNull(key);this.identity=Objects.requireNonNull(identity);this.damage=damage;this.tag=tag==null?null:tag.clone();}
         public byte[] tag(){return tag==null?null:tag.clone();}
+        public boolean hasData(){return tag!=null;}
     }
     public static final class Entry {
         public final Key item;public final long count;
@@ -23,6 +24,8 @@ public final class MaterialContainer {
     public boolean empty(){return entries.isEmpty();}
     public Entry entry(String key){return entries.get(key);}
     public Map<String,Entry> snapshot(){return Collections.unmodifiableMap(new LinkedHashMap<>(entries));}
+    /** 宿主线程只读遍历；调用方按页停止，避免为分页复制整份库存。 */
+    public Iterable<Entry> entries(){return Collections.unmodifiableCollection(entries.values());}
     public Entry first(){return entries.isEmpty()?null:entries.values().iterator().next();}
     public void checkAdd(Key item,long count){Entry old=entries.get(item.key);if(old!=null&&(!old.item.identity.equals(item.identity)||old.item.damage!=item.damage||!java.util.Arrays.equals(old.item.tag(),item.tag())))throw new IllegalArgumentException("精确物品身份冲突");if(count<=0)throw new IllegalArgumentException("数量无效");Math.addExact(old==null?0:old.count,count);Math.incrementExact(revision);}
     public void add(Key item,long count){checkAdd(item,count);if(count<=0)throw new IllegalArgumentException("投入数量无效");Entry old=entries.get(item.key);long total=Math.addExact(old==null?0:old.count,count),next=Math.incrementExact(revision);entries.put(item.key,new Entry(item,total));revision=next;}

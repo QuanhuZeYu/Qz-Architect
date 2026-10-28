@@ -24,11 +24,11 @@ public final class ConstructionBackend implements BuildJob.Backend {
     public long[] counts(){return counts==null?new long[4]:counts.clone();}public long cells(){return cells;}public Path path(){return artifact==null?ledger.partial():artifact;}
     @Override public void resources(SnapshotBudget budget,JobScheduler.Job owner){this.budget=budget;this.owner=owner;}
     @Override public void cancel(){cancelled=true;}
-    private void active()throws IOException{if(cancelled)throw new IOException("实例后台已停止");}
+    private void active(){if(cancelled)throw new java.util.concurrent.CancellationException("实例后台已停止");}
     private BodyReader body;private ScanLedger.Reader remaining;private ConstructionRows ordered;private long[] deferred;private Path artifact;private long boundary,rows,cells,remainingOrdinal,publishedOrdinal;private long[] counts;private long publishedOffset,publishedCells;private final long[] publishedCounts=new long[4];
     public ConstructionBackend(InstanceFacts facts,BlueprintLibrary library,Path root,ContentRegistry<ScanJob.Capability> registry,Path restoredArtifact){this.facts=facts;this.library=library;this.registry=registry;this.ledger=restoredArtifact==null?new ScanLedger(facts,library,root,registry):null;this.artifact=restoredArtifact;}
     @Override public void open()throws IOException{
-        Path card=library.file(facts.content.id);body=PngCardReader.openBody(card,facts.content,()->!cancelled,256);
+        Path card=library.file(facts.content.id);body=PngCardReader.openBody(card,facts.content,()->{active();return true;},256);
         if(body.sizeX()!=facts.sizeX||body.sizeY()!=facts.sizeY||body.sizeZ()!=facts.sizeZ)throw new IOException("建造蓝图尺寸不匹配");
         if(artifact==null){ledger.open();boundary=ledger.boundary();rows=ledger.rows();cells=ledger.bodyCells();counts=ledger.counts();publishedOffset=boundary;}
         else try(ScanLedger.Reader reader=new ScanLedger.Reader(artifact)){if(!reader.complete||!reader.matchesFixedFacts(facts)||facts.scan==InstanceFacts.Scan.COMPLETE&&reader.rows!=facts.discoveredRows)throw new IOException("恢复账本不匹配");ScanLedger.Row row;while((row=reader.next())!=null){}rows=reader.rows;cells=reader.bodyCells;counts=reader.counts.clone();boundary=java.nio.file.Files.size(artifact);}

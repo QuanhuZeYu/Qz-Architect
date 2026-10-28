@@ -8,6 +8,7 @@ import java.util.UUID;
 import java.util.function.Consumer;
 import club.heiqi.qz_architect.core.capture.CaptureJob;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
+import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
@@ -26,6 +27,10 @@ public final class SingleplayerSession {
         void transform(UUID instance, long expectedRevision, SpatialTransform transform, Consumer<Outcome<UUID>> reply);
         void remove(UUID instance, Consumer<Outcome<UUID>> reply);
         void restore(UUID instance, Consumer<Outcome<UUID>> reply);
+        void build(UUID instance, Consumer<Outcome<UUID>> reply);
+        void materials(UUID instance, String cursor, Consumer<Outcome<Materials.Page>> reply);
+        void fillMaterial(UUID instance, int slot, String key, long revision, Consumer<Outcome<Materials.Result>> reply);
+        void withdrawMaterial(UUID instance, String key, long revision, Consumer<Outcome<Materials.Result>> reply);
         void stopRestore(UUID instance, Consumer<Outcome<UUID>> reply);
     }
     public static final class Outcome<T> {
@@ -58,7 +63,7 @@ public final class SingleplayerSession {
             this.completedCells=completedCells; this.totalCells=totalCells; this.capturedEntities=capturedEntities;this.progress=progress;
         }
     }
-    /** 创造复原独立于材料计算；生存库存继续归实例的 MaterialContainer 边界。 */
+    /** 两种建造模式共享可见生命周期，生存库存继续归实例材料边界。 */
     public static final class RestoreStatus {
         public final UUID instance;
         public final String state, detail;
@@ -68,9 +73,20 @@ public final class SingleplayerSession {
         }
     }
     private volatile List<RestoreStatus> restores=Collections.emptyList();
+    private List<RestoreStatus> creativeStatuses=Collections.emptyList(), buildStatuses=Collections.emptyList();
     public List<RestoreStatus> restores() { return restores; }
     public void publishRestores(List<RestoreStatus> values) {
-        if(active) restores=Collections.unmodifiableList(new ArrayList<>(values));
+        creativeStatuses=new ArrayList<>(values); mergeStatuses();
+    }
+    public void publishBuilds(List<RestoreStatus> values) {
+        buildStatuses=new ArrayList<>(values); mergeStatuses();
+    }
+    private void mergeStatuses() {
+        if(!active)return;
+        java.util.Map<UUID,RestoreStatus> latest=new java.util.LinkedHashMap<>();
+        for(RestoreStatus value:creativeStatuses)latest.put(value.instance,value);
+        for(RestoreStatus value:buildStatuses)latest.put(value.instance,value);
+        restores=Collections.unmodifiableList(new ArrayList<>(latest.values()));
     }
     private final Backend backend;
     private final Consumer<Runnable> serverPost;
@@ -121,5 +137,9 @@ public final class SingleplayerSession {
     }
     public void remove(UUID instance, Consumer<Outcome<UUID>> reply) { submit(done->backend.remove(instance,done),reply); }
     public void restore(UUID instance, Consumer<Outcome<UUID>> reply) { submit(done->backend.restore(instance,done),reply); }
+    public void build(UUID instance, Consumer<Outcome<UUID>> reply) { submit(done->backend.build(instance,done),reply); }
+    public void materials(UUID instance,String cursor,Consumer<Outcome<Materials.Page>> reply) { submit(done->backend.materials(instance,cursor,done),reply); }
+    public void fillMaterial(UUID instance,int slot,String key,long revision,Consumer<Outcome<Materials.Result>> reply) { submit(done->backend.fillMaterial(instance,slot,key,revision,done),reply); }
+    public void withdrawMaterial(UUID instance,String key,long revision,Consumer<Outcome<Materials.Result>> reply) { submit(done->backend.withdrawMaterial(instance,key,revision,done),reply); }
     public void stopRestore(UUID instance, Consumer<Outcome<UUID>> reply) { submit(done->backend.stopRestore(instance,done),reply); }
 }

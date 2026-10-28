@@ -58,16 +58,20 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         }finally{if(temporary)chunks.close();}
     }
     private static boolean same(Actual a,Actual b){return a.identity.equals(b.identity)&&a.sourceToken==b.sourceToken&&a.tileEntity==b.tileEntity&&a.solidSupport==b.solidSupport;}
+    private static boolean air(Actual value){return value.identity.equals("minecraft:air")&&!value.tileEntity;}
     private static boolean matches(Actual value,Placement target){return value.identity.equals(target.identity)&&target.state.equals(value.state)&&value.tileEntity==target.tileEntity;}
     private static Outcome unchanged(String reason){return new Outcome(Disposition.UNCHANGED,false,Collections.emptyList(),Collections.emptyList(),reason);}
     @Override public Outcome execute(Action action)throws IOException{
         requireHost();if(world.captureBlockSnapshots)return unchanged("世界正在捕获其他动作，未发起写入");
         if(action.force&&fixed.type!=InstanceFacts.Type.CREATIVE)throw new IOException("生存实例不得执行强制覆盖");
+        boolean survival=fixed.type==InstanceFacts.Type.SURVIVAL,allSatisfied=true,allAir=true;
         List<int[]> positions=new ArrayList<>();List<Block> blocks=new ArrayList<>();
         int[] metadata=new int[action.placements.size()];int prepared=0;
         for(Placement member:action.placements){
-            int[] p=position(member.target);positions.add(p);if(!chunks.holds(p[0],p[2]))throw new IOException("动作必需区块未持有占用");
+            int[] p=position(member.target);for(int[] prior:positions)if(prior[0]==p[0]&&prior[1]==p[1]&&prior[2]==p[2])throw new IOException("安装组包含重复格位");positions.add(p);if(!chunks.holds(p[0],p[2]))throw new IOException("动作必需区块未持有占用");
             Actual before=at(member.target,p);if(!same(before,member.expected))return unchanged("现场已变化，未发起写入");
+            allSatisfied&=matches(before,member);allAir&=air(before);
+            if(survival&&member.identity.equals("minecraft:air")&&!matches(before,member))return unchanged("生存建造保留目标空气格现场，未发起写入");
             Block target=(Block)Block.blockRegistry.getObject(member.identity);
             if(target==null||!member.identity.equals(Block.blockRegistry.getNameForObject(target)))throw new IOException("目标方块注册身份不可用："+member.identity);
             int encoded=ForgeVanillaStateCodec.encode(member.identity,member.state);
@@ -75,18 +79,29 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             metadata[prepared++]=encoded;metadataStorage.require(member.identity,encoded);
             if(target.hasTileEntity(encoded)!=member.tileEntity)throw new IOException("目标状态与平台能力不符");
             if(member.tileEntity&&!member.identity.equals("minecraft:chest")&&!member.identity.equals("minecraft:trapped_chest"))throw new IOException("该方块实体尚无主体安装能力");
+            if(survival&&member.tileEntity){
+                // 箱体安装回调会调整相邻旧箱的朝向；先保留现场，不能写后恢复来掩盖修改。
+                int[][] neighbors={{p[0]-1,p[2]},{p[0]+1,p[2]},{p[0],p[2]-1},{p[0],p[2]+1}};
+                for(int[] neighbor:neighbors){chunks.acquire(neighbor[0],neighbor[1]);
+                    if(world.getBlock(neighbor[0],p[1],neighbor[1])==target)return unchanged("相邻箱体会受安装回调影响，保留现场");}
+            }
             if(member.tileEntity&&before.identity.equals(member.identity)&&!(world.getTileEntity(p[0],p[1],p[2]) instanceof TileEntityChest))return unchanged("箱体现场方块实体类型不支持");
             boolean configuration=member.tileEntity&&before.identity.equals(member.identity)&&before.tileEntity;
-            if(!action.force&&!matches(before,member)&&!configuration&&(!before.identity.equals("minecraft:air")||before.tileEntity))return unchanged("现场主体冲突，未发起写入");
+            if(!survival&&!action.force&&!matches(before,member)&&!configuration&&!air(before))return unchanged("现场主体冲突，未发起写入");
             if(member.identity.equals("minecraft:bed")&&!before.solidSupport)return unchanged("床下方缺少支撑，未发起写入");
             blocks.add(target);
         }
+        // 平台统一保护整个动作，扩展能力也不能借已匹配成员补建半组或调整已有箱体。
+        if(survival){if(allSatisfied)return unchanged("安装组已经满足，未发起写入");if(!allAir)return unchanged("生存安装组包含非空气格，保留整组现场");}
         boolean mutated=false,accepted=false;
         for(int i=0;i<action.placements.size();i++){
-            Placement member=action.placements.get(i);int[] p=positions.get(i);Actual before=at(member.target,p);if(matches(before,member))continue;
-            // 已有箱体仅设置朝向，保留当前TE及库存。组合先安装所有成员再通知，避免半床被邻居更新拆掉。
+            Placement member=action.placements.get(i);int[] p=positions.get(i);Actual before=at(member.target,p);
+            // 前一个成员的宿主回调也可能改变后续格位；生存写入前再次确认空气与观测凭证。
+            if(survival&&(!air(before)||!same(before,member.expected)))return accepted||mutated?new Outcome(Disposition.UNKNOWN,false,Collections.emptyList(),Collections.emptyList(),"安装期间成员被改变，保留现场，已扣材料不退"):unchanged("写入前现场已变化，未发起写入");
+            if(matches(before,member))continue;
+            // 创造配置保留当前TE及库存。组合先安装所有成员再通知，避免半床被邻居更新拆掉。
             boolean written;
-            if(member.tileEntity&&before.identity.equals(member.identity)&&before.tileEntity)written=world.setBlockMetadataWithNotify(p[0],p[1],p[2],metadata[i],0);
+            if(!survival&&member.tileEntity&&before.identity.equals(member.identity)&&before.tileEntity)written=world.setBlockMetadataWithNotify(p[0],p[1],p[2],metadata[i],0);
             else written=world.setBlock(p[0],p[1],p[2],blocks.get(i),metadata[i],0);
             accepted|=written;mutated|=!same(before,at(member.target,p));
             if(written&&world.getBlock(p[0],p[1],p[2])==blocks.get(i))world.setBlockMetadataWithNotify(p[0],p[1],p[2],metadata[i],0);

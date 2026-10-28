@@ -17,9 +17,10 @@ import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.job.JobScheduler;
 import club.heiqi.qz_architect.core.job.JobStep;
 
-/** 一个实例一个调度作业：扫描段发布后才建造该段，副作用与结算在同一宿主机会安全收尾。 */
+/** 一个实例一个调度作业：生存完成扫描后按施工顺序执行一轮，副作用与结算在同一宿主机会安全收尾。 */
 public final class BuildJob implements JobScheduler.Job {
     public enum State { RUNNING, STOPPING, CLOSED, FAILED }
+    public enum CloseReason { NONE, COMPLETED, PARTIAL, STOPPED, FAILED }
     public static final class Work {
         public final long ordinal;public final long bytes;public final ScanJob.Target target;public final ContentRecord content;public final String part;public final ScanJob.Result result;public final ConstructionCapability capability;
         public Work(long ordinal,ScanJob.Target target,ContentRecord content,String part,ScanJob.Result result,ConstructionCapability capability,long bytes){this.bytes=bytes;this.ordinal=ordinal;this.target=Objects.requireNonNull(target);this.content=content;this.part=Objects.requireNonNull(part);this.result=Objects.requireNonNull(result);this.capability=capability;}
@@ -57,17 +58,20 @@ public final class BuildJob implements JobScheduler.Job {
     private List<ScanJob.Target> preparedTargets=Collections.emptyList();private int preparedCursor;private long snapshotMinimum=512;
     private List<ScanJob.Target> targets=Collections.emptyList();private final List<ScanJob.Actual> actual=new ArrayList<>();private List<Work> work=Collections.emptyList();private int targetCursor,workCursor;
     private static long count(long current,long added){return current>Long.MAX_VALUE-added?Long.MAX_VALUE:current+added;}private long usedMaterials,returnedMaterials;public long usedMaterials(){return usedMaterials;}public long returnedMaterials(){return returnedMaterials;}private boolean dirty;private String reason="";public String reason(){return reason;}
+    private CloseReason closeReason=CloseReason.NONE;public CloseReason closeReason(){return closeReason;}
+    private boolean missingMaterials,conflicting,unsupported;
+    private boolean survival(){return facts.type==InstanceFacts.Type.SURVIVAL;}
     private boolean backendClosing;private boolean suspended;private boolean opened,scanComplete,buildOn,force,inFlight,discard,scanAppend,repeatable,scanExhausted,closing,reviewMore,cycleConflict,resourcesClosed,sourceClosed;private long boundary;private Path artifact;private State state=State.RUNNING;private Throwable failure;
     public BuildJob(InstanceFacts facts,ConstructionCapability.Source source,Backend backend,Materials materials,RoundProgress progress,ExecutorService worker,JobScheduler scheduler,SnapshotBudget budget,Consumer<Runnable> mailbox,Listener listener,boolean restoredComplete,Path artifact){
         this.budget=Objects.requireNonNull(budget);backend.resources(budget,this);this.facts=Objects.requireNonNull(facts);this.source=Objects.requireNonNull(source);this.backend=Objects.requireNonNull(backend);this.materials=Objects.requireNonNull(materials);this.progress=Objects.requireNonNull(progress);this.worker=Objects.requireNonNull(worker);this.scheduler=Objects.requireNonNull(scheduler);this.mailbox=Objects.requireNonNull(mailbox);this.listener=Objects.requireNonNull(listener);this.scanComplete=restoredComplete;this.artifact=artifact;
     }
     public long[] counts(){return publishedCounts.clone();}public long cells(){return publishedCells;}public Path path(){return backend.path();}public State state(){return state;}public boolean scanComplete(){return scanComplete;}public boolean buildOn(){return buildOn;}public boolean locked(){return buildOn||inFlight||state==State.STOPPING||closing&&!resourcesClosed;}public boolean settled(){return !inFlight&&resourcesClosed&&(state==State.CLOSED||state==State.FAILED);}public long boundary(){return boundary;}public Path artifact(){return artifact;}public Throwable failure(){return failure;}
     public void build(boolean enabled,boolean force){if(state!=State.RUNNING)throw new IllegalStateException("作业已结束");this.buildOn=enabled;suspended=false;this.force=facts.type==InstanceFacts.Type.CREATIVE&&force;repeatable=true;reviewMore=false;cycleConflict=false;listener.changed(this);scheduler.wake(this);}
-    public void stop(boolean discard){if(state!=State.RUNNING)return;this.discard=discard;if(discard){scanComplete=false;artifact=null;}backend.cancel();buildOn=false;state=State.STOPPING;listener.changed(this);scheduler.wake(this);}
+    public void stop(boolean discard){if(state!=State.RUNNING)return;if(closeReason==CloseReason.NONE)closeReason=CloseReason.STOPPED;this.discard=discard;if(discard){scanComplete=false;artifact=null;}backend.cancel();buildOn=false;state=State.STOPPING;listener.changed(this);scheduler.wake(this);}
     private void submit(Callable<Object> task,Consumer<Object> accept){
         this.accept=accept;pending=new FutureTask<Object>(task){@Override protected void done(){scheduler.wake(BuildJob.this);}};try{worker.execute(pending);}catch(RuntimeException e){pending=null;this.accept=null;throw e;}
     }
-    private void segment(Segment segment){progress.published(segment.publishedRows);boundary=segment.boundary;publishedCounts=segment.counts.clone();publishedCells=segment.cells;clearWork();work=segment.rows;blockedSegment=work.isEmpty()&&!segment.exhausted;workCursor=0;reviewMore=!segment.exhausted;for(Work item:work)if(item.result.status==ScanJob.Status.SATISFIED)progress.complete(item.ordinal);listener.changed(this);}
+    private void segment(Segment segment){progress.published(segment.publishedRows);boundary=segment.boundary;publishedCounts=segment.counts.clone();publishedCells=segment.cells;clearWork();work=segment.rows;blockedSegment=work.isEmpty()&&!segment.exhausted;workCursor=0;reviewMore=!segment.exhausted;if(!survival())for(Work item:work)if(item.result.status==ScanJob.Status.SATISFIED)progress.complete(item.ordinal);listener.changed(this);}
     @Override public JobStep advance(long deadline){JobStep step;do{step=advanceOne(deadline);}while(step==JobStep.CONTINUE&&System.nanoTime()<deadline);if(dirty){dirty=false;listener.changed(this);}return step;}
     private JobStep advanceOne(long deadline){
         if(state==State.CLOSED||state==State.FAILED)return JobStep.DONE;
@@ -78,13 +82,13 @@ public final class BuildJob implements JobScheduler.Job {
             if(scanComplete&&!buildOn){stop(false);return JobStep.CONTINUE;}
             if(!opened){if(!budget.acquireSession(this))return JobStep.WAIT;submit(()->{backend.open();return null;},value->opened=true);return JobStep.WAIT;}
             if(System.nanoTime()>=deadline)return JobStep.CONTINUE;
-            if(buildOn&&workCursor<work.size())return advanceConstruction();
-            if(workCursor>=work.size()||!buildOn){clearWork();workCursor=0;}
+            if(buildOn&&(!survival()||scanComplete)&&workCursor<work.size())return advanceConstruction();
+            if(workCursor>=work.size()||!buildOn||survival()&&!scanComplete){clearWork();workCursor=0;}
             if(!scanComplete)return advanceScan();
             return advanceReview();
         }catch(InterruptedException e){Thread.currentThread().interrupt();failed(e);return JobStep.CONTINUE;}
-        catch(ExecutionException e){pending=null;accept=null;if(backendClosing){recordFailure(e.getCause());backendClosing=false;buildOn=false;closing=true;if(!sourceClosed)try{source.release();source.close();sourceClosed=true;}catch(IOException|RuntimeException closeError){recordFailure(closeError);}finishCleanup();return JobStep.DONE;}failed(e.getCause());return JobStep.CONTINUE;}
-        catch(IOException|RuntimeException e){if(backendClosing){recordFailure(e);backendClosing=false;buildOn=false;closing=true;finishCleanup();return JobStep.DONE;}failed(e);return JobStep.CONTINUE;}
+        catch(ExecutionException e){pending=null;accept=null;if(state==State.STOPPING&&!backendClosing&&e.getCause() instanceof java.util.concurrent.CancellationException)return JobStep.CONTINUE;if(backendClosing){recordFailure(e.getCause());backendClosing=false;buildOn=false;closing=true;if(!sourceClosed)try{source.release();source.close();sourceClosed=true;}catch(IOException|RuntimeException closeError){recordFailure(closeError);}finishCleanup();return JobStep.DONE;}failed(e.getCause());return JobStep.CONTINUE;}
+        catch(IOException|RuntimeException e){if(state==State.STOPPING&&!backendClosing&&e instanceof java.util.concurrent.CancellationException)return JobStep.CONTINUE;if(backendClosing){recordFailure(e);backendClosing=false;buildOn=false;closing=true;finishCleanup();return JobStep.DONE;}failed(e);return JobStep.CONTINUE;}
     }
     private JobStep consumePending()throws InterruptedException,ExecutionException{
         if(!pending.isDone())return JobStep.WAIT;
@@ -100,17 +104,17 @@ public final class BuildJob implements JobScheduler.Job {
     /** 世界副作用与材料结算仍在同一次宿主机会中完成，失败由外层推进统一收尾。 */
     private JobStep advanceConstruction()throws IOException{
         Work item=work.get(workCursor);if(progress.done(item.ordinal)){workCursor++;return JobStep.CONTINUE;}
-        if(item.result.status==ScanJob.Status.SATISFIED){progress.complete(item.ordinal);workCursor++;dirty=true;return JobStep.CONTINUE;}
-        if(item.capability==null||!item.part.equals("body")||item.result.status==ScanJob.Status.UNSUPPORTED){if(!reason.equals(item.result.reason)){reason=item.result.reason;dirty=true;}workCursor++;return JobStep.CONTINUE;}
+        if(!survival()&&item.result.status==ScanJob.Status.SATISFIED){progress.complete(item.ordinal);workCursor++;dirty=true;return JobStep.CONTINUE;}
+        if(item.capability==null||!item.part.equals("body")||!survival()&&item.result.status==ScanJob.Status.UNSUPPORTED){blocked(ScanJob.Status.UNSUPPORTED,item.result.reason);workCursor++;return JobStep.CONTINUE;}
         if(!source.prepare(item.target))return JobStep.WAIT;
         try{
             ScanJob.Actual current=source.read(item.target);ConstructionCapability.Plan plan=item.capability.plan(item.content,current,facts.type,force);
             if(plan.result.status==ScanJob.Status.SATISFIED){progress.complete(item.ordinal);dirty=true;}
             else if(plan.action!=null&&materials.available(plan.action)){
                 inFlight=true;materials.debit(plan.action);ConstructionCapability.Outcome outcome=source.execute(plan.action);
-                if(outcome.disposition==ConstructionCapability.Disposition.UNKNOWN)throw new IOException("世界恢复结果不明："+outcome.reason);
-                materials.settle(plan.action,outcome);for(ScanJob.Material used:outcome.used)usedMaterials=count(usedMaterials,used.count);long debitCount=0,usedCount=0;for(ScanJob.Material debit:plan.action.materials)debitCount=Math.addExact(debitCount,debit.count);for(ScanJob.Material used:outcome.used)usedCount=Math.addExact(usedCount,used.count);returnedMaterials=count(returnedMaterials,Math.subtractExact(debitCount,usedCount));for(ScanJob.Material returned:outcome.returned)returnedMaterials=count(returnedMaterials,returned.count);if(outcome.completed)progress.complete(item.ordinal);dirty=true;
-            }else{if(plan.result.status==ScanJob.Status.CONFLICT)cycleConflict=true;String blocked=plan.action!=null?"材料不足，请关闭建造后补料":plan.result.reason;if(!reason.equals(blocked)){reason=blocked;dirty=true;}}
+                if(outcome.disposition==ConstructionCapability.Disposition.UNKNOWN){reason="世界建造结果不明（"+item.target.x+","+item.target.y+","+item.target.z+"）："+outcome.reason;throw new IOException(reason);}
+                materials.settle(plan.action,outcome);for(ScanJob.Material used:outcome.used)usedMaterials=count(usedMaterials,used.count);long debitCount=0,usedCount=0;for(ScanJob.Material debit:plan.action.materials)debitCount=Math.addExact(debitCount,debit.count);for(ScanJob.Material used:outcome.used)usedCount=Math.addExact(usedCount,used.count);returnedMaterials=count(returnedMaterials,Math.subtractExact(debitCount,usedCount));for(ScanJob.Material returned:outcome.returned)returnedMaterials=count(returnedMaterials,returned.count);if(outcome.completed)progress.complete(item.ordinal);else blocked(ScanJob.Status.CONFLICT,outcome.reason);dirty=true;
+            }else{if(plan.result.status==ScanJob.Status.CONFLICT)cycleConflict=true;blocked(plan.action!=null?ScanJob.Status.NEEDED:plan.result.status,plan.action!=null?"材料不足，补料后可重新开始":plan.result.reason);}
             workCursor++;
         }finally{inFlight=false;source.release();}
         return JobStep.CONTINUE;
@@ -141,8 +145,22 @@ public final class BuildJob implements JobScheduler.Job {
             if(preparedCursor==preparedTargets.size()){preparedTargets=Collections.emptyList();preparedCursor=0;scanAppend=true;}
         }finally{source.release();}return JobStep.CONTINUE;
     }
+    private void blocked(ScanJob.Status status,String detail){
+        String next=detail;
+        if(survival()){
+            missingMaterials|=status==ScanJob.Status.NEEDED;conflicting|=status==ScanJob.Status.CONFLICT;unsupported|=status==ScanJob.Status.UNSUPPORTED;
+            List<String> summaries=new ArrayList<>();if(missingMaterials)summaries.add("材料不足");if(conflicting)summaries.add("现场冲突");if(unsupported)summaries.add("内容未支持");
+            next="本轮未完成："+String.join("、",summaries)+(detail.isEmpty()?"":"（"+detail+"）");
+        }
+        if(!reason.equals(next)){reason=next;dirty=true;}
+    }
     private JobStep advanceReview(){
-        RoundProgress.Snapshot completion=progress.snapshot();if(buildOn&&completion.completed==completion.rows){reason="";stop(false);return JobStep.CONTINUE;}
+        RoundProgress.Snapshot completion=progress.snapshot();if(buildOn&&completion.completed==completion.rows){closeReason=CloseReason.COMPLETED;stop(false);return JobStep.CONTINUE;}
+        if(survival()){
+            // 只顺序遍历一次；扫描满足事实也须在本轮执行时复核，冲突不触发后台热复查。
+            if(buildOn&&(reviewMore||repeatable)){repeatable=false;submit(()->backend.unfinished(completion,256),value->segment((Segment)value));return JobStep.WAIT;}
+            closeReason=CloseReason.PARTIAL;stop(false);return JobStep.CONTINUE;
+        }
         if(buildOn&&(reviewMore||repeatable||cycleConflict)){if(!reviewMore){cycleConflict=false;repeatable=false;}submit(()->backend.unfinished(completion,256),value->segment((Segment)value));return JobStep.WAIT;}
         // 缺料/不支持没有正常复查工作，释放文件缓存会话；建造意图和容器锁保留至显式关闭。
         backendClosing=true;submit(()->{backend.close(false);return null;},value->{backendClosing=false;budget.releaseSession(this);opened=false;suspended=true;});return JobStep.WAIT;
@@ -151,9 +169,11 @@ public final class BuildJob implements JobScheduler.Job {
     public java.util.concurrent.CompletableFuture<Void> shutdown(){
         if(settled())return java.util.concurrent.CompletableFuture.completedFuture(null);
         java.util.concurrent.CompletableFuture<Void> tail=new java.util.concurrent.CompletableFuture<>();boolean keep=buildOn;boolean closingPending=backendClosing;
+        // 先通知排序和读取循环停止，再等待同一后台步骤的安全收尾。
+        backend.cancel();
         // 仅正式停机允许宿主等当前独立后台结果；接续发布/完成在宿主，不能由后台读权威实例与容器。
-        if(pending!=null){try{Object value=pending.get();Consumer<Object> continuation=accept;pending=null;accept=null;continuation.accept(value);}catch(InterruptedException e){Thread.currentThread().interrupt();recordFailure(e);}catch(ExecutionException e){recordFailure(e.getCause());}catch(RuntimeException e){recordFailure(e);}}
-        state=State.STOPPING;backend.cancel();buildOn=keep&&scanComplete&&failure==null;
+        if(pending!=null){try{Object value=pending.get();Consumer<Object> continuation=accept;pending=null;accept=null;continuation.accept(value);}catch(InterruptedException e){Thread.currentThread().interrupt();recordFailure(e);}catch(ExecutionException e){if(!(e.getCause() instanceof java.util.concurrent.CancellationException))recordFailure(e.getCause());}catch(RuntimeException e){if(!(e instanceof java.util.concurrent.CancellationException))recordFailure(e);}}
+        if(closeReason==CloseReason.NONE)closeReason=CloseReason.STOPPED;state=State.STOPPING;backend.cancel();buildOn=keep&&scanComplete&&failure==null;
         try{source.release();source.close();sourceClosed=true;}catch(IOException|RuntimeException e){recordFailure(e);}
         clearWork();actual.clear();preparedTargets=Collections.emptyList();targets=Collections.emptyList();if(heldActual>0){budget.release(heldActual);heldActual=0;}budget.forget(this);
         try{worker.execute(()->{try{if(!closingPending)backend.close(!scanComplete);if(failure!=null)throw new IOException("建造停机存在未成功收尾",failure);if(!sourceClosed)throw new IOException("世界资源收尾未成功");tail.complete(null);}catch(IOException|RuntimeException e){recordFailure(e);tail.completeExceptionally(e);}finally{budget.releaseSession(this);resourcesClosed=sourceClosed;state=failure==null?State.CLOSED:State.FAILED;}});}catch(RuntimeException e){recordFailure(e);tail.completeExceptionally(e);}return tail;
@@ -161,6 +181,6 @@ public final class BuildJob implements JobScheduler.Job {
     /** 后台资源关闭已尝试即结束调度责任；保留原异常，世界源失败不伪称已释放。 */
     private void finishCleanup(){clearWork();actual.clear();preparedTargets=Collections.emptyList();targets=Collections.emptyList();if(heldActual>0){budget.release(heldActual);heldActual=0;}budget.forget(this);budget.releaseSession(this);resourcesClosed=sourceClosed;state=failure==null?State.CLOSED:State.FAILED;listener.changed(this);}
     private void clearWork(){for(Work item:work)budget.release(item.bytes);work=Collections.emptyList();}
-    private void recordFailure(Throwable error){if(failure==null)failure=error;else if(failure!=error)failure.addSuppressed(error);}
+    private void recordFailure(Throwable error){closeReason=CloseReason.FAILED;if(failure==null)failure=error;else if(failure!=error)failure.addSuppressed(error);}
     private void failed(Throwable error){recordFailure(error);buildOn=false;inFlight=false;discard=!scanComplete;state=State.STOPPING;listener.changed(this);scheduler.wake(this);}
 }

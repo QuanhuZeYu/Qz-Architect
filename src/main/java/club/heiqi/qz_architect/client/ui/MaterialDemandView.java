@@ -17,6 +17,14 @@ import club.heiqi.uilib.ui.scene.semantics.SceneSemantics;
 /** 有界分页网格；卡片随实际约束换行，名称、图像与尺寸分别跟踪宿主资源和主题变化。 */
 final class MaterialDemandView {
     private MaterialDemandView(){}
+    static SceneNode create(ScenePageContext page,PanelStyle ui,PanelText text,MaterialDemandModel model,InstancePort port,MaterialSupplyModel supply){
+        SceneNode container=PanelStyle.full(PanelStyle.column()),body=ui.scroll(container);body.padding(0);
+        SceneNode demand=create(page,ui,text,model,port);
+        // 整个工作面可滚动，短窗口仍可到达总需求与供应区；两区各自保留有界视口。
+        demand.bind(NodeBinding.value(()->PanelStyle.em(page)*18,(node,height)->node.size(Size.fill(1),Size.fixed(height))));
+        body.add(demand);body.add(MaterialSupplyView.create(page,ui,text,supply));
+        return container;
+    }
     static SceneNode create(ScenePageContext page,PanelStyle ui,PanelText text,MaterialDemandModel model,InstancePort port){
         SceneNode container=PanelStyle.full(PanelStyle.column());
         SceneNode toolbar=PanelStyle.row(8);container.add(toolbar);

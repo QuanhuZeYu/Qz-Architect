@@ -73,6 +73,9 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     private final SingleplayerSession session;
     private final CreativeRestoreService restores;
     private final MaterialDemandService materialDemands;
+    private InstanceMaterialData materialData;
+    private InstanceMaterialService materialSupply;
+    private SurvivalBuildService survival;
     private List<InstanceFacts> instances = Collections.emptyList();
     private List<CaptureStatus> captureSnapshot = Collections.emptyList();
     private final java.util.concurrent.atomic.AtomicBoolean capturesDirty = new java.util.concurrent.atomic.AtomicBoolean();
@@ -148,6 +151,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         if (!closed) for (CaptureJob job : jobs.values()) job.publishProgress();
         if (!closed && capturesDirty.getAndSet(false)) publishCaptures();
         if (!closed) restores.pump();
+        if (!closed && survival!=null) survival.pump();
     }
     private void publishCaptures() {
         host();
@@ -256,7 +260,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         if(content==null || name==null || name.trim().isEmpty() || name.length()>4096)throw new IllegalArgumentException("蓝图名称为空或过长");
         String fixed=name.trim();
         mutate(() -> {
-            for(InstanceFacts facts:instances)if(facts.content.id.equals(content.id)&&restores.running(facts.id)){
+            for(InstanceFacts facts:instances)if(facts.content.id.equals(content.id)&&constructionBusy(facts.id)){
                 try{reply.accept(Outcome.failed("请先停止引用该蓝图的复原作业再重命名"));}finally{nextMutation();}return;
             }
             execute(libraryWorker, () -> {
@@ -289,7 +293,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         mutate(() -> {
             try {
                 InstanceFacts facts=instance(id);authorize(facts);
-                if(restores.running(id)||facts.constructionBusy())throw new IllegalArgumentException("请先停止实例建造再修改顺序");
+                if(constructionBusy(id)||facts.constructionBusy())throw new IllegalArgumentException("请先停止实例建造再修改顺序");
                 List<InstanceFacts> candidate=new ArrayList<>(instances);
                 candidate.set(candidate.indexOf(facts),facts.construction(config));
                 save(candidate,id,reply);
@@ -388,7 +392,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
                 InstanceFacts facts=instance(id);authorize(facts);
                 // 以队首事实裁决来源版本，覆盖客户端检查之后和异步保存排队期间的变化。
                 if(facts.revision!=expectedRevision)throw new IllegalArgumentException("实例已变化，请重新调整变换");
-                if(restores.running(id)||facts.constructionBusy())throw new IllegalArgumentException("请先停止该实例的建造作业再调整变换");
+                if(constructionBusy(id)||facts.constructionBusy())throw new IllegalArgumentException("请先停止该实例的建造作业再调整变换");
                 // 局部锚点始终由实例尺寸决定，客户端只提交世界锚点与轴映射。
                 SpatialTransform transform=SpatialTransform.restore(facts.sizeX,facts.sizeY,facts.sizeZ,
                     requested.anchor(SpatialTransform.Axis.X),requested.anchor(SpatialTransform.Axis.Y),requested.anchor(SpatialTransform.Axis.Z),requested.basis());
@@ -401,7 +405,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
                 List<InstanceFacts> candidate=new ArrayList<>(instances);
                 candidate.set(candidate.indexOf(facts),facts.transform(transform));
                 save(candidate,id,result -> {
-                    if(result.success())restores.removed(id);
+                    if(result.success()){restores.removed(id);if(survival!=null)survival.removed(id);}
                     reply.accept(result);
                 });
             }catch(IllegalArgumentException | ArithmeticException error){try{reply.accept(Outcome.failed(error.getMessage()));}finally{nextMutation();}}
@@ -413,10 +417,12 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
             try {
                 // 排队期间实例和玩家可能变化，执行队首动作时重新裁决。
                 InstanceFacts facts=instance(instance);authorize(facts);
-                if(restores.running(instance)||facts.constructionBusy())throw new IllegalArgumentException("请先停止该实例的建造作业");
+                if(constructionBusy(instance)||facts.constructionBusy())throw new IllegalArgumentException("请先停止该实例的建造作业");
+                ensureMaterials();
+                if(!materialData.container(instance).empty())throw new IllegalArgumentException("请先取回实例余料再移除实例");
                 List<InstanceFacts> candidate=new ArrayList<>(instances);candidate.remove(facts);
                 save(candidate,instance,result -> {
-                    if(result.success())restores.removed(instance);
+                    if(result.success()){restores.removed(instance);if(survival!=null)survival.removed(instance);}
                     reply.accept(result);
                 });
             }catch(IllegalArgumentException error){try{reply.accept(Outcome.failed(error.getMessage()));}finally{nextMutation();}}
@@ -431,11 +437,46 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         requireReady();
         // 未发布的删除候选不能与覆盖作业交错；保存回执之后再允许开始。
         if (changing) throw new IllegalArgumentException("实例正在保存，请稍后重试");
+        if(survival!=null&&survival.busy())throw new IllegalArgumentException("请先停止生存建造并等待收尾");
         restores.restore(instance(id), library);
+        if(survival!=null)survival.removed(id);
         reply.accept(Outcome.ok(id));
     }
     @Override public void stopRestore(UUID id, Consumer<Outcome<UUID>> reply) {
-        requireReady(); restores.stop(instance(id)); reply.accept(Outcome.ok(id));
+        requireReady();
+        if(survival!=null&&survival.running(id))survival.stop(instance(id));else restores.stop(instance(id));
+        reply.accept(Outcome.ok(id));
+    }
+
+    private void ensureMaterials() {
+        if(materialData!=null)return;
+        WorldServer world=server.worldServerForDimension(0);
+        if(world==null)throw new IllegalArgumentException("世界材料数据正在准备");
+        materialData=InstanceMaterialData.open(world);materialSupply=new InstanceMaterialService(materialData);
+        survival=new SurvivalBuildService(server,session,this::owner,constructionWorker,scheduler,snapshotBudget,this::post,materialData,temporary.resolve("survival"));
+    }
+    private boolean constructionBusy(UUID id) { return restores.running(id)||survival!=null&&survival.running(id); }
+    @Override public void build(UUID id,Consumer<Outcome<UUID>> reply) {
+        requireReady();
+        if(changing)throw new IllegalArgumentException("实例正在保存，请稍后重试");
+        if(restores.busy())throw new IllegalArgumentException("请先停止创造复原并等待收尾");
+        ensureMaterials();InstanceFacts facts=instance(id);authorize(facts);
+        survival.start(facts,library);restores.removed(id);reply.accept(Outcome.ok(id));
+    }
+    @Override public void materials(UUID id,String cursor,Consumer<Outcome<club.heiqi.qz_architect.core.instance.Materials.Page>> reply) {
+        requireReady();InstanceFacts facts=instance(id);authorize(facts);ensureMaterials();
+        try { reply.accept(Outcome.ok(materialSupply.page(facts,owner(),cursor,changing||constructionBusy(id)))); }
+        catch(IOException failure){LOG.error("实例材料读取失败 instance="+id,failure);reply.accept(Outcome.failed("实例材料读取失败："+failure.getMessage()));}
+    }
+    @Override public void fillMaterial(UUID id,int slot,String key,long revision,Consumer<Outcome<club.heiqi.qz_architect.core.instance.Materials.Result>> reply) {
+        requireReady();InstanceFacts facts=instance(id);authorize(facts);ensureMaterials();
+        try { reply.accept(Outcome.ok(materialSupply.fill(facts,owner(),slot,key,revision,changing||constructionBusy(id)))); }
+        catch(IOException failure){LOG.error("实例装填失败 instance="+id,failure);reply.accept(Outcome.failed("实例装填失败："+failure.getMessage()));}
+    }
+    @Override public void withdrawMaterial(UUID id,String key,long revision,Consumer<Outcome<club.heiqi.qz_architect.core.instance.Materials.Result>> reply) {
+        requireReady();InstanceFacts facts=instance(id);authorize(facts);ensureMaterials();
+        try { reply.accept(Outcome.ok(materialSupply.withdraw(facts,owner(),key,revision,changing||constructionBusy(id)))); }
+        catch(IOException failure){LOG.error("实例材料取回失败 instance="+id,failure);reply.accept(Outcome.failed("实例材料取回失败："+failure.getMessage()));}
     }
 
     public BlueprintLibrary library() { requireReady(); return library; }
@@ -492,6 +533,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         synchronized (messages) { messages.clear(); }
         mutations.clear();
         java.util.concurrent.CompletableFuture<Void> restoresClosed = restores.close();
+        java.util.concurrent.CompletableFuture<Void> survivalClosed = survival==null?java.util.concurrent.CompletableFuture.completedFuture(null):survival.close();
         materialDemands.close();
         FMLCommonHandler.instance().bus().unregister(driver);
         java.util.List<java.util.concurrent.CompletableFuture<Void>> capturesClosed=new java.util.ArrayList<>();
@@ -505,7 +547,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         java.util.concurrent.CompletableFuture.allOf(capturesClosed.toArray(new java.util.concurrent.CompletableFuture<?>[0]))
             .whenComplete((ignored,failure)->captureWorker.shutdown());
         // 恢复作业可能在在途 Future 完成时才投递收尾；实际完成后才关闭其 owner。
-        restoresClosed.whenComplete((ignored, failure) -> constructionWorker.shutdown());
+        java.util.concurrent.CompletableFuture.allOf(restoresClosed,survivalClosed).whenComplete((ignored, failure) -> constructionWorker.shutdown());
     }
     private void workerClosed() {
         if (temporaryWorkers.decrementAndGet() != 0) return;

@@ -26,6 +26,7 @@ final class InstancePanel implements AutoCloseable {
     private final PanelStyle ui;
     private final InstanceInteraction model;
     private final MaterialDemandModel materials;
+    private final MaterialSupplyModel supply;
     private final Signal<Section> selected;
     private final PanelText text;
     private final Runnable onLeave;
@@ -39,6 +40,7 @@ final class InstancePanel implements AutoCloseable {
         this.page=page;this.text=text;this.onLeave=onLeave;
         ui=new PanelStyle(page,text);model=new InstanceInteraction(page,port,instance,text);
         materials=new MaterialDemandModel(page,model,port);
+        supply=new MaterialSupplyModel(page,model,port);
         selected=page.domain().signal(initial);
         SceneNode panel=PanelStyle.full(PanelStyle.column());ui.surface(panel);
         ui.header(panel,"interaction","interaction_hint",this::leave);
@@ -47,10 +49,10 @@ final class InstancePanel implements AutoCloseable {
             f.transform.anchor(Axis.X),f.transform.anchor(Axis.Y),f.transform.anchor(Axis.Z),f.sizeX,f.sizeY,f.sizeZ);},true);
         panel.add(SceneTabs.create(page,()->Arrays.asList(
             new SceneTabs.Tab<>(Section.BUILD,()->text.text("tab_build"),this::build),
-            new SceneTabs.Tab<>(Section.MATERIALS,()->text.text("tab_materials"),()->MaterialDemandView.create(page,ui,text,materials,port)),
+            new SceneTabs.Tab<>(Section.MATERIALS,()->text.text("tab_materials"),()->MaterialDemandView.create(page,ui,text,materials,port,supply)),
             new SceneTabs.Tab<>(Section.POSITION,()->text.text("tab_position"),this::position),
             new SceneTabs.Tab<>(Section.MANAGE,()->text.text("tab_manage"),this::manage)),selected,
-            next->{if(!closed&&!closing&&!model.confirming()){selected.set(next);materials.poll(next==Section.MATERIALS);}},
+            next->{if(!closed&&!closing&&!model.confirming()){selected.set(next);materials.poll(next==Section.MATERIALS);supply.poll(next==Section.MATERIALS);}},
             new SceneTabs.Options().variant(SceneTabs.Variant.SEGMENTED)).node().padding(12));
         footer(panel);
         root=SceneLayouts.overlay().add(PanelStyle.frame(page,panel,true,94,60,44));
@@ -72,12 +74,12 @@ final class InstancePanel implements AutoCloseable {
             direction(pair,axis,false);direction(pair,axis,true);
         }
         ui.text(order,()->model.running()||model.constructionBusy()?text.text("order_locked"):"",true);
-        SceneNode restore=ui.card(body);ui.heading(restore,"restore_title");
-        ui.text(restore,()->text.text(model.originalOrientation()?"restore_summary":"restore_semantic_summary"),true);ui.label(restore,"restore_close_hint",true);
+        SceneNode restore=ui.card(body);ui.text(restore,()->text.text(model.creative.get()?"restore_title":"survival_title"),false);
+        ui.text(restore,()->text.text(!model.creative.get()?"survival_summary":model.originalOrientation()?"restore_summary":"restore_semantic_summary"),true);
+        ui.label(restore,"restore_close_hint",true);
         button(ui.actions(restore),"transform_reset",PanelStyle.ActionStyle.STANDARD,
             ()->model.canMove()&&!model.originalOrientation(),model::resetOrientation)
             .bind(NodeBinding.value(()->!model.originalOrientation(),SceneNode::visible));
-        ui.text(body,()->model.creative.get()?"":text.text("survival_unavailable_hint"),true);
         return container;
     }
     private SceneNode position(){
@@ -114,24 +116,24 @@ final class InstancePanel implements AutoCloseable {
         viewport.bind(NodeBinding.value(()->{SingleplayerSession.RestoreStatus restore=model.restore.get();
             return !model.notice.get().isEmpty()||restore!=null&&!restore.detail.isEmpty()||!model.feedback().isEmpty();},SceneNode::visible));
         SceneNode actions=ui.actions(footer);
-        button(actions,"restore_start",PanelStyle.ActionStyle.PRIMARY,model::canStart,model::askRestore)
+        button(actions,()->text.text(model.creative.get()?"restore_start":"survival_start"),PanelStyle.ActionStyle.PRIMARY,model::canStart,model::askRestore)
             .bind(NodeBinding.value(()->!model.running(),SceneNode::visible));
         button(actions,"restore_stop",PanelStyle.ActionStyle.STANDARD,model::canStop,model::stop)
             .bind(NodeBinding.value(model::running,SceneNode::visible));
         button(actions,"return_world",PanelStyle.ActionStyle.QUIET,()->true,this::leave);
     }
     private SceneNode confirmation(boolean remove){
-        String title=remove?"interaction_remove_confirm_title":"restore_confirm_title";
-        SceneNode header=PanelStyle.column();ui.heading(header,title);
+        ReadableSignal<String> title=()->text.text(remove?"interaction_remove_confirm_title":model.creative.get()?"restore_confirm_title":"survival_confirm_title");
+        SceneNode header=PanelStyle.column();ui.text(header,title,false);
         SceneNode body=PanelStyle.full(PanelStyle.column()).scrollable(true).clip(true);
-        ui.text(body,()->text.text(remove?"interaction_remove_confirm_hint":model.originalOrientation()?"restore_confirm_hint":"restore_semantic_confirm_hint",PanelStyle.shortId(model.id)),true);
-        if(!remove)ui.text(body,()->text.text(model.originalOrientation()?"restore_warning":"restore_semantic_warning"),true);
+        ui.text(body,()->text.text(remove?"interaction_remove_confirm_hint":!model.creative.get()?"survival_confirm_hint":model.originalOrientation()?"restore_confirm_hint":"restore_semantic_confirm_hint",PanelStyle.shortId(model.id)),true);
+        if(!remove)ui.text(body,()->text.text(!model.creative.get()?"survival_warning":model.originalOrientation()?"restore_warning":"restore_semantic_warning"),true);
         SceneNode actions=SceneLayouts.wrap(8);
         SceneNode cancel=button(actions,"cancel",PanelStyle.ActionStyle.STANDARD,()->!model.operating.get(),model::cancelConfirm);
-        button(actions,remove?"interaction_remove_confirm":"restore_confirm",PanelStyle.ActionStyle.DANGER,
+        button(actions,()->text.text(remove?"interaction_remove_confirm":model.creative.get()?"restore_confirm":"survival_confirm"),PanelStyle.ActionStyle.DANGER,
             ()->remove?model.removeConfirm.get()&&model.canRemove():model.confirm.get()&&model.canStart(),remove?model::remove:model::start);
         return SceneDialog.create(page,page.theme(),remove?model.removeConfirm:model.confirm,
-            ()->new SceneDialog.Options(text.text(title),PanelStyle.em(page)*38,
+            ()->new SceneDialog.Options(title.get(),PanelStyle.em(page)*38,
                 Math.max(1,Math.min(page.viewportHeight().get()-PanelStyle.em(page)*2,PanelStyle.em(page)*(remove?15:19)))),
             new SceneDialog.Content(header,body,actions,cancel,model::cancelConfirm));
     }
@@ -145,10 +147,13 @@ final class InstancePanel implements AutoCloseable {
             .size(Size.fill(1),Size.natural());
     }
     private SceneNode button(SceneNode parent,String key,PanelStyle.ActionStyle style,ReadableSignal<Boolean> enabled,Runnable action){
-        return ui.button(parent,()->text.text(key),style,
+        return button(parent,()->text.text(key),style,enabled,action);
+    }
+    private SceneNode button(SceneNode parent,ReadableSignal<String> label,PanelStyle.ActionStyle style,ReadableSignal<Boolean> enabled,Runnable action){
+        return ui.button(parent,label,style,
             SceneCommand.of(()->!closed&&!closing&&model.current()&&enabled.get(),action));
     }
-    void poll(){if(closed||closing)return;if(!model.current()){leave();return;}model.poll();materials.poll(selected.get()==Section.MATERIALS);}
-    private void leave(){if(closed||closing)return;closing=true;materials.close();model.close();onLeave.run();}
-    @Override public void close(){if(closed)return;closed=true;materials.close();model.close();}
+    void poll(){if(closed||closing)return;if(!model.current()){leave();return;}model.poll();materials.poll(selected.get()==Section.MATERIALS);supply.poll(selected.get()==Section.MATERIALS);}
+    private void leave(){if(closed||closing)return;closing=true;supply.close();materials.close();model.close();onLeave.run();}
+    @Override public void close(){if(closed)return;closed=true;supply.close();materials.close();model.close();}
 }
