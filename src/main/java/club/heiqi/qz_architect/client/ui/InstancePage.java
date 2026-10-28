@@ -10,6 +10,7 @@ import club.heiqi.uilib.ui.scene.control.SceneImage;
 import club.heiqi.uilib.ui.scene.image.ImageSource;
 import club.heiqi.uilib.ui.scene.image.ImageOptions;
 import club.heiqi.uilib.ui.scene.layout.Size;
+import club.heiqi.uilib.ui.scene.layout.SceneLayouts;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
@@ -101,9 +102,10 @@ final class InstancePage {
                 return stack==null?ImageSource.parse("item:"+material.get().identity,null)
                     :new MinecraftItemSource(stack);
             });
-            return SceneImage.create(page,
+            // 外层由材料视图决定尺寸；图片选项随名称或语言更新时只填满外层，避免覆盖槽位尺寸。
+            return SceneLayouts.overlay().add(SceneImage.create(page,
                 MinecraftImageServices.shared().images(),source,
-                ()->ImageOptions.defaults().size(Size.fixed(PanelStyle.em(page)*3),Size.fixed(PanelStyle.em(page)*3)).tooltip(true).alt(materialName(material.get()))).own(owner);
+                ()->ImageOptions.defaults().size(Size.fill(1),Size.fill(1)).tooltip(true).alt(materialName(material.get())))).own(owner);
         }
         @Override public HorizontalFacing forward(){return forward;}
         @Override public boolean canGrab(){return current()&&client.toolController().canGrab();}
