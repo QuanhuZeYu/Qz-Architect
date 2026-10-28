@@ -10,6 +10,7 @@ import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.layout.Size;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
 import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
+import club.heiqi.uilib.ui.scene.semantics.SceneSemantics;
 
 /** 详情复用页面级数量草稿，选择或窗口重排不把操作状态放进虚拟卡片。 */
 final class MaterialDetailView {
@@ -32,9 +33,10 @@ final class MaterialDetailView {
         ui.text(body,()->text.text(MaterialPreparationView.state(item.get())),false);
         MaterialPreparationView.metrics(ui,text,body,item);
         ui.label(body,"preparation_scope_hint",true);
-        ui.label(body,"preparation_quantity",false);
+        SceneNode quantityLabel=ui.label(body,"preparation_quantity",false);
         body.add(SceneTextField.create(page,model.amount,page.theme(),()->!model.canTransfer(),submission->model.amount.accept(submission,submission.text),
-            SceneTextField.SubmitPolicy.INPUT,()->text.text("preparation_quantity")));
+            SceneTextField.SubmitPolicy.INPUT,()->text.text("preparation_quantity"))
+            .bind(NodeBinding.semantics(()->SceneSemantics.builder().labelledBy(quantityLabel).build())));
         ui.text(body,()->model.quantity()>0?"":text.text("preparation_quantity_error"),true);
         SceneNode shortcuts=ui.actions(body);
         ui.button(shortcuts,()->text.text("preparation_use_loadable"),PanelStyle.ActionStyle.QUIET,
@@ -42,9 +44,9 @@ final class MaterialDetailView {
         ui.button(shortcuts,()->text.text("preparation_use_stored"),PanelStyle.ActionStyle.QUIET,
             SceneCommand.of(()->item.get().stored>0,()->model.amount.reset(Long.toString(item.get().stored))));
         SceneNode actions=ui.actions(body);
-        ui.retainedButton(actions,()->text.text("preparation_load_amount"),PanelStyle.ActionStyle.PRIMARY,()->item.get().loadable()>0,
+        ui.retainedButton(actions,()->text.text("preparation_load_amount"),PanelStyle.ActionStyle.PRIMARY,()->item.get().loadable()>0&&!supply.locked(),
             SceneCommand.of(()->model.canTransfer()&&model.quantity()>0,()->model.replenish(item.get(),model.quantity())));
-        ui.retainedButton(actions,()->text.text("preparation_withdraw_amount"),PanelStyle.ActionStyle.STANDARD,()->item.get().stored>0,
+        ui.retainedButton(actions,()->text.text("preparation_withdraw_amount"),PanelStyle.ActionStyle.STANDARD,()->item.get().stored>0&&!supply.locked(),
             SceneCommand.of(()->model.canTransfer()&&model.quantity()>0,()->model.withdraw(item.get(),model.quantity())));
         ui.text(body,()->MaterialPreparationView.feedback(text,supply,item.get().key),false);
         return body;

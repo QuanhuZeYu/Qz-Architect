@@ -17,6 +17,7 @@ import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.layout.Size;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
 import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
+import club.heiqi.uilib.ui.scene.semantics.SceneSemantics;
 
 /** 一种精确材料对应一张备料卡片，数字与操作就近呈现。 */
 final class MaterialPreparationView {
@@ -25,11 +26,13 @@ final class MaterialPreparationView {
     MaterialPreparationView(ScenePageContext page,PanelStyle ui,PanelText text,MaterialPreparationModel model,MaterialSupplyModel supply,InstancePort port,Consumer<MaterialPreparation.Item> choose){
         node=PanelStyle.full(PanelStyle.column()).gap(4);
         SceneNode query=PanelStyle.row(6);node.add(query);
-        query.add(SceneSearchField.create(page,model.search,page.theme(),submission->{
+        SceneSearchField.View search=SceneSearchField.create(page,model.search,page.theme(),submission->{
             model.search.accept(submission,submission.text);model.search(submission.text);
         },SceneTextField.SubmitPolicy.INPUT,()->text.text("materials_search"),()->text.text("search_clear"),()->{
             model.search.reset("");model.search("");
-        }).node.size(Size.fill(1),Size.natural()).bind(NodeBinding.value(model::available,SceneNode::enabled)));
+        });
+        search.editor.bind(NodeBinding.semantics(()->SceneSemantics.builder().name(text.text("materials_search")).build()));
+        query.add(search.node.size(Size.fill(1),Size.natural()).bind(NodeBinding.value(model::available,SceneNode::enabled)));
         List<SceneSelect.Option<MaterialPreparation.Filter>> filters=new ArrayList<>();
         for(MaterialPreparation.Filter value:MaterialPreparation.Filter.values())
             filters.add(new SceneSelect.Option<>(value,()->text.text("preparation_filter_"+value.name().toLowerCase(Locale.ROOT))));
@@ -65,7 +68,7 @@ final class MaterialPreparationView {
             MaterialBackpackView.details(text,row.get().material.damage,row.get().material.dataBytes()>0,key)));
         SceneNode actions=PanelStyle.row(6);card.add(actions);
         SceneNode load=ui.retainedButton(actions,()->text.text(row.get().missing==0?"preparation_ready":"preparation_load"),PanelStyle.ActionStyle.PRIMARY,
-            ()->row.get().loadable()>0,SceneCommand.of(()->model.canTransfer()&&row.get().loadable()>0,()->model.replenish(row.get(),row.get().missing)))
+            ()->row.get().loadable()>0&&!supply.locked(),SceneCommand.of(()->model.canTransfer()&&row.get().loadable()>0,()->model.replenish(row.get(),row.get().missing)))
             .size(Size.fill(1),Size.natural());
         grid.track(key,"load",load);
         grid.track(key,"more",ui.button(actions,()->text.text("preparation_more"),PanelStyle.ActionStyle.QUIET,SceneCommand.of(()->true,()->choose.accept(row.get()))));
