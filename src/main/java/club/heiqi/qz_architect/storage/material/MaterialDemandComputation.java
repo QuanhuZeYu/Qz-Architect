@@ -63,7 +63,7 @@ final class MaterialDemandComputation {
             if (resolution == null) {
                 resolution = resolver.resolve(new Unit(body.record(ref), Collections.emptyList()));
                 long bytes = 64;
-                for (MaterialDemand.Row row : resolution.rows) bytes += 64L + row.identity.length() * 2L;
+                for (MaterialDemand.Row row : resolution.rows) bytes = Math.addExact(bytes, row.memoryBytes());
                 if (entries.size() >= 256 || cacheBytes + bytes > 1024 * 1024) { entries.clear(); cacheBytes = 0; }
                 if (bytes <= 1024 * 1024) { entries.put(ref, resolution); cacheBytes += bytes; }
             }

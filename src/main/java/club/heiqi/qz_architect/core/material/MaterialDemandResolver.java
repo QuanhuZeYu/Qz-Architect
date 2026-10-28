@@ -11,7 +11,7 @@ import club.heiqi.qz_architect.core.content.ContentRegistry;
 /** 独立的语义到材料职责。贡献者只消费不可变语义，不接收世界 Actual 或建造 compare。
  * 能力须可在后台调用；行为变化须重新注册替换，注册版本是缓存失效依据。
  * 注册替换沿用 ContentRegistry 的 provider/replaces 冲突裁决。
- * 没有声明、语义不完整或需要此接口无法表达的物品数据时返回未解算，不能用空需求冒充。 */
+ * 没有声明或资料不足时返回未解算；平台可提供规范化不透明物品资料，核心保留精确变体。 */
 public final class MaterialDemandResolver {
     public interface Capability { Resolution resolve(Unit unit) throws IOException; }
     public static final class Member {

@@ -38,7 +38,7 @@ final class MaterialDemandView {
         },true);
         SceneNode grid=SceneLayouts.wrap(()->Math.max(6,PanelStyle.em(page)*3/4));body.add(grid);
         grid.bind(NodeBinding.value(model::available,SceneNode::visible));
-        grid.bind(NodeBinding.repeat(model.rows,row->row.identity+":"+row.damage,row->card(page,ui,text,port,row)));
+        grid.bind(NodeBinding.repeat(model.rows,MaterialDemand.Row::key,row->card(page,ui,text,port,row)));
         container.add(ScenePagination.create(page,page.theme(),()->text.text("page",model.index.get()+1),
             ()->text.text("first_page"),SceneCommand.of(()->model.available()&&!model.loading.get()&&model.index.get()>0,model::first),
             ()->text.text("next_page"),SceneCommand.of(()->model.available()&&!model.loading.get()&&model.next.get()!=null,model::next)));

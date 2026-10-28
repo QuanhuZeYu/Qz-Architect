@@ -42,7 +42,7 @@ final class MaterialDemandService implements AutoCloseable {
         this.directory = directory; this.worker = worker; this.post = post; this.active = active;
         VanillaMaterialDemand.register(resolver, VanillaMaterialItems.snapshot());
         MalisisDoorsMaterialDemand.register(resolver, MalisisDoorsMaterialItems.snapshot());
-        InventoryMaterialDemand.register(resolver);
+        InventoryMaterialDemand.register(resolver, club.heiqi.qz_architect.platform.forge.content.ForgeInventoryMaterialItems::resolve);
         // 创造复原来源备份只是主体凭据，不重复解释为独立内容或材料。
         resolver.register(club.heiqi.qz_architect.core.content.ContentRecord.ANNEX, "forge:creative_block_source", "qz:forge", null,
             unit -> MaterialDemandResolver.Resolution.empty());

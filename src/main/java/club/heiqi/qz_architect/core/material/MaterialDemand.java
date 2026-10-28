@@ -8,24 +8,58 @@ import java.util.Objects;
 /** 整份蓝图的材料总需求；不读取世界，不扣库存，不表达建造进度。 */
 public final class MaterialDemand {
     public static final int MAX_ROWS = 64;
+    public static final int MAX_DATA_BYTES = 16 * 1024 * 1024;
+    public static final long MAX_PAGE_BYTES = 32L * 1024 * 1024;
     public static final int MAX_IDENTITY_LENGTH = 4096;
     private MaterialDemand() {}
 
-    /** 精确注册物品身份和 damage；需要额外物品数据才能确定的材料必须保持未解算。 */
+    /** 平台运行时提供规范化的不透明物品资料；核心仅保留和比较，完整来源仍归蓝图。 */
     public static final class Row {
         public final String identity;
         public final int damage;
         public final long count;
-        public Row(String identity, int damage, long count) {
+        private final byte[] data;
+        private final String bindingKey;
+        public Row(String identity, int damage, long count) { this(identity, damage, count, null); }
+        public Row(String identity, int damage, long count, byte[] data) {
             this.identity = Objects.requireNonNull(identity);
             if (!identity.contains(":") || identity.length() > MAX_IDENTITY_LENGTH || damage < 0 || count <= 0)
                 throw new IllegalArgumentException("材料身份、damage 或数量无效");
             this.damage = damage;
             this.count = count;
+            if (data != null && data.length > MAX_DATA_BYTES) throw new IllegalArgumentException("物品资料超过额度");
+            this.data = data == null ? null : data.clone();
+            this.bindingKey = itemKey();
+        }
+        public byte[] data() { return data == null ? null : data.clone(); }
+        public int dataBytes() { return data == null ? 0 : data.length; }
+        public long memoryBytes() { return 96L + identity.length() * 2L + dataBytes(); }
+        public Row withCount(long quantity) { return new Row(identity, damage, quantity, data); }
+        public int compareItem(Row other) {
+            int order = identity.compareTo(other.identity);
+            if (order != 0) return order;
+            order = Integer.compare(damage, other.damage);
+            if (order != 0) return order;
+            if (data == null || other.data == null) return data == other.data ? 0 : data == null ? -1 : 1;
+            int length = Math.min(data.length, other.data.length);
+            for (int i = 0; i < length; i++) {
+                order = Integer.compare(data[i] & 255, other.data[i] & 255);
+                if (order != 0) return order;
+            }
+            return Integer.compare(data.length, other.data.length);
+        }
+        /** UI 的稳定键；归并使用完整资料比较，摘要只用于绑定。 */
+        public String key() { return bindingKey; }
+        private String itemKey() {
+            try {
+                java.security.MessageDigest hash = java.security.MessageDigest.getInstance("SHA-256");
+                if (data != null) hash.update(data);
+                return identity + ":" + damage + ":" + (data == null ? "none" : java.util.Base64.getEncoder().encodeToString(hash.digest()));
+            } catch (java.security.NoSuchAlgorithmException failure) { throw new IllegalStateException(failure); }
         }
     }
 
-    /** identity 字典序、damage 升序。unresolved 是全内容未解算单元数，不随 query 改变。
+    /** identity 字典序、damage 和平台规范资料升序。unresolved 是全内容未解算单元数，不随 query 改变。
      * 单格主体按实际格位计数，组合按实际语义组计一次，实体和附加记录各自独立。
      * query 按注册 identity 不区分大小写包含筛选；空游标为首页，nextCursor 为 null 表示结束。
      * 游标只对同一内容、材料注册版本及 query 的缓存快照有效；失效通过 Outcome.failed 报告。 */

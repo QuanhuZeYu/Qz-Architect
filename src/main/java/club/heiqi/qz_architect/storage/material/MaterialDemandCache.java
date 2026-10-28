@@ -70,6 +70,7 @@ public final class MaterialDemandCache implements AutoCloseable {
     }
     private MaterialDemand.Page read(Entry entry, String query, long offset) throws IOException {
         List<MaterialDemand.Row> rows = new ArrayList<>(MaterialDemand.MAX_ROWS);
+        long bytes = 0;
         try (RandomAccessFile file = new RandomAccessFile(entry.rows.toFile(), "r")) {
             if (offset < 0 || offset > file.length()) throw stale();
             file.seek(offset);
@@ -78,10 +79,10 @@ public final class MaterialDemandCache implements AutoCloseable {
                 MaterialDemand.Row row = MaterialDemandRows.read(file);
                 if (row == null) return new MaterialDemand.Page(rows, false, null, entry.unresolved);
                 if (!row.identity.toLowerCase(Locale.ROOT).contains(query)) continue;
-                if (rows.size() == MaterialDemand.MAX_ROWS)
+                if (rows.size() == MaterialDemand.MAX_ROWS || !rows.isEmpty() && bytes + row.memoryBytes() > MaterialDemand.MAX_PAGE_BYTES)
                     return new MaterialDemand.Page(rows, true, entry.id + ":" + digest(query) + ":" + position
                         + ":" + digest(entry.secret + ":" + digest(query) + ":" + position), entry.unresolved);
-                rows.add(row);
+                rows.add(row); bytes += row.memoryBytes();
             }
         }
     }

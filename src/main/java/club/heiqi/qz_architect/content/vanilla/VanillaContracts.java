@@ -5,7 +5,8 @@ package club.heiqi.qz_architect.content.vanilla;
  * half TEXT 为 bottom/top。床组成 role TEXT 为 foot/head，分别保留实际捕获的 facing 与 occupied BOOLEAN。
  * 床尾是放置源，组合关联不会补出未捕获的组成。箱子主体只表达 facing，库存独立归属每个格位。
  * qz:inventory 的 slots INT 和 items LIST 明确表达完整普通库存；缺省记录不表达清空目标。
- * items 每项为 slot INT + item PROPERTIES；物品含 identity TEXT、count INT、damage INT，source 是未解释来源。
+ * items 每项为 slot INT + item PROPERTIES；物品含 identity TEXT、count INT、damage INT、has_nbt BOOLEAN。
+ * source 完整保留 NBT 与扩展字段；平台运行时解释物品等同性，语义提取保留完整重组依据。
  * 掉落物位置保留 DOUBLE，yaw/pitch FLOAT 保留来源精度；每个实体独立身份，物品不进入主体去重。
  */
 public final class VanillaContracts {

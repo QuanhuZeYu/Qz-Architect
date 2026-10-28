@@ -33,8 +33,7 @@ final class MaterialDemandRows implements AutoCloseable {
     private int keyBytes;
     MaterialDemandRows(Path directory, BooleanSupplier active) { this.directory = directory; this.active = active; }
     static int compare(MaterialDemand.Row a, MaterialDemand.Row b) {
-        int compare = a.identity.compareTo(b.identity);
-        return compare == 0 ? Integer.compare(a.damage, b.damage) : compare;
+        return a.compareItem(b);
     }
     private void check() throws IOException {
         if (!active.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new IOException("材料汇总用途已结束");
@@ -43,7 +42,7 @@ final class MaterialDemandRows implements AutoCloseable {
         check();
         Long previous = batch.get(row);
         if (previous != null) { batch.put(row, Math.addExact(previous, row.count)); return; }
-        int bytes = 64 + row.identity.length() * 2;
+        int bytes = Math.toIntExact(row.memoryBytes());
         if (batch.size() == MAX_KEYS || keyBytes + bytes > MAX_KEY_BYTES) flush();
         batch.put(row, row.count); keyBytes += bytes;
     }
@@ -57,7 +56,7 @@ final class MaterialDemandRows implements AutoCloseable {
         try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(run)))) {
             for (Map.Entry<MaterialDemand.Row, Long> entry : batch.entrySet()) {
                 check(); MaterialDemand.Row key = entry.getKey();
-                write(out, new MaterialDemand.Row(key.identity, key.damage, entry.getValue()));
+                write(out, key.withCount(entry.getValue()));
             }
         }
         batch.clear(); keyBytes = 0;
@@ -87,7 +86,7 @@ final class MaterialDemandRows implements AutoCloseable {
             while (x != null || y != null) {
                 check(); int order = x == null ? 1 : y == null ? -1 : compare(x, y);
                 if (order == 0) {
-                    write(out, new MaterialDemand.Row(x.identity, x.damage, Math.addExact(x.count, y.count)));
+                    write(out, x.withCount(Math.addExact(x.count, y.count)));
                     x = read(left); y = read(right);
                 } else if (order < 0) { write(out, x); x = read(left); }
                 else { write(out, y); y = read(right); }
@@ -98,6 +97,8 @@ final class MaterialDemandRows implements AutoCloseable {
     private static void write(DataOutput out, MaterialDemand.Row row) throws IOException {
         byte[] bytes = row.identity.getBytes(StandardCharsets.UTF_8);
         out.writeInt(bytes.length); out.write(bytes); out.writeInt(row.damage); out.writeLong(row.count);
+        byte[] data = row.data(); out.writeInt(data == null ? -1 : data.length);
+        if (data != null) out.write(data);
     }
     private static MaterialDemand.Row read(DataInputStream in) throws IOException { return read(in, in.read()); }
     static MaterialDemand.Row read(RandomAccessFile in) throws IOException { return read(in, in.read()); }
@@ -108,7 +109,11 @@ final class MaterialDemandRows implements AutoCloseable {
         byte[] bytes = new byte[length]; in.readFully(bytes);
         try {
             String identity = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
-            return new MaterialDemand.Row(identity, in.readInt(), in.readLong());
+            int damage = in.readInt(); long count = in.readLong(); int dataLength = in.readInt();
+            if (dataLength < -1 || dataLength > MaterialDemand.MAX_DATA_BYTES) throw new IOException("材料物品资料长度无效");
+            byte[] data = dataLength == -1 ? null : new byte[dataLength];
+            if (data != null) in.readFully(data);
+            return new MaterialDemand.Row(identity, damage, count, data);
         } catch (CharacterCodingException | IllegalArgumentException failure) { throw new IOException("材料索引行无效", failure); }
     }
     @Override public void close() throws IOException {
