@@ -58,7 +58,7 @@ final class PreviewOrientation {
             double value=vertices[corner*3+axis];vertices[corner*3+axis]=vertices[(3-corner)*3+axis];vertices[(3-corner)*3+axis]=value;
         }
     }
-    /** 单格目标模型逆映射回来源分区；绘制矩阵再正向映射一次，最终只剩目标模型。 */
+    /** 目标模型逆映射回来源分区，经绘制矩阵正向映射后呈现目标姿态。 */
     void sourceVertex(double[] vertices,int corner,long x,long y,long z,double vx,double vy,double vz){
         double[] target={vx-.5,vy-.5,vz-.5},local={0,0,0};
         for(int row=0;row<3;row++)local[Math.abs(basis[row])-1]=(basis[row]<0?-1:1)*target[row]+.5;

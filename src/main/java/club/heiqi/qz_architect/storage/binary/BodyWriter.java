@@ -56,7 +56,7 @@ public final class BodyWriter implements ContentWriteSession {
             attachmentIndex = new SpillSpatialIndex(directory, "attachment");
             entityIndex = new SpillSpatialIndex(directory, "entity");
         } catch (IOException | RuntimeException failure) {
-            // Windows 不能删除仍打开的临时文件；构造失败时会话尚未交出，必须在此释放。
+            // 构造失败时先关闭已创建的文件，再删除临时资料，满足 Windows 文件释放顺序。
             for (RandomAccessFile file : new RandomAccessFile[] { bodyFile, recordFile, pageFile }) {
                 if (file != null) try { file.close(); } catch (IOException close) { failure.addSuppressed(close); }
             }
@@ -152,7 +152,7 @@ public final class BodyWriter implements ContentWriteSession {
             if (recordIndexes.position() == 0) recordIndexStart = id;
             recordIndexes.putLong(offset).putInt(length);
         } else {
-            // 组合槽回填前已排空顺序缓冲，随机写不会覆盖尚未落盘的目录。
+            // 组合槽回填前先排空顺序缓冲，确保随机写与顺序目录一致。
             records.seek(id * RECORD_INDEX_SIZE);
             metadata.clear(); metadata.putLong(offset).putInt(length);
             records.write(metadata.array(), 0, RECORD_INDEX_SIZE);

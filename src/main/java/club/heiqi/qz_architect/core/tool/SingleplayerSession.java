@@ -14,7 +14,7 @@ import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 
-/** 一次单人世界会话。客户端只读取不可变快照；业务命令经队列回服务器宿主。 */
+/** 单人世界会话向客户端发布不可变快照，业务命令经队列交给服务器宿主。 */
 public final class SingleplayerSession {
     public interface Backend {
         void capture(int dimension, long[] first, long[] second, String name, Consumer<Outcome<UUID>> reply);

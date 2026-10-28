@@ -2,7 +2,7 @@ package club.heiqi.qz_architect.client.appearance;
 
 import club.heiqi.qz_architect.client.PreviewPart;
 
-/** 实体纯外观：位置点附近小盒和朝向条。只消费独立数值，不进入ItemRenderer或实体生命周期。
+/** 独立数值生成位置小盒与朝向条，实体与 ItemRenderer 生命周期归宿主。
  * yaw=0朝南，正yaw朝西，正pitch朝下；backend 按实际恢复边界只变换位置，保留来源朝向。 */
 public final class EntityAppearance {
     private EntityAppearance(){}
@@ -10,7 +10,7 @@ public final class EntityAppearance {
         double y=Math.toRadians(yaw),p=Math.toRadians(pitch);
         return new double[]{-Math.sin(y)*Math.cos(p),-Math.sin(p),Math.cos(y)*Math.cos(p)};
     }
-    /** 六面小盒与六面方向条，固定12面；不会占据或替换方块格位。 */
+    /** 六面小盒与六面方向条共 12 面，作为独立实体标记与方块格位并列展示。 */
     public static double[] face(PreviewPart.EntityMark entity,int side){
         boolean marker=side>=6;side%=6;
         Box box=marker?new Box(-.025,-.025,.125,.025,.025,.375):
@@ -35,7 +35,7 @@ public final class EntityAppearance {
         {1,0,1,1,1,1,0,1,1,0,0,1},
         {0,0,1,0,1,1,0,1,0,0,0,0},
         {1,0,0,1,1,0,1,1,1,1,0,1}};
-        /** 每盒恰好六个四边面；后台可验算同一份顶点，backend不另建几何规则。 */
+        /** 每盒输出六个四边面，由 backend 回放同一份顶点。 */
         public double[] face(int side,String facing){
             double[] vertices=new double[12];for(int i=0;i<4;i++){
                 double[] p=point(CORNERS[side][i*3],CORNERS[side][i*3+1],CORNERS[side][i*3+2],facing);
@@ -44,7 +44,7 @@ public final class EntityAppearance {
         }
         public final double x0,y0,z0,x1,y1,z1;
         Box(double x0,double y0,double z0,double x1,double y1,double z1){this.x0=x0;this.y0=y0;this.z0=z0;this.x1=x1;this.y1=y1;this.z1=z1;}
-        /** 北向局部坐标绕格位中心旋转；输出仍限于本格，不生成其他组成。 */
+        /** 北向局部坐标绕格位中心旋转，输出范围限于当前盒体。 */
         public double[] point(double x,double y,double z,String facing){
             x=x0+(x1-x0)*x;y=y0+(y1-y0)*y;z=z0+(z1-z0)*z;
             if("east".equals(facing))return new double[]{1-z,y,x};

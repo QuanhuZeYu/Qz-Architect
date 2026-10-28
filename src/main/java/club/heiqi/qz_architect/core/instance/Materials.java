@@ -5,7 +5,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 
-/** 需求与精确库存分别表达；needKnown=false时need/missing不能作为需求结论。 */
+/** need/missing 在 needKnown=true 时表达需求结论，stored 独立表达精确库存。 */
 public final class Materials {
     public static final int MAX_ROWS=16,MAX_SOURCES=36,MAX_PACKET=24*1024;
     private Materials(){}

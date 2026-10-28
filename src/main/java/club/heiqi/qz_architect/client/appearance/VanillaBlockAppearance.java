@@ -17,8 +17,8 @@ import net.minecraft.util.IIcon;
 import net.minecraftforge.client.event.TextureStitchEvent;
 import net.minecraftforge.common.MinecraftForge;
 
-/** 复用本仓昨日模型家族；只产出单格局部四边形，绘制始终交给自有 backend。
- * 来源记录的解释仅赋予外观能力，不成为正式语义、建造或转换能力。 */
+/** 模型家族输出单格局部四边形，由自有 backend 绘制。
+ * 来源记录的解释范围限于外观；正式语义、建造与转换能力由各自提供者注册。 */
 public final class VanillaBlockAppearance {
     private static final float GHOST_ALPHA=1.0F;
     public interface Renderer {
@@ -45,7 +45,7 @@ public final class VanillaBlockAppearance {
     public static final class TextureEvents {
         @SubscribeEvent public void before(TextureStitchEvent.Pre event){VanillaGhostTextures.register(event.map);}
     }
-    /** 只在客户端线程执行：历史模型短暂调整共享 Block bounds，并在 finally 中恢复。 */
+    /** 客户端线程编译模型；模型对共享 Block bounds 的临时调整在 finally 中恢复。 */
     public AppearanceMesh compile(PreviewPart part,PreviewPart.Cell cell,boolean terrain){
         String identity=cell.record.contract;
         if(!ContentRecord.ENTRY.equals(cell.record.ref.partition)){
@@ -93,7 +93,7 @@ public final class VanillaBlockAppearance {
         if(block==null||block==Blocks.air&&!"minecraft:air".equals(identity))return null;
         return new BlockAccess.State(block,metadata);
     }
-    /** 后台只提取白名单标量，返回值不持有原始 NBT 或实体实例；附件先拆实际 data 包装。 */
+    /** 后台从实际 data 包装提取白名单标量；返回独立快照，原始 NBT 归来源读取层。 */
     public static SemanticValue snapshot(ContentRecord record)throws IOException{
         SemanticValue value=source(record);if(value==null)return null;
         String identity=text(value,"identity");String expected;String[] bytes;String[] ints;String[] floats;
@@ -109,7 +109,7 @@ public final class VanillaBlockAppearance {
     }
 
     boolean appendModel(ModelContext context, AppearanceMesh.Builder output, BlockAccess access, Block block, int metadata) {
-        // 原版活板门的静态能力按注册身份保留；替换 renderId 和现场实体不能使其退化为占位。
+        // 原版活板门按注册身份选取 metadata 静态模型，替换方块的 renderId 与现场实体由宿主管理。
         if ("minecraft:trapdoor".equals(Block.blockRegistry.getNameForObject(block)))
             return VanillaTrapdoorGhostModel.append(context, output, access, block);
         VanillaTileGhostModels.Model tile = VanillaTileGhostModels.select(block);

@@ -16,7 +16,7 @@ import net.minecraft.item.ItemBlock;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.util.IIcon;
 
-/** 原版器具模型；形态与纹理状态只转换为自有四边形，不调用世界渲染器。 */
+/** 原版器具的形态与纹理状态生成自有四边形，由预览 backend 绘制。 */
 @SideOnly(Side.CLIENT)
 final class VanillaUtilityGhostModels {
     private static final int[] OFFSET_X = { 0, 0, 0, 0, -1, 1 };
@@ -93,7 +93,7 @@ final class VanillaUtilityGhostModels {
             double angle = Math.PI / 2 + slot * Math.PI * 2 / 3;
             double x = .5 + .5 * Math.sin(angle);
             double z = .5 + .5 * Math.cos(angle);
-            // 同一图集的左右半幅分别表示已插瓶和空瓶位；不能用整体 metadata 选一张图。
+            // 图集左右半幅分别表示已插瓶与空瓶位，按各槽位的 metadata 位选择。
             double outerU = (metadata & (1 << slot)) == 0 ? 1 : 0;
             VanillaGhostGeometry.quad(context, output, bottles,
                 new double[][] { { .5, 1, .5 }, { .5, 0, .5 }, { x, 0, z }, { x, 1, z } },
@@ -205,7 +205,7 @@ final class VanillaUtilityGhostModels {
             anvil.anvilRenderSide = 3;
             top = anvil.getIcon(1, metadata);
         } finally {
-            // 原版只把此字段当作取纹理的临时选择器，必须还原以免污染后续物品或世界绘制。
+            // anvilRenderSide 是共享纹理选择器，取样后恢复原值，供后续物品与世界绘制继续使用。
             anvil.anvilRenderSide = oldRenderSide;
         }
         int direction = metadata & 3;

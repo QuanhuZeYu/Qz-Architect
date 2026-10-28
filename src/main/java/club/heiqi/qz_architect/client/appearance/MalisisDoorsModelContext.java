@@ -75,7 +75,7 @@ final class MalisisDoorsModelContext {
             }
         }
     }
-    /** 预期的缺能力结果只由本适配器捕获，不将其伪报为程序异常。 */
+    /** 缺能力由本适配器捕获并返回空模型，其余异常由上层携上下文报告。 */
     static final class ModelUnavailable extends RuntimeException {
         private static final long serialVersionUID = 1L;
         ModelUnavailable() { super(null, null, false, false); }

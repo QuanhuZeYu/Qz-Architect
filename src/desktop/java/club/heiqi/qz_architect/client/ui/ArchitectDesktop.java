@@ -85,7 +85,7 @@ public final class ArchitectDesktop {
         }
         private void selectLanguage(String selected){
             if(closed)return;
-            // 语言资源加载离开输入状态域；发布经 LocalizationBinding 回域，旧页面不接收完成。
+            // 语言资源由后台加载，经 LocalizationBinding 回域发布；页面关闭后丢弃完成回执。
             CompletableFuture.runAsync(()->{
                 try{language.select(selected);}catch(java.io.IOException failure){throw new java.io.UncheckedIOException(failure);}
             },languageLoader).whenComplete((ignored,failure)->page.domain().enqueue(()->{

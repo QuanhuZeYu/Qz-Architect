@@ -21,10 +21,10 @@ import club.heiqi.qz_architect.platform.forge.content.VanillaMaterialItems;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.qz_architect.storage.construction.ConstructionBackend;
 
-/** 宿主主线程装配正式内容与世界端口；唯一作业复用共享后台、调度及内存额度。 */
+/** 宿主线程装配内容贡献者与世界端口；单一活动作业复用共享后台、调度器和内存额度。 */
 public final class ForgeConstructionFactory {
     private ForgeConstructionFactory(){}
-    /** 安装物品由宿主注册表提供，床明确使用物品契约，不猜BlockBed对应的ItemBlock。 */
+    /** 安装物品由宿主注册表解析，床使用 minecraft:bed 物品契约。 */
     static Map<String,ScanJob.Material> materials(){
         Map<String,ScanJob.Material> materials=new HashMap<>();
         for(Map.Entry<String,MaterialDemand.Row> entry:VanillaMaterialItems.snapshot().entrySet()) {

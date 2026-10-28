@@ -71,7 +71,7 @@ final class VanillaGhostGeometry {
             double x = corner[0] == 0 ? minX : maxX;
             double y = corner[1] == 0 ? minY : maxY;
             double z = corner[2] == 0 ? minZ : maxZ;
-            // 非对称小件不能一律用 1-u 翻转。
+            // 非对称小件按自身盒边界翻转取样区间。
             double u = faceU(side, x, z, minX, maxX, minZ, maxZ);
             double v = side < 2 ? z : 1 - y;
             output.vertex((float) (originX + x), (float) (originY + y), (float) (originZ + z),

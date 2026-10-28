@@ -8,7 +8,7 @@ import club.heiqi.qz_architect.core.tool.SingleplayerSession;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 
-/** 实例库存与背包只按进入、翻页和手动操作读取；精确身份与数量由服务端裁决。 */
+/** 进入、翻页和手动操作触发库存与背包读取；精确身份与数量由服务端裁决。 */
 final class MaterialSupplyModel implements AutoCloseable {
     final Signal<Materials.Page> snapshot;
     final Signal<List<Materials.Row>> rows;
@@ -49,7 +49,7 @@ final class MaterialSupplyModel implements AutoCloseable {
     private void request(String cursor,int index){
         if(closed)return;
         requestedCursor=cursor;requestedIndex=index;version++;pending=true;loading.set(true);
-        // 旧事实留在原位供阅读；loading 禁用转移，回执再按稳定键替换，避免刷新造成焦点和滚动跳动。
+        // loading 期间保留旧事实并关闭转移资格，回执按稳定键替换，保持焦点与滚动位置。
         poll(active);
     }
     private void dispatch(){
@@ -84,7 +84,7 @@ final class MaterialSupplyModel implements AutoCloseable {
             if(closed||!instance.current())return;
             instance.operating.set(false);moving.set(false);instance.poll();
             if(outcome.success())result.set(outcome.value);else problem.set(outcome.error);
-            // 只刷新读事实，保留当前页及槽位；部分移动和过期失败均不重放转移命令。
+            // 转移命令单次提交；部分移动或过期失败后按当前页和槽位回读事实，后续转移由新操作触发。
             request(cursor,index.get());
         });
         try{action.accept(reply);}

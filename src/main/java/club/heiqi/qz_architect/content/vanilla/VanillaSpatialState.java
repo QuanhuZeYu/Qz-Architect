@@ -7,8 +7,8 @@ import java.util.TreeMap;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
-/** 共同姿态：方向、无向轴、附着面、半部、连接面与铰链。数值来源编码不进入本类。
- * up 是内容固有的上方；编码器不能表达变换后的 up 时，完整来源由恢复入口保留。
+/** 共同姿态表达方向、无向轴、附着面、半部、连接面与铰链；宿主适配器负责数值编码。
+ * up 是内容固有的上方；变换后的 up 编码失败时，恢复入口保留完整来源。
  * connections 是以逗号分隔并排序的面集合；heading_half_degrees 是从南向西递增的半度角。
  */
 public final class VanillaSpatialState {

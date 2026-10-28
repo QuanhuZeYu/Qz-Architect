@@ -10,9 +10,9 @@ import club.heiqi.qz_architect.core.content.RecordRefs;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.storage.ContentReader;
 
-/** 从正式组合中取得实际格位；不解释来源，不因角色或方向补出未捕获的成员。 */
+/** 按正式组合声明解析实际捕获的格位，来源资料由内容适配器解释。 */
 public final class ConstructionTargets {
-    /** 当前能力只需双格闭包，较大的正式组合保留为未适配，不在宿主机会展开。 */
+    /** 当前能力支持双格闭包，更大的正式组合整体保留为未适配。 */
     public static final int MAX_MEMBERS=2;
     private ConstructionTargets() {}
     public static ScanJob.Target resolve(ContentReader reader,ScanJob.Target position)throws IOException {
@@ -29,7 +29,7 @@ public final class ConstructionTargets {
             Map<String,SemanticValue> fields=value.propertyValues();
             long x=coordinate(fields,"x"),y=coordinate(fields,"y"),z=coordinate(fields,"z");
             ContentRecord content=reader.record(RecordRefs.read(fields.get("content")));
-            // SOURCE是合法但未适配的主体；异种组合也不能拆成独立格位冒充支持。
+            // SOURCE 主体及异种组合整体保留为未适配，组合能力负责解释完整成员。
             if(!content.ref.partition.equals(ContentRecord.ENTRY)||!record.contract.equals(content.contract))
                 return new ScanJob.Target(position.x,position.y,position.z,position.ref,record,Collections.emptyList());
             ScanJob.Target member=new ScanJob.Target(x,y,z,content.ref,content,Collections.emptyList());members.add(member);

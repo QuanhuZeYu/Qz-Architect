@@ -6,7 +6,7 @@ import net.minecraft.item.ItemStack;
 import net.minecraft.world.World;
 import club.heiqi.qz_architect.QzArchitect;
 
-/** 客户端只发起工具交互，业务由正式服务端裁决。 */
+/** 客户端发起工具交互，服务端裁决业务。 */
 public final class ToolItem extends Item {
     public final ArchitectTools.Kind kind;
     ToolItem(ArchitectTools.Kind kind,String name){

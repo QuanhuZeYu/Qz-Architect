@@ -12,7 +12,7 @@ import club.heiqi.qz_architect.core.job.JobScheduler;
 import club.heiqi.qz_architect.core.library.BlueprintLibrary;
 import club.heiqi.qz_architect.storage.construction.ScanLedger;
 
-/** 扫描与施工共享相同正式贡献者、固定变换及有界组现场端口。 */
+/** 扫描与施工共用内容贡献者、固定变换和有界安装组现场端口。 */
 public final class ForgeScanFactory {
     private ForgeScanFactory(){}
     public static ScanJob start(InstanceFacts fixed,WorldServer world,BlueprintLibrary library,Path resultsRoot,

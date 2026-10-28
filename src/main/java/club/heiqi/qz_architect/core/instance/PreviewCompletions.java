@@ -5,7 +5,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 
-/** 当前连接内局部完成读取；游标只用于同一实例、轮次及4³局部，不是操作身份。 */
+/** 当前连接内的局部完成读取，游标用于同一实例、轮次及 4³ 局部分页，操作身份由业务协议维护。 */
 public final class PreviewCompletions {
     public static final int EDGE=4,MAX_ROWS=128,MAX_VISITS=256;
     private PreviewCompletions(){}

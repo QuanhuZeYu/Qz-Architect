@@ -16,7 +16,7 @@ import club.heiqi.qz_architect.platform.forge.content.ForgeVanillaStateCodec;
 import club.heiqi.qz_architect.platform.forge.content.MalisisDoorsStateCodec;
 import net.minecraft.nbt.NBTTagCompound;
 
-/** 外观只消费已有内容姿态；编码失败沿恢复入口保留来源方向，在目标格位重新生成模型。 */
+/** 外观沿用内容姿态合同；编码失败时按恢复语义保留来源方向，在目标格位重新生成模型。 */
 public final class AppearanceTransforms {
     private AppearanceTransforms() { }
     public static final class Result {
@@ -44,18 +44,18 @@ public final class AppearanceTransforms {
                 else data=replace(data,"Rot",SemanticValue.byteValue((byte)(next.propertyValues().get("heading_half_degrees").bits()/45)));
             }
         }
-        // 原版活板门静态外观只依赖 metadata，保存的模组实体字段不构成其模型缺口。
+        // 原版活板门由 metadata 提供完整静态外观，模组实体字段归独立模型解释。
         if(malisis&&data!=null&&!"minecraft:trapdoor".equals(identity)){
             NBTTagCompound fields=MalisisDoorsSnapshot.data(data);
             if(fields.hasKey("BlockID")&&fields.getInteger("BlockID")!=0)
                 return new Result(record,data,"复制方块的嵌套状态尚不能确定目标外观");
-            // 小快照没有完整恢复事务需要的关联来源。只对确实包含这些字段的格位显示缺能力原因。
+            // 快照的关联来源限于已提取字段；包含嵌套姿态或多格链接的格位报告缺能力原因。
             for(String name:new String[]{"multiBlock","mainBlockSet","copiedTileEntity","frame","topMaterial","bottomMaterial","block1","block2","block"}){
                 if(fields.hasKey(name)&&(!"mainBlockSet".equals(name)||fields.getBoolean(name)))
                     return new Result(record,data,"该外观包含嵌套姿态或多格链接，尚不能确定目标状态");
             }
         }
-        // 未语义化身份与不可表达姿态维持来源状态；位置已经由目标视图变换，绝不旋转旧实例。
+        // 未语义化身份与不可表达姿态沿用来源状态；目标视图变换位置，并按该状态重新生成模型。
         if(after<0)after=before;
         if("forge:block_source".equals(record.contract))
             return new Result(new ContentRecord(record.ref,record.contract,replace(record.value,"metadata",SemanticValue.intValue(after))),data,null);

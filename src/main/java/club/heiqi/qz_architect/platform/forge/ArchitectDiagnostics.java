@@ -8,7 +8,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Properties;
 
-/** 诊断配置只由文件工作者保存；不可变快照使客户端与宿主立即读到同一配置。 */
+/** 文件工作者负责保存诊断配置；客户端与宿主共享即时发布的不可变快照。 */
 public final class ArchitectDiagnostics {
     private static final class Settings {
         final boolean debug, efficiency;

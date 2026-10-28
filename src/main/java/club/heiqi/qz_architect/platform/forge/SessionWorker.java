@@ -6,7 +6,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
-/** 会话内的单一后台 owner；普通任务有界，关闭尾任务独占预留位置，不回退到宿主执行。 */
+/** 会话内任务由单一后台工作者执行；普通任务有界，关闭尾任务独占预留位置，队满时报告拒绝。 */
 final class SessionWorker extends ThreadPoolExecutor {
     private final Semaphore slots;
     private final String purpose;
@@ -28,7 +28,7 @@ final class SessionWorker extends ThreadPoolExecutor {
 
     String busyMessage() { return purpose + "任务队列已满或已关闭，请稍后重试"; }
 
-    /** 与接纳普通任务互斥；预留位置保证缓存等资源仍由本 owner 在所有在途工作之后释放。 */
+    /** 关闭与普通任务接纳互斥；预留尾任务由本工作者在在途任务结束后释放缓存等资源。 */
     synchronized void finish(Runnable cleanup) {
         if (isShutdown()) return;
         super.execute(() -> { try { cleanup.run(); } finally { drained.run(); } });

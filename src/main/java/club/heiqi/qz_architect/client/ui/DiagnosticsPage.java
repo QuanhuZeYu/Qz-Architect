@@ -17,7 +17,7 @@ import club.heiqi.uilib.ui.settings.SettingsFields;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiScreen;
 
-/** 配置草稿归页面；保存独立于世界与页面，回执只能更新仍在前台的同一页。
+/** 配置草稿归页面；保存独立于世界与页面，回执更新范围限于仍在前台的同一页。
  * 配置字段沿正式 UILib 控件呈现，与工具页共用视口、透明表面及固定操作区。 */
 public final class DiagnosticsPage {
     private DiagnosticsPage() {}
@@ -46,7 +46,7 @@ public final class DiagnosticsPage {
         private String problem="";
         private boolean closed,leaving,edited;
         Surface(ScenePageContext page,ClientRuntime client,GuiScreen parent,Surface[] surface) {
-            // 挂载时 enabled 绑定立即核验页身份，必须先登记本次 Surface。
+            // 先登记 Surface 身份，供挂载时立即求值的 enabled 绑定核验。
             this.client=client;this.parent=parent;surface[0]=this;page.own(this);
             debug=page.domain().signal(ArchitectDiagnostics.debugEnabled());efficiency=page.domain().signal(ArchitectDiagnostics.efficiencyEnabled());
             message=page.domain().signal("");

@@ -11,7 +11,7 @@ import java.util.List;
 import java.util.Map;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 
-/** 首版类型标签等于 Type 的固定声明顺序；不提供旧格式迁移。限额作用于单个片段。 */
+/** 类型标签沿用 Type 的固定声明顺序，限额作用于单个片段。 */
 public final class ValueCodec {
     public static final int MAX_BYTES = 16 * 1024 * 1024;
     private static final int MAX_DEPTH = 64;

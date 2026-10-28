@@ -4,7 +4,7 @@ import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.ContentRegistry;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 
-/** 平台方块状态解释入口；能力按正式合同或完整来源身份注册，不推定未知模组的模型。 */
+/** 按正式合同或完整来源身份匹配状态能力；未知身份返回空，由上层显示占位。 */
 final class AppearanceStates {
     interface Capability { BlockAccess.State resolve(ContentRecord record); }
     private static final ContentRegistry<Capability> REGISTRY = new ContentRegistry<>("appearance-state");

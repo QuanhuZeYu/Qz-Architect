@@ -2,7 +2,7 @@ package club.heiqi.qz_architect.core.construction;
 
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 
-/** 世界 16 对齐的建造单元；只保留当前索引，不预扫描蓝图。 */
+/** 按世界 16 对齐逐个生成建造单元，以当前索引推进蓝图遍历。 */
 public final class ConstructionUnits {
     private final long[] min = new long[3];
     private final long[] max = new long[3];
@@ -58,7 +58,7 @@ public final class ConstructionUnits {
         return new Unit(low, high, pointAxes, reverseAxis);
     }
 
-    // 轴序由外到内；先比较再推进，避免末端索引或格位溢出。
+    // 轴序由外到内；比较边界后推进，末端直接回绕。
     private static boolean advance(long[] cursor, long[] low, long[] high, int[] axes, int reverseAxis) {
         for (int index = 2; index >= 0; index--) {
             int axis = axes[index];

@@ -10,7 +10,7 @@ import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 import club.heiqi.qz_architect.storage.png.PngCardRewriter;
 
-/** 同一共享目录只有当前会话可发布管理写入；旧后台任务可收尾，不能覆盖新世界的结果。 */
+/** 共享目录的管理写入由当前会话发布；会话替换使在途任务的发布权限失效。 */
 final class BlueprintManagement {
     private static final Map<Path,BlueprintManagement> OWNERS=new HashMap<>();
     private final Path directory;
@@ -30,7 +30,7 @@ final class BlueprintManagement {
     void delete(BlueprintIdentity identity) throws IOException {
         Path file=directory.resolve(identity.id+".png");
         synchronized(OWNERS){requireOwner();}
-        // 文件读取不占会话所有权锁，退出世界无需等待来源 I/O；本体损坏不阻止管理清理。
+        // 来源读取在所有权锁外执行，退出世界可立即交接；删除校验头部身份，正文损坏的卡片仍可清理。
         try(PngCardReader card=PngCardReader.openStreaming(file,()->true)){
             if(!card.identity().equals(identity))throw new IOException("蓝图身份已变化，请刷新列表");
         }

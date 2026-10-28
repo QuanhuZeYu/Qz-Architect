@@ -24,7 +24,7 @@ public final class BodyReader implements ContentReader {
     private final Map<Long, ContentRecord> cache = new LinkedHashMap<Long, ContentRecord>(256, 0.75f, true) {
         @Override protected boolean removeEldestEntry(Map.Entry<Long, ContentRecord> entry) { return size() > cacheLimit; }
     };
-    // 相邻预览局部及 halo 会重复命中同一存储页；只缓存完成引用校验的页，不缓存完整语义正文。
+    // 相邻预览局部及 halo 复用已校验的页引用；语义正文使用独立缓存。
     private final Map<String, RecordRef[]> decodedPages = new LinkedHashMap<String, RecordRef[]>(32, 0.75f, true) {
         @Override protected boolean removeEldestEntry(Map.Entry<String, RecordRef[]> entry) { return size() > 32; }
     };
@@ -41,7 +41,7 @@ public final class BodyReader implements ContentReader {
         sx = in.readLong(); sy = in.readLong(); sz = in.readLong();
         recordCount = in.readLong(); recordIndex = in.readLong(); pageCount = in.readLong(); pageIndex = in.readLong();
         if (headerSize == 64) {
-            // 用户已保存的首轮卡片只读保留，来源正文与身份不重新编码。
+            // 64 字节头的卡片保留原正文与身份，附件和实体索引视为空。
             attachmentCount=0; entityCount=0; entityBucketSize=BodyWriter.ENTITY_BUCKET_SIZE;
             attachmentHeads=source.length(); attachmentRows=source.length(); entityHeads=source.length(); entityRows=source.length();
         } else {
@@ -117,7 +117,7 @@ public final class BodyReader implements ContentReader {
                 if (n == 0) break;
                 done += n;
             }
-            // 多取一字节才能确认声明长度后没有额外解压内容。
+            // 额外尝试解压一字节，核对声明长度与流结尾。
             byte[] extra = new byte[1]; int more = inflater.inflate(extra);
             if (done != header.rawLength || more != 0 || !inflater.finished() || inflater.getRemaining() != 0)
                 throw new IOException("DEFLATE 长度或结尾错误");
@@ -153,7 +153,7 @@ public final class BodyReader implements ContentReader {
     @Override public ContentRecord record(RecordRef ref) throws IOException {
         ContentRecord found = record(ref.id);
         if (!found.ref.equals(ref)) throw new IOException("引用目标分区不匹配");
-        // 先核对调用方声明的分区；组成只能指向主体，损坏引用不能递归进入另一个组合。
+        // 先核对引用分区，再校验组合；组合成员引用主体记录。
         if (ref.partition.equals(ContentRecord.COMPOSITE)) validateComposite(found);
         return found;
     }
@@ -172,7 +172,7 @@ public final class BodyReader implements ContentReader {
         private AttachmentCursor(long x, long y, long z, long link) {
             this.x = x; this.y = y; this.z = z; this.link = link;
         }
-        /** 返回是否已读完桶链；非匹配行同样计入本次访问额度。 */
+        /** 返回是否已读完桶链；所有访问行均计入本次额度。 */
         public boolean advance(long maxVisitedRows, ContentReader.RecordConsumer receiver) throws IOException {
             if (maxVisitedRows < 0) throw new IllegalArgumentException("附加资料访问上限不能为负");
             for (long visited = 0; link != 0 && visited < maxVisitedRows; visited++) {
@@ -189,13 +189,13 @@ public final class BodyReader implements ContentReader {
     public interface AttachmentIndexConsumer {
         void accept(long x, long y, long z, long ordinal) throws IOException;
     }
-    /** 顺序扫描直接交付记录编号，消费正文时无需重读索引行。 */
+    /** 顺序扫描交付记录编号，调用方据此直接读取正文。 */
     public interface AttachmentScanConsumer {
         void accept(long x, long y, long z, long recordId) throws IOException;
     }
     public AttachmentScanCursor scanAttachments() { return new AttachmentScanCursor(); }
 
-    /** 按物理行顺序枚举附件索引，缓冲与 PNG 段缓存独立，不读取正文或桶头。 */
+    /** 按物理行顺序枚举附件索引；专用行缓冲与 PNG 段缓存独立。 */
     public final class AttachmentScanCursor {
         private static final int BLOCK_ROWS = 1024;
         private final ByteBuffer buffer = ByteBuffer.allocate(BLOCK_ROWS * BodyWriter.SPATIAL_ROW_SIZE);
@@ -207,8 +207,8 @@ public final class BodyReader implements ContentReader {
 
         /**
          * 一次至多校验 maxVisitedRows 行；预读固定逻辑块，尾块按剩余行裁切。
-         * 源读取失败先跳至当前逻辑块末，跳过行不计校验额度；单行校验失败只跳该行，再抛 IOException。
-         * 回调前已推进位置；接收方异常原样抛出，不作源失败处理，也不重放当前行。
+         * 源读取失败跳至当前逻辑块末，单行校验失败跳过该行，均抛 IOException；额度统计已尝试校验的行。
+         * 回调前推进位置；接收方异常原样传出，再次调用从后续行继续。
          * 返回 true 表示扫完；取消沿 reader/source 的 active 与线程中断检查传播。
          */
         public boolean advance(long maxVisitedRows, AttachmentScanConsumer receiver) throws IOException {
@@ -217,7 +217,7 @@ public final class BodyReader implements ContentReader {
             for (long visited = 0; ordinal < attachmentCount && visited < maxVisitedRows; visited++) {
                 checkActive();
                 if (!buffer.hasRemaining()) loadBlock();
-                // 校验和回调均可能失败，先消费当前物理行，后续推进不会重复处理。
+                // 校验和回调前先推进当前行，失败后从后续行继续。
                 long current = ordinal++;
                 SpatialRow row = spatialRow(buffer, current, true);
                 receiver.accept(row.x, row.y, row.z, row.id);
@@ -232,7 +232,7 @@ public final class BodyReader implements ContentReader {
             buffer.clear(); buffer.limit(0);
             try { readFully(attachmentRows + start * BodyWriter.SPATIAL_ROW_SIZE, buffer.array(), length); }
             catch (IOException failure) {
-                // 取消不属于资料损坏，也不消耗尚未读取的索引行。
+                // 优先传出取消，索引位置保留在本次读取起点。
                 checkActive();
                 ordinal = start + rows;
                 throw new IOException("附件索引批读取失败：[" + start + "," + ordinal + ")", failure);
@@ -263,7 +263,7 @@ public final class BodyReader implements ContentReader {
                 needed[SpillSpatialIndex.bucket(x, y, z)] = true;
             if (attachmentCount == 0) bucket = needed.length;
         }
-        /** 桶头与每条索引行都计入访问额度；不匹配行也占额度，不读取记录正文。 */
+        /** 额度统计访问的桶头与全部索引行；正文由命中回调按需读取。 */
         public boolean advance(long maxVisitedRows, AttachmentIndexConsumer receiver) throws IOException {
             if (maxVisitedRows < 0) throw new IllegalArgumentException("附加索引访问上限不能为负");
             long visited = 0;
@@ -282,7 +282,7 @@ public final class BodyReader implements ContentReader {
                 long ordinal = link - 1;
                 SpatialRow row = spatialRow(attachmentRows, attachmentCount, ordinal);
                 if (SpillSpatialIndex.bucket(row.x, row.y, row.z) != bucket) throw new IOException("附加索引桶归属错误");
-                // 索引先推进，接收方失败后继续 advance 不会重复回调当前行。
+                // 索引先推进，接收方失败后再次 advance 从后续行继续。
                 link = row.next;
                 if (row.x >= minX && row.x <= maxX && row.y >= minY && row.y <= maxY && row.z >= minZ && row.z <= maxZ)
                     receiver.accept(row.x, row.y, row.z, ordinal);
@@ -327,7 +327,7 @@ public final class BodyReader implements ContentReader {
         }
         return true;
     }
-    /** 顺序枚举实际存储的附加项和实体，各记录一次；不按格位反复扫描稀疏桶。 */
+    /** 按存储行顺序枚举附加项和实体，每条记录交付一次。 */
     public void readExtras(RecordConsumer receiver) throws IOException {
         readExtraRows(attachmentRows, attachmentCount, ContentRecord.ANNEX, receiver);
         readExtraRows(entityRows, entityCount, ContentRecord.ENTITY, receiver);
@@ -346,7 +346,7 @@ public final class BodyReader implements ContentReader {
         SpatialRow row = new SpatialRow(data.getLong(), data.getLong(), data.getLong(), data.getLong(), data.getLong());
         // next 是从 1 开始的行号，最多等于当前从 0 开始的 ordinal，即只指向之前行。
         if (row.next < 0 || row.next > ordinal) throw new IOException("稀疏桶链不收敛：" + ordinal);
-        // 实体索引使用桶坐标，附件使用蓝图格位坐标；不混用两种坐标约束。
+        // 实体按桶坐标校验，附件按蓝图格位坐标校验。
         if (attachment) {
             if (row.x < 0 || row.y < 0 || row.z < 0 || row.x >= sx || row.y >= sy || row.z >= sz)
                 throw new IOException("附件索引坐标越界：" + ordinal);
@@ -398,7 +398,7 @@ public final class BodyReader implements ContentReader {
             if (resolve) {
                 ContentRecord content = record(palette[i]);
                 if (!content.ref.partition.equals(ContentRecord.COMPOSITE)) continue;
-                // 页内只保留组成格位，避免同时驻留整页组合的语义正文。
+                // 页内保留组成格位位图，组合语义逐条解码。
                 actual[i] = new boolean[count];
                 for (club.heiqi.qz_architect.core.content.SemanticValue part : field(content.value,"parts",
                     club.heiqi.qz_architect.core.content.SemanticValue.Type.LIST).list()) {
@@ -423,7 +423,7 @@ public final class BodyReader implements ContentReader {
     }
     private Page find(long x, long y, long z) throws IOException {
         long ny = (sy - 1) / BodyWriter.PAGE_SIZE + 1, nz = (sz - 1) / BodyWriter.PAGE_SIZE + 1;
-        // 构造时已按尺寸核对页数及乘法边界，只读取目标页，损坏不波及无关页。
+        // 构造时核对尺寸与页数，查询时独立读取目标页。
         return page((x * ny + y) * nz + z);
     }
     public interface CellRefConsumer {void accept(long x,long y,long z,RecordRef ref)throws IOException;}
@@ -497,7 +497,7 @@ public final class BodyReader implements ContentReader {
             }
             int ny=(int)Math.min(BodyWriter.PAGE_SIZE,sy-page.y*BodyWriter.PAGE_SIZE),nz=(int)Math.min(BodyWriter.PAGE_SIZE,sz-page.z*BodyWriter.PAGE_SIZE);
             int local=(int)(((p[0]%BodyWriter.PAGE_SIZE)*ny+p[1]%BodyWriter.PAGE_SIZE)*nz+p[2]%BodyWriter.PAGE_SIZE);
-            // 反向归属只解原始页引用，不解析页内记录，避免 record→页→record 的递归。
+            // 反向归属直接比较原始页引用，保持记录校验与页解码分层。
             if (!refs[local].equals(group.ref)) throw new IOException("组合实际组成与格位归属不一致");
         }
     }

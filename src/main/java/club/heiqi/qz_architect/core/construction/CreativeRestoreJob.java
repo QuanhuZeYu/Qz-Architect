@@ -15,9 +15,9 @@ import club.heiqi.qz_architect.core.capture.SnapshotBudget;
 import club.heiqi.qz_architect.core.job.JobScheduler;
 import club.heiqi.qz_architect.core.job.JobStep;
 
-/** 创造恢复的调度与资源责任；核心不解释平台来源，不持有活跃世界对象。
+/** 创造恢复负责调度与资源生命周期，平台负责来源解释及活跃世界对象。
  * 两批资料共用一个后台所有者：宿主执行 A 时准备 B，A 提交后优先确认 A。
- * stop 只请求取消；终态必在后台清理结束后发布，已写世界不自动回滚。 */
+ * stop 请求取消，后台清理结束后发布终态，已写世界保留实际结果。 */
 public final class CreativeRestoreJob implements JobScheduler.Job {
     public enum State { RUNNING, COMPLETE, COMPLETE_WITH_ERRORS, CANCELLED, FAILED }
     public interface Operation {
@@ -25,17 +25,17 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         /** 0方块、1最终TE、2实体、3光照、4通知、5核验、6类型预检。 */
         default int phase(){return -1;}
     }
-    /** 仅在本批所有 apply 和世界 flush 完成后，由原后台所有者分片执行。
-     * 返回 true 前必须清空本批持有的资料；此后核心才释放本批快照额度。 */
+    /** 本批所有 apply 和世界 flush 完成后，由原后台所有者分片确认。
+     * 返回 true 前释放本批资料，核心随后归还本批快照额度。 */
     public interface Completion { boolean complete(long workNanos) throws IOException; }
     public static final class Next {
         public final List<Operation> operations;
         public final long minimum,bytes;
         public final boolean exhausted,blockedOnAck;
         public final Completion completion;
-        /** 普通空片保持 preparing 额度；minimum 超过本次 available 的空片不得保留计账 partial，
-         * 核心会归还预留、按新 minimum 重申请，避免多个会话各持半额互等扩容。
-         * blockedOnAck 表示阶段屏障，不能在后台自行忙等宿主。 */
+        /** 普通空片保持 preparing 额度；minimum 超过 available 时，后台先释放计账 partial，
+         * 核心归还预留并按新 minimum 整份申请，使多个会话能交回额度后扩容。
+         * blockedOnAck 表示阶段屏障，后台交回执行权，等待宿主确认后续读。 */
         public Next(List<Operation> operations,long minimum,boolean exhausted,long bytes,boolean blockedOnAck,Completion completion){
             this.operations=Objects.requireNonNull(operations);this.minimum=minimum;this.exhausted=exhausted;
             this.bytes=bytes;this.blockedOnAck=blockedOnAck;this.completion=completion;
@@ -43,13 +43,13 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
     }
     public interface Backend {
         long prepare(long available) throws IOException;
-        /** 与所有 Completion、close 在同一串行后台槽执行；允许同阶段前瞻，跨阶段须等待旧批确认。
-         * 非空 Next 的 Completion 拥有本批资料，不能由下次 next 隐式提交上批结果。 */
+        /** 与所有 Completion、close 共用串行后台槽，同阶段可前瞻，跨阶段等待旧批确认。
+         * 非空 Next 的资料与结果提交归本批 Completion 负责。 */
         Next next(long available,long limit,long workNanos) throws IOException;
         String detail();
-        /** 终态效率数据，只在后台收尾完成后读取。 */
+        /** 后台收尾完成后读取的终态效率数据。 */
         default String diagnostics(){return "";}
-        /** 已发现的动作总量随流式读取增长；错误只保留计数，具体上下文交平台日志。 */
+        /** 动作总量随流式发现增长，错误在此汇总计数，具体上下文归平台日志记录。 */
         long total();
         long errors();
         void problem(Throwable error);
@@ -57,7 +57,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         void close() throws IOException;
     }
     public interface WorldAccess {
-        /** 宿主在截止时间内提交已执行的世界动作；返回 false 时下次继续，期间不接收新动作。 */
+        /** 宿主在截止时间内提交已执行的世界动作，返回 false 时暂停接收新动作，下次继续提交。 */
         boolean flush(long deadline) throws IOException;
         void close() throws IOException;
     }
@@ -165,7 +165,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
             }else if(next.exhausted){exhausted=true;preparing=null;release(batch);}
             else if(next.blockedOnAck)batch.blockedAt=batch.readAt;
             else if(batch.minimum>batch.held){
-                // 后端只剩固定单条解码工作区；没有未发布 prepared，可以安全整份重申请。
+                // 后台已释放未发布的 prepared，仅保留固定单条解码工作区，额度可整份重申请。
                 budget.release(batch.held);batch.held=0;
             }
         }
@@ -206,7 +206,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
             if(active==null&&preparing!=null&&!preparing.operations.isEmpty()){
                 active=preparing;preparing=null;
             }
-            // 两槽中只要有空位就立即补预读；确认中的 A 与执行中的 B 已占满，绝不准备 C。
+            // 两槽按空位补预读，确认中的 A 与执行中的 B 共同占满批次槽位。
             fillPreparation();
             if(System.nanoTime()>=deadline)return JobStep.CONTINUE;
             if(active!=null&&active.cursor<active.operations.size()){
@@ -218,7 +218,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
                 return JobStep.CONTINUE;
             }
             if(exhausted&&active==null&&preparing==null&&acknowledging==null)return beginClose();
-            // 若下一批已在本次宿主循环中就绪，继续接收；WAIT 仅留给真实后台/额度通知。
+            // 已就绪批次在本次宿主循环继续接收，WAIT 等待后台完成或额度通知。
             if(backgroundReady())return JobStep.CONTINUE;
             return JobStep.WAIT;
         }catch(InterruptedException error){Thread.currentThread().interrupt();record(error);}
@@ -270,7 +270,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         detail=state==State.COMPLETE?"复原完成":state==State.COMPLETE_WITH_ERRORS?"恢复遍历结束；已记录错误："+backend.errors()+"，保留已恢复现场":state==State.CANCELLED?"已取消，保留已恢复现场":"恢复失败："+failure.getMessage();
         closedCompletion.complete(null);listener.accept(this);return JobStep.DONE;
     }
-    /** 停机专用：宿主立即释放世界；等所有票据结束后排尾关闭，不在 worker 中等待自己的续片。 */
+    /** 停机时由宿主立即释放世界，所有票据结束后通过完成回调排尾关闭后台资源。 */
     public CompletableFuture<Void> close(){
         if(Thread.currentThread()!=host)throw new IllegalStateException("创造恢复关闭必须在宿主线程");
         if(detached||state!=State.RUNNING)return closedCompletion;

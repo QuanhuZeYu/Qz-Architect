@@ -10,7 +10,7 @@ import club.heiqi.qz_architect.core.material.MaterialDemandResolver;
 import club.heiqi.qz_architect.core.material.MaterialDemandResolver.Resolution;
 import club.heiqi.qz_architect.core.material.MaterialDemandResolver.Unit;
 
-/** 只解释正式状态能确定的放置材料；来源配置和多方块主从缺失时保留未解算。 */
+/** 按正式状态确定放置材料；来源配置或主从关系缺失时报告材料能力缺口。 */
 public final class MalisisDoorsMaterialDemand {
     private MalisisDoorsMaterialDemand() {}
     public static void register(MaterialDemandResolver resolver, Map<String, MaterialDemand.Row> items) {
@@ -60,7 +60,7 @@ public final class MalisisDoorsMaterialDemand {
                 valid = size == 1 && horizontal(state);
                 break;
             default:
-                // Unit 不提供来源 NBT；Row 也不能表达物品配置。大门和舱门另缺主从事实，不能逐格算整件。
+                // 配置型放置物品依赖来源配置；大门和舱门还需完整主从关系，此处统一返回未解算。
                 return Resolution.unresolved();
         }
         return valid && item != null ? Resolution.of(item) : Resolution.unresolved();

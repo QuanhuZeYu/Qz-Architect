@@ -5,10 +5,10 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /** 原版身份的显式姿态分类。身份集合按 1.7.10 Block.registerBlocks 逐项核对。
- * ISOTROPIC 表示没有可变空间状态；UPRIGHT/CONNECTED 的固有上方必须保留。
- * 连接栏杆、墙、玻璃片等由目标邻格重新求连接，不把邻居事实伪造成自身来源状态。
- * FIXED 的蛋糕缺口、酿造台三角瓶位没有通用四向编码，非来源姿态保持完整来源。
- * 覆盖的是可编码方块状态；资源包像素 UV、文字镜像和坐标随机外观不等价于状态旋转。
+ * ISOTROPIC 的空间状态各向一致；UPRIGHT/CONNECTED 保留固有上方。
+ * 栏杆、墙、玻璃片等的连接由目标邻格重新计算。
+ * FIXED 的蛋糕缺口、酿造台三角瓶位保持来源姿态。
+ * 本契约覆盖方块状态的编码变换；资源包 UV、文字和坐标随机外观归渲染层解释。
  */
 public final class VanillaSpatialContracts {
     public enum Kind { ISOTROPIC, UPRIGHT, CONNECTED, STAIRS, HORIZONTAL, SIX_WAY, FOUR_WAY, TORCH, BUTTON, PILLAR, SLAB, DOOR, BED, RAIL, SIGN, LEVER, PORTAL, TRAPDOOR, MUSHROOM, VINE, SKULL, ANVIL, HOPPER, QUARTZ, PLANT, FIXED, MOVING }

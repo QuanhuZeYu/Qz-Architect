@@ -9,10 +9,10 @@ import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 
-/** 内容适配解释恢复意图；平台在宿主线程提供已加载现场及真实结果，不裁决材料退款。 */
+/** 内容适配解释恢复意图，平台在宿主线程提供已加载现场及真实结果，材料退款归结算端口裁决。 */
 public interface ConstructionCapability extends ScanJob.Capability {
     enum Disposition { APPLIED, UNCHANGED, UNKNOWN }
-    /** 动作携带正式语义状态；版本适配器在写入边界编码。expected仅防止覆盖已变化的现场。 */
+    /** 动作携带正式语义状态，由版本适配器在写入边界编码；expected 用于现场并发核对。 */
     final class Placement {
         public final ScanJob.Target target;public final String identity;public final SemanticValue state;public final boolean tileEntity;public final ScanJob.Actual expected;
         public Placement(ScanJob.Target target,String identity,SemanticValue state,boolean tileEntity,ScanJob.Actual expected){this.target=Objects.requireNonNull(target);this.identity=Objects.requireNonNull(identity);this.state=Objects.requireNonNull(state);this.tileEntity=tileEntity;this.expected=Objects.requireNonNull(expected);}
@@ -48,7 +48,7 @@ public interface ConstructionCapability extends ScanJob.Capability {
             if(disposition!=Disposition.APPLIED&&(completed||!used.isEmpty()||!returned.isEmpty()))throw new IllegalArgumentException("未执行或未知结果不能声明完成与材料结算");
         }
     }
-    /** 所有方法仅宿主调用；prepare未就绪时保留推进位置，由平台回调唤醒，禁止忙轮询。 */
+    /** 所有方法由宿主调用；prepare 返回 false 时保留推进位置，等待平台回调唤醒。 */
     interface Source extends ScanJob.Source {
         boolean prepare(ScanJob.Target target) throws IOException;
         Outcome execute(Action action) throws IOException;

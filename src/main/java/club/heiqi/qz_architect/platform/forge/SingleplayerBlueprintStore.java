@@ -20,7 +20,7 @@ import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
-/** 只保存蓝图实例的基本事实；不读取旧实例、库存或建造恢复记录。I/O 仅由后台调用。 */
+/** 后台负责蓝图实例事实与配置的文件 I/O；库存和作业进度由各自存储维护。 */
 final class SingleplayerBlueprintStore {
     private static final int MAGIC = 0x515A5350;
     private static final Map<Path, SingleplayerBlueprintStore> OWNERS = new HashMap<>();
@@ -60,7 +60,7 @@ final class SingleplayerBlueprintStore {
                     sx, sy, sz, revision, type, phase, scan,
                     SpatialTransform.restore(sx, sy, sz, x, y, z, basis), display, opacity, problem));
             }
-            // 可选尾段只承载实例配置；旧文件到此结束时沿用默认值，不改写或丢弃既有实例。
+            // 可选尾段承载实例配置；缺少尾段的文件沿用默认配置，既有实例完整保留。
             int marker=in.read();
             if(marker!=-1) {
                 if(marker!=0x51 || in.readUnsignedByte()!=0x5a || in.readUnsignedByte()!=0x43 || in.readUnsignedByte()!=0x46)
@@ -103,7 +103,7 @@ final class SingleplayerBlueprintStore {
                 }
                 out.flush(); bytes.getFD().sync();
             }
-            // 新 Runtime 接管同一存档后，旧世界在途保存不能覆盖它；关闭也不再发起末次保存。
+            // 当前 Runtime 独占存档发布；接管或关闭使在途保存失效，关闭沿用已发布的实例事实。
             synchronized (OWNERS) {
                 if (closed || OWNERS.get(file) != this) throw new IOException("单人实例会话已关闭或被替换");
                 Files.move(staged, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);

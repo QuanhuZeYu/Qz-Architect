@@ -12,7 +12,7 @@ import club.heiqi.qz_architect.platform.forge.content.ForgeInventoryMaterialItem
 import club.heiqi.qz_architect.platform.forge.content.NbtSnapshot;
 
 /** 玩家物品与实例库存共用完整来源身份；标签和未知根字段在独立资料中保留。
- * 数字物品 ID 仅在当前宿主编码边界使用，持久库存只保存注册名。 */
+ * 当前宿主在编码边界转换数字物品 ID，持久库存以注册名保存身份。 */
 public final class ForgeStoredItems {
     private ForgeStoredItems(){}
     public static MaterialContainer.Key key(ItemStack stack)throws IOException {
@@ -29,7 +29,7 @@ public final class ForgeStoredItems {
         root.setShort("id",(short)Item.getIdFromItem((Item)found));root.setShort("Damage",(short)item.damage);root.setByte("Count",(byte)count);
         ItemStack stack=ItemStack.loadItemStackFromNBT(root);
         MaterialContainer.Key roundtrip=key(stack);
-        // 平台或第三方读取器省略扩展字段时保留库存，不能把有损栈交给玩家。
+        // 平台或第三方读取器省略扩展字段时，重建失败并保留库存。
         if(roundtrip==null||!item.key.equals(roundtrip.key)||!Arrays.equals(item.tag(),roundtrip.tag())||stack.stackSize!=count)return null;
         return stack;
     }

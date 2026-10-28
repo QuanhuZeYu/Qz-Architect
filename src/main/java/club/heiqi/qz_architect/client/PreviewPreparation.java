@@ -11,7 +11,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import club.heiqi.qz_architect.core.library.SharedContentAccess;
 
-/** 局部读取与外观生成的有界流水。票据从提交到消费占用同一槽位，后台不接触客户端状态。 */
+/** 局部读取与外观生成的有界流水；票据从提交到消费占用同一槽位，状态通过回执交回客户端。 */
 final class PreviewPreparation {
     private static final int CAPACITY = 4;
     private final Executor worker;
@@ -40,7 +40,7 @@ final class PreviewPreparation {
         return true;
     }
 
-    /** 取消只置标记；尚在后台的槽位直到回执才归还，不因取消绕过在途上限。 */
+    /** 取消置位后，后台票据仍占槽位，收到回执再归还，保持在途上限。 */
     void discardObsolete() {
         for (Ticket ticket : tickets) if (!ticket.current()) ticket.cancelled = true;
         ready.removeIf(ticket -> { if (!ticket.cancelled) return false; retire(ticket); return true; });
@@ -58,7 +58,7 @@ final class PreviewPreparation {
             }
         }); }
         catch (RejectedExecutionException busy) {
-            // 有界队列饱和只表示背压，保留原票据占位，下次激活再提交。
+            // 队列饱和时保留票据占位，下次激活重新提交。
             batch.addAll(submitted);
         }
     }
@@ -84,11 +84,11 @@ final class PreviewPreparation {
         }
     }
 
-    /** 在同一客户端预算内连续消费已就绪局部，不为每个局部额外等待一个 tick。 */
+    /** 在同一客户端预算内连续消费就绪局部。 */
     void advance(long deadline, Runnable refill) {
         discardObsolete();
         while (System.nanoTime() < deadline) {
-            // 空队列也先接收已经完成的后台回执；没有就绪资料才让出，绝不忙等。
+            // 每轮先接收后台回执，预算耗尽或就绪队列为空时让出。
             refill.run();
             if (System.nanoTime() >= deadline || ready.isEmpty()) return;
             Ticket ticket = ready.peekFirst();

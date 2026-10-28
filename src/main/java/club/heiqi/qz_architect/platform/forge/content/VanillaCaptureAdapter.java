@@ -11,7 +11,7 @@ import club.heiqi.qz_architect.core.content.RecordRef;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.platform.forge.ForgeCaptureSource;
 
-/** 原版也经正式捕获责任入口；映射由此专用适配负责，不把来源 metadata 交给核心猜。 */
+/** 原版内容经统一捕获扩展入口接入，来源 metadata 由此适配器解释为核心语义。 */
 public final class VanillaCaptureAdapter implements CaptureJob.Interpreter {
     public interface Capability { RecordRef interpret(ForgeCaptureSource.Cell cell, ContentAssembler assembler) throws IOException; }
     private final ContentRegistry<Capability> registry = new ContentRegistry<>("capture:block");
@@ -40,7 +40,7 @@ public final class VanillaCaptureAdapter implements CaptureJob.Interpreter {
         String role=VanillaBlockState.text(state,"role");boolean head=VanillaContracts.HEAD.equals(role);
         VanillaBlockState.Facing facing=VanillaBlockState.Facing.read(VanillaBlockState.text(state,"facing"));
         RecordRef content=assembler.content(VanillaContracts.BED,state);
-        // 组合按已解释的方向关联实际格位；选区外床尾只参与key，不补出组成。
+        // 组合按已解释方向关联实际格位；选区外床尾参与 key，组成成员取自实际捕获格位。
         long footX=cell.x-(head?facing.x:0),footZ=cell.z-(head?facing.z:0);
         String key=footX+","+cell.y+","+footZ+":"+facing.value;
         RecordRef group=assembler.compositePart(VanillaContracts.BED,key,2,cell.x,cell.y,cell.z,role,content);
@@ -74,7 +74,7 @@ public final class VanillaCaptureAdapter implements CaptureJob.Interpreter {
             RecordRef ref=capability == null ? null : capability.interpret(cell,assembler);
             if (ref == null) ref=assembler.source("forge:block_source",source(cell,cell.nbt));
             else {
-                // 语义解释服务生存与展示；创造复原独立保留未剥离的现场资料，不能从材料语义反推完整状态。
+                // 语义解释服务生存与展示；创造复原使用独立保留的完整现场资料，材料语义按自身职责消费。
                 assembler.attachment(cell.x,cell.y,cell.z,"forge:creative_block_source",source(cell,cell.nbt));
             }
             refs[i]=ref;

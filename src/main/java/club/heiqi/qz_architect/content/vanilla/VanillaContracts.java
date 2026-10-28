@@ -1,13 +1,13 @@
 package club.heiqi.qz_architect.content.vanilla;
 
-/** 原版内容的共同语义，不依赖来源版本的 metadata 或 NBT。
+/** 原版内容的共同语义；各版本适配器负责 metadata 与 NBT 转换。
  * facing TEXT 使用 north/south/west/east，沿蓝图 +X=east、+Z=south；楼梯 facing 指台阶上升方向，
  * half TEXT 为 bottom/top。床组成 role TEXT 为 foot/head，分别保留实际捕获的 facing 与 occupied BOOLEAN。
- * 床尾是放置源，组合关联不会补出未捕获的组成。箱子主体只表达 facing，库存独立归属每个格位。
- * qz:inventory 的 slots INT 和 items LIST 明确表达完整普通库存；缺省记录不表达清空目标。
+ * 床尾是放置源，组合关联实际捕获的成员。箱子主体表达 facing，库存独立归属每个格位。
+ * qz:inventory 的 slots INT 和 items LIST 表达完整普通库存；记录缺省时保留目标库存。
  * items 每项为 slot INT + item PROPERTIES；物品含 identity TEXT、count INT、damage INT、has_nbt BOOLEAN。
  * source 完整保留 NBT 与扩展字段；平台运行时解释物品等同性，语义提取保留完整重组依据。
- * 掉落物位置保留 DOUBLE，yaw/pitch FLOAT 保留来源精度；每个实体独立身份，物品不进入主体去重。
+ * 掉落物位置使用 DOUBLE，yaw/pitch 使用 FLOAT；每个实体独立保存所属物品。
  */
 public final class VanillaContracts {
     public static final String[] FULL_BLOCKS = { "minecraft:stone", "minecraft:cobblestone", "minecraft:dirt",

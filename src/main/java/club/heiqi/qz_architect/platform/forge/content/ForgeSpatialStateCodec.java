@@ -9,8 +9,8 @@ import club.heiqi.qz_architect.content.vanilla.VanillaSpatialState;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
-/** 创造来源恢复专用：先解释来源姿态，再经共同语义变换，最后匹配本版本可表达状态。
- * 不向旧捕获消费者发布新状态合同；非空间属性保留，编码不成立由调用者整体保留完整来源。
+/** 创造复原将完整来源姿态经共同语义变换，再匹配本版本可表达状态；捕获消费者沿用自身状态合同。
+ * 非空间属性原样保留；编码失败时，由调用者整体保留完整来源。
  */
 final class ForgeSpatialStateCodec {
     private static final Map<String,SemanticValue[]> STATES=states();

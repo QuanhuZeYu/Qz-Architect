@@ -13,8 +13,8 @@ import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
 
-/** 单后台所有权：顺序扫描附件索引一次，按世界单元分组；正文在消费格位时才解码。
- * 不改用户卡片、不复制正文；清单只保存世界坐标及正式记录ID，避免回读全局哈希链。 */
+/** 单一后台工作者顺序扫描附件索引，按世界单元分组；消费格位时解码正文。
+ * 用户卡片作为只读来源，清单保存世界坐标与记录 ID，以索引定位代替全局哈希链回读。 */
 final class ForgeConstructionAttachments implements AutoCloseable {
     private final InstanceFacts facts;
     private final ConstructionUnits units;
@@ -134,7 +134,7 @@ final class ForgeConstructionAttachments implements AutoCloseable {
                     if(next<0||next>=cells)throw new IOException("格位附件分组顺序错误");
                 }catch(IOException error){throw new TemporaryIndexFailure(error);}
                 if(next>current)return true;pending=null;
-                // 前一格正文损坏时，后续同格引用仍要消费，不阻塞其它格位。
+                // 前一格正文损坏后，继续消费其同格引用以推进后续格位。
                 if(next<current){if(System.nanoTime()>=deadline)return false;continue;}
                 ContentRecord content=reader.record(new RecordRef(ContentRecord.ANNEX,id));
                 long[] local=facts.transform.inverseCell(point[0],point[1],point[2]);
@@ -151,7 +151,7 @@ final class ForgeConstructionAttachments implements AutoCloseable {
             failure=delete(localData,failure);failure=delete(localIndex,failure);if(failure!=null)throw failure;
         }
     }
-    /** 临时目录错误必须终止作业，不当成来源的局部损坏继续建造。 */
+    /** 临时索引读写失败时终止作业；来源局部损坏由对应读取边界报告。 */
     static final class TemporaryIndexFailure extends IOException {
         TemporaryIndexFailure(IOException cause){super("建造附件临时索引读写失败",cause);}
     }
@@ -161,7 +161,7 @@ final class ForgeConstructionAttachments implements AutoCloseable {
     @Override public void close()throws IOException{
         buffers.clear();IOException failure=null;if(groups!=null)try{groups.close();}catch(IOException error){failure=error;}
         failure=delete(dataPath,failure);failure=delete(indexPath,failure);
-        // 构造或整理失败时也清理局部文件，已打开句柄由当前Unit先关闭。
+        // 当前 Unit 先关闭句柄；构造或整理失败产生的局部文件也在此清理。
         failure=delete(directory.resolve("unit.attach"),failure);failure=delete(directory.resolve("unit.attach-heads"),failure);
         if(failure!=null)throw failure;
     }

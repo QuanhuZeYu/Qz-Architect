@@ -3,7 +3,7 @@ package club.heiqi.qz_architect.client.ui;
 import net.minecraft.client.resources.I18n;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 
-/** 资源版本只使文字绑定失效，不替换页面或输入节点。 */
+/** 资源版本使文字绑定失效，页面与输入节点持续复用。 */
 public final class ToolText {
     private static ReadableSignal<Integer> resourcesRevision;
     private ToolText() {}

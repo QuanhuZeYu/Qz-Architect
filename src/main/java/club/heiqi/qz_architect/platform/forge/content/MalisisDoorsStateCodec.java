@@ -11,7 +11,7 @@ import club.heiqi.qz_architect.core.content.SemanticValue;
 
 /** MalisisDoors 1.19.11 的来源状态编解码；原始位域只在 Forge 边界解释。
  * 普通门上半部保存铰链，下半部保存朝向和开合；未定义的上半部位域整体保留来源。大门碰撞格有独立几何合同。
- * TE 的动画、材质和多方块关系仍由完整来源保留，不以 metadata 猜出未声明的字段。
+ * TE 的动画、材质和多方块关系由完整来源保留，metadata 按已声明的状态字段解释。
  */
 public final class MalisisDoorsStateCodec {
     private static final String[] DOOR={"west","north","east","south"};

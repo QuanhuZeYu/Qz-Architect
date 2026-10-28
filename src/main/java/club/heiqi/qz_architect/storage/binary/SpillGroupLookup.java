@@ -11,7 +11,7 @@ import club.heiqi.qz_architect.core.content.RecordRef;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 
 /** 适配器提供明确组合 key；格位先引用稳定对象，实际组成逐批落盘，收尾仅驻留一个组合。
- * 不读取世界或解释 metadata，不补出 key 暗示但未实际采集的组成。 */
+ * key 由适配器解释，组合成员来自实际采集的格位。 */
 final class SpillGroupLookup implements Closeable {
     private static final int BUCKETS = 4096;
     private final RandomAccessFile heads, groups, ids, parts;

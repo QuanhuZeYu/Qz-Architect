@@ -3,7 +3,7 @@ dependencies {
         setGtnhVersion("2.9.0-beta-3")
     }
 
-    // 同版 Core 与 Minecraft 宿主分别消费；不携带旧单体，也不打入业务包。
+    // 同版 Core、Minecraft 宿主与共享适配包按独立依赖消费。
     def uilibVersion = providers.gradleProperty("uilibVersion").get()
     if (uilibVersion.contains("-miner-ui") && !project.hasProperty("uilibRepository")) {
         throw new GradleException("当前 UILib ${uilibVersion} 尚未发布，须在 addon.local.gradle 配置 uilibRepository，或传入 -PuilibRepository=<Maven URI>。")

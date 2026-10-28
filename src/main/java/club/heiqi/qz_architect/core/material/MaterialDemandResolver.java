@@ -8,10 +8,10 @@ import java.util.Objects;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.ContentRegistry;
 
-/** 独立的语义到材料职责。贡献者只消费不可变语义，不接收世界 Actual 或建造 compare。
- * 能力须可在后台调用；行为变化须重新注册替换，注册版本是缓存失效依据。
+/** 从不可变语义解算材料，世界 Actual 核对与建造 compare 归建造能力负责。
+ * 能力支持后台调用，行为变化通过重新注册替换发布，缓存按注册版本失效。
  * 注册替换沿用 ContentRegistry 的 provider/replaces 冲突裁决。
- * 没有声明或资料不足时返回未解算；平台可提供规范化不透明物品资料，核心保留精确变体。 */
+ * 声明缺失或资料不足时返回未解算；平台可提供规范化不透明物品资料，核心保留精确变体。 */
 public final class MaterialDemandResolver {
     public interface Capability { Resolution resolve(Unit unit) throws IOException; }
     public static final class Member {

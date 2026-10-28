@@ -9,7 +9,7 @@ import club.heiqi.qz_architect.client.ui.ToolText;
 import club.heiqi.qz_architect.platform.forge.ArchitectTools;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession;
 
-/** 一客户端一选区；右键位置和方向在请求之前复制，等待期间不重新采样。 */
+/** 一客户端一选区；请求使用右键触发时复制的位置和方向快照。 */
 public final class ToolController {
     private final ClientRuntime runtime;
     private final InstanceMovement movement;
@@ -157,7 +157,7 @@ public final class ToolController {
     }
     public double[] look(){
         net.minecraft.entity.player.EntityPlayer player=Minecraft.getMinecraft().thePlayer;
-        // 精确竖直视线保留几何核心的竖直分支，避免三角函数水平尾数改变对齐。
+        // 精确竖直视线归零水平分量，使几何核心按竖直分支对齐。
         if(player.rotationPitch>=90)return new double[]{0,-1,0};
         if(player.rotationPitch<=-90)return new double[]{0,1,0};
         Vec3 look=player.getLook(1);return new double[]{look.xCoord,look.yCoord,look.zCoord};

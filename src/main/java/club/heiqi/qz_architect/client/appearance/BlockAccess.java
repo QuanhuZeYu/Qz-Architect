@@ -13,7 +13,7 @@ import net.minecraft.world.IBlockAccess;
 import net.minecraft.world.biome.BiomeGenBase;
 import net.minecraftforge.common.util.ForgeDirection;
 
-/** 仅解释预览局部快照；不接触现场世界，不创建 TileEntity。共享 Block 边界只可在客户端线程使用。 */
+/** 方块与外观字段来自预览局部快照，TileEntity 查询返回空；共享 Block 边界归客户端线程使用。 */
 final class BlockAccess implements IBlockAccess {
     final PreviewPart part;
     final boolean terrain;

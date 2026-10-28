@@ -9,7 +9,7 @@ import static club.heiqi.qz_architect.client.RegionOverlayRenderer.face;
 import static club.heiqi.qz_architect.client.RegionOverlayRenderer.point;
 import club.heiqi.qz_architect.core.capture.CaptureProgress;
 
-/** 捕获空间反馈：tick 准备 CPU 顶点，render 只回放批次；不持有世界或 GPU 资源。 */
+/** 捕获空间反馈持有 CPU 几何；tick 准备顶点，render 经 backend 回放。 */
 final class CaptureSelectionRenderer implements Runnable {
     // 世界标记独立于面板主题；颜色、线型与透明度集中在此，线型同时表达状态。
     private static final Style PENDING=new Style(.86f,.42f,.43f,.055f,(short)0x1111);
@@ -35,7 +35,7 @@ final class CaptureSelectionRenderer implements Runnable {
         long[] a=next.first,b=next.second==null?a:next.second;
         long x=Math.min(a[0],b[0]),y=Math.min(a[1],b[1]),z=Math.min(a[2],b[2]);
         long sx=Math.max(a[0],b[0])-x+1,sy=Math.max(a[1],b[1])-y+1,sz=Math.max(a[2],b[2])-z+1;
-        // 作业范围必须与当前冻结选区吻合；旧草稿或异步回执不能把新选区染成旧进度。
+        // 进度按冻结选区的范围匹配，范围变化后展示新选区的待处理状态。
         boolean current=progress!=null&&progress.minX==x&&progress.minY==y&&progress.minZ==z
             &&progress.sizeX==sx&&progress.sizeY==sy&&progress.sizeZ==sz;
         long done=current?progress.completedUnits:0,begun=current?progress.startedUnits:0;
@@ -74,7 +74,7 @@ final class CaptureSelectionRenderer implements Runnable {
         edges(target.edges,x-.004,y-.004,z-.004,x+1.004,y+1.004,z+1.004);
     }
     private void region(Geometry target,long x,long y,long z,long ex,long ey,long ez){
-        // 不按内部单元展开。所有状态体积与前沿边界都保留，包括距离较远的已开始范围。
+        // 状态以合并体积和前沿边界呈现，远处已开始范围仍保留轮廓。
         if(rebuildRegions){
             edges(target.edges,x-.002,y-.002,z-.002,ex+.002,ey+.002,ez+.002);
             face(target.fill,0,x,y,z,ey,ez);face(target.fill,0,ex,y,z,ey,ez);

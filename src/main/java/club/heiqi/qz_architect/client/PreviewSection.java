@@ -8,7 +8,7 @@ import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL15;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
-/** 一个渲染分区持有一份静态顶点和动态索引；移动实例只改变矩阵，不重建几何。 */
+/** 渲染分区持有静态顶点和动态索引；实例平移复用几何，姿态变化由会话重新准备。 */
 final class PreviewSection {
     static final int STRIDE = 10 * Float.BYTES;
     private final double ox,oy,oz;
@@ -146,8 +146,7 @@ final class PreviewSection {
         }
     }
     private void beginFilter(){
-        // 先完成并发布这一轮；跨帧出现的新事实在下一轮刷新，持续建造不会饿死索引发布。
-        // revision 记录过滤开始时的事实，途中有更新就保留差异，下一轮只重新过滤而不排序。
+        // 本轮过滤完成后发布索引；revision 保留起点事实，跨帧更新在下一轮复用排序重新过滤。
         completionRevision=session.completionRevision;indices.clear();cursor=0;phase=3;
     }
     private boolean hidden(OrderedFace ordered){

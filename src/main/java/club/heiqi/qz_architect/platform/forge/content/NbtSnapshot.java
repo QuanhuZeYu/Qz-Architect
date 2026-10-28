@@ -9,9 +9,9 @@ import net.minecraft.nbt.CompressedStreamTools;
 import net.minecraft.nbt.NBTTagCompound;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 
-/** 仅解码已经由宿主线程序列化的独立资料，不创建或调用活跃 TileEntity/Entity。
- * 来源编码是 CompressedStreamTools.write 的未压缩根 compound，不能用 readCompressed。
- * 核心只接收标明格式的字节；NBT 字段含义仍由各专用适配解释。 */
+/** 处理宿主线程交接的独立 NBT 资料；活跃 TileEntity/Entity 的读写由宿主负责。
+ * 来源由 CompressedStreamTools.write 编码为未压缩根 compound，解码使用对应的 read。
+ * 核心接收标明格式的字节，各专用适配器解释 NBT 字段含义。 */
 public final class NbtSnapshot {
     public static final String DATA_TYPE = "minecraft:nbt";
     public static final String ENCODING = "uncompressed-root-compound";

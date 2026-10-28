@@ -2,7 +2,7 @@ package club.heiqi.qz_architect.client;
 
 import java.util.Map;
 
-/** 构建期标记边界面的遮挡邻格；绘制期只随完成事实过滤索引，不重建材质与顶点。 */
+/** 构建期标记边界面的遮挡邻格；完成事实更新时复用材质与顶点，过滤绘制索引。 */
 final class PreviewFaceOcclusion {
     private final Map<PreviewPart.Key,Boolean> opaque;
 

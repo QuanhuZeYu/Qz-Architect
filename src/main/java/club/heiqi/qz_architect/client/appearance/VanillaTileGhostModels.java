@@ -8,7 +8,7 @@ import net.minecraft.init.Blocks;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.util.IIcon;
 
-/** 原版方块实体的静态四边形模型；只读取已提取外观字段，不创建世界或 TileEntity。 */
+/** 已提取的独立外观字段生成原版方块实体的静态四边形，世界与 TileEntity 生命周期归宿主。 */
 @SideOnly(Side.CLIENT)
 final class VanillaTileGhostModels {
     private static final int[] OFFSET_X = { 0, 0, 0, 0, -1, 1 };
@@ -36,7 +36,7 @@ final class VanillaTileGhostModels {
                 case SIGN: appendSign(context, model, block, metadata); break;
                 case SKULL: appendSkull(context, model, access, metadata); break;
                 case ENCHANTING_TABLE:
-                    // 附魔台继承 renderType 0，必须包含悬浮书后再交付完整模型。
+                    // 附魔台沿用 renderType 0，完整模型由底座与悬浮书共同组成。
                     VanillaGhostGeometry.box(context, model, block, metadata, 0, 0, 0, 1, 0.75, 1);
                     appendBook(context, model);
                     break;
@@ -62,7 +62,7 @@ final class VanillaTileGhostModels {
     }
 
     private static void appendEndPortal(ModelContext context, AppearanceMesh.Builder output) {
-        // 缓存表达固定星空平面；相机相关的投影动画不属于蓝图持久状态。
+        // 蓝图缓存使用固定星空平面，相机相关投影动画归宿主运行状态。
         VanillaGhostGeometry.quad(context, output,
             VanillaGhostTextures.icon("minecraft:textures/entity/end_portal.png"),
             new double[][] { { 0, 0.75, 0 }, { 0, 0.75, 1 }, { 1, 0.75, 1 }, { 1, 0.75, 0 } },
@@ -91,7 +91,7 @@ final class VanillaTileGhostModels {
         double minX = origin + 1.0 / 16;
         double maxX = origin + (width + 1.0) / 16;
         AppearanceMesh.Builder canonical = AppearanceMesh.builder();
-        // 原版闭合姿态的底座、盖、锁扣分开保留；双箱按当前成员裁切，跨 cell 不重复提交整箱。
+        // 闭合姿态分开保留底座、盖与锁扣；双箱按当前成员裁切，各格提交自身几何。
         textureBox(context, canonical, texture, textureWidth, 64, 0, 19, width, 10, 14,
             new double[] { minX, 0, 1.0 / 16, maxX, 10.0 / 16, 15.0 / 16 }, 0, 1);
         textureBox(context, canonical, texture, textureWidth, 64, 0, 0, width, 5, 14,
@@ -111,7 +111,7 @@ final class VanillaTileGhostModels {
         double centerY = standing ? 0.5 : 0.5 - 5.0 / 16;
         double centerZ = standing ? 0.5 : 0.5 - 7.0 / 16;
         AppearanceMesh.Builder canonical = AppearanceMesh.builder();
-        // 文本没有进入几何字体管线；此处只表达板、杆及其真实放置方向。
+        // 告示牌几何范围限于板、杆与真实放置方向。
         textureBox(context, canonical, texture, 64, 32, 0, 0, 24, 12, 2,
             new double[] { 0, centerY + 2.0 / 24, centerZ - 1.0 / 24,
                 1, centerY + 14.0 / 24, centerZ + 1.0 / 24 },
@@ -145,7 +145,7 @@ final class VanillaTileGhostModels {
                 default: throw new IllegalArgumentException("头颅附着面必须为 1..5");
             }
         }
-        // 玩家头采用原版 Steve 静态皮肤；不触发外部玩家皮肤下载或缓存认证链。
+        // 玩家头固定采用原版 Steve 静态资源，外部皮肤与认证归宿主管理。
         IIcon texture = VanillaGhostTextures.icon(SKULL_TEXTURES[type]);
         AppearanceMesh.Builder head = AppearanceMesh.builder();
         textureBox(context, head, texture, 64, type == 2 ? 64 : 32, 0, 0, 8, 8, 8,
@@ -174,10 +174,10 @@ final class VanillaTileGhostModels {
         if (carried == null || carried == Blocks.air || carried == Blocks.piston_extension) {
             throw new IllegalArgumentException("移动活塞搬运方块为空或递归移动活塞");
         }
-        // shouldHeadBeRendered 不在原版持久字段中；只表达保存下来的搬运模型，不猜瞬时运动链。
+        // 持久字段提供搬运模型与进度，shouldHeadBeRendered 归宿主瞬时运动状态。
         AppearanceMesh.Builder moving = AppearanceMesh.builder();
         if (!carriedModels.append(context, moving, carried, metadata)) return false;
-        // 原版进度到 1 后等待方块终结，本帧不再画移动实体。
+        // 来源进度为 1 时返回空网格，沿用原版结束阶段的显示规则。
         if (progress == 1) return true;
         double offset = fields.getBoolean("extending") ? progress - 1.0 : 1.0 - progress;
         appendYaw(context, output, moving.build(), 0,
@@ -194,7 +194,7 @@ final class VanillaTileGhostModels {
     private static void appendBook(ModelContext context, AppearanceMesh.Builder output) {
         IIcon texture = VanillaGhostTextures.icon("minecraft:textures/entity/enchanting_table_book.png");
         double opening = 1.25;
-        // 书封、书脊、两叠书页及两张翻页保留各自几何；姿势固定，避免缓存暗含世界时间或玩家朝向。
+        // 书封、书脊、两叠书页与两张翻页分别建模；固定姿势使缓存独立于世界时间和玩家朝向。
         bookPlane(context, output, texture, -6, 0, -5, 5, 0, 0, 6, 10, Math.PI + opening, 0, -1);
         bookPlane(context, output, texture, 0, 6, -5, 5, 16, 0, 22, 10, -opening, 0, 1);
         bookPlane(context, output, texture, -1, 1, -5, 5, 12, 0, 14, 10, Math.PI / 2, 0, 0);

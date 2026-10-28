@@ -9,8 +9,8 @@ import java.util.UUID;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.instance.ScanResults;
 
-/** 每页只保留固定行数，读到EOF确认整个完成账本一致。坐标为蓝图本体坐标，不是世界坐标。
- * 扫描revision不是当前显示revision；固定空间、本体和实际扫描产物共同确定读取身份。
+/** 按固定行数分页，读到 EOF 核对完整账本；坐标使用蓝图本体坐标。
+ * 读取身份由固定空间、本体和扫描产物共同确定；扫描与显示各自持有 revision。
  */
 public final class ScanResultReader {
     private ScanResultReader(){}

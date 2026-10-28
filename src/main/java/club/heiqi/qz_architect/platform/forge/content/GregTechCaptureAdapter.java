@@ -7,7 +7,7 @@ import club.heiqi.qz_architect.core.content.ContentRegistry;
 import club.heiqi.qz_architect.core.content.RecordRef;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 
-/** GT 专用责任与原版使用同一入口；只解释已由宿主明确分类的 BasicMachine。 */
+/** GT 与原版共用捕获扩展入口；此适配器解释宿主已确认身份的 BasicMachine。 */
 public final class GregTechCaptureAdapter {
     private GregTechCaptureAdapter() {}
     public static void register(ContentRegistry<VanillaCaptureAdapter.Capability> capture) {

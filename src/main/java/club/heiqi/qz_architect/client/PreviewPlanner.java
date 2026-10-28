@@ -12,9 +12,9 @@ import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.client.appearance.AppearanceSnapshots;
 
-/** 单后台线程消费；缓存按本体共享，有界且不保存实例变换或绘制条件。 */
+/** 单后台线程管理有界本体缓存；实例变换与绘制条件由预览会话持有。 */
 public final class PreviewPlanner {
-    // 分区扩至 16³ 后保留原先约 8192 格的主体缓存容量，避免按局部数量放大驻留。
+    // 主体缓存以租约版本、分区键和外观注册版本为键，最多保留两个分区。
     private final Map<CacheKey,PreviewPart> cache=new LinkedHashMap<CacheKey,PreviewPart>(128,.75f,true) {
         @Override protected boolean removeEldestEntry(Map.Entry<CacheKey,PreviewPart> e) {return size()>2;}
     };
@@ -39,7 +39,7 @@ public final class PreviewPlanner {
                     SemanticValue visual=AppearanceSnapshots.snapshot(reader,cx,cy,cz,local);
                     if(visual!=null)appearanceData.put(position,visual);
                 }catch(IOException|RuntimeException error){
-                    // 损坏的来源外观只影响本格，保留诊断，不丢掉其余有效预览。
+                    // 来源外观解码失败时记录本格诊断，其余有效格继续准备。
                     appearanceProblems.put(position,"来源外观数据无法解码");
                     org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").warn(
                         "预览来源外观解码失败 blueprint="+lease.identity()+" cell="+position+" contract="+local.contract,error);
@@ -52,7 +52,7 @@ public final class PreviewPlanner {
             });
             AppearanceNeighborhood.extend(reader,halo,appearanceData,appearanceProblems);
             List<PreviewPart.EntityMark> entities=new ArrayList<>();
-            // 实体读取保留原有小区域与独立访问预算，绘制分区扩大不截断原先可显示的内容。
+            // 实体按小区域查询，每次查询使用独立数量和索引访问预算。
             boolean complete=true;
             for(long ix=x;ix<=ex;ix+=PreviewPart.ENTITY_EDGE)
                 for(long iy=y;iy<=ey;iy+=PreviewPart.ENTITY_EDGE)
@@ -64,7 +64,7 @@ public final class PreviewPlanner {
         });
         cache.put(ck,result);return result;
     }
-    /** 来源外观只需身份与状态；原始 NBT 在 snapshot 提取后释放，库存等不进入共享预览缓存。 */
+    /** 来源记录保留身份与状态；snapshot 提取后移除原始 NBT，缓存使用独立外观字段。 */
     static ContentRecord appearanceRecord(ContentRecord record){
         if(!"forge:block_source".equals(record.contract)||record.value.type!=SemanticValue.Type.PROPERTIES)return record;
         List<SemanticValue.Property> properties=new ArrayList<>();
@@ -72,8 +72,8 @@ public final class PreviewPlanner {
             if(!"data".equals(field.getKey()))properties.add(SemanticValue.property(field.getKey(),field.getValue()));
         return new ContentRecord(record.ref,record.contract,SemanticValue.properties(properties.toArray(new SemanticValue.Property[0])));
     }
-    /** 单次lease.read内解析当前实际格位；公共缓存仅保留局部主体，不复制完整组合模型。
-     * 组合引用结构由正式reader校验，此处仍按精确类型匹配，不从角色反推选区外格位。 */
+    /** 在单次 lease.read 内按精确坐标和类型解析已捕获的实际组成，缓存保存局部主体。
+     * 组合引用结构由正式 reader 校验，选区边界以实际组成记录为准。 */
     static ContentRecord resolve(club.heiqi.qz_architect.core.storage.ContentReader reader,ContentRecord group,long x,long y,long z) throws IOException {
         SemanticValue parts=group.value.propertyValues().get("parts");
         if(parts==null||parts.type!=SemanticValue.Type.LIST||parts.list().size()>64)

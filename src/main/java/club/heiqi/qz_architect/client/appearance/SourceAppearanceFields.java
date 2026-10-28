@@ -5,9 +5,9 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 
-/** 只扫描未压缩 NBT 根 compound 的外观标量；未知内容跳过，不构造 NBT 树或按声明长度分配数组。
- * 长度始终先与实际剩余输入比较，容器嵌套有界；保留字符串最多 64 个字符，其他字符串仍校验 modified UTF。
- * 解析量受实际输入字节约束，保存字段数量受调用方白名单约束，不接触平台注册表、Block 或图形线程。 */
+/** 按字节游标扫描未压缩 NBT 根 compound，按白名单提取外观字段，未知内容经校验后跳过。
+ * 声明长度先与真实剩余输入比较，容器嵌套有界；read 保留文本最多 64 字符，所有文本均校验 modified UTF。
+ * 解析与分配以实际输入和字段白名单为界，平台状态由调用方解释；错误输入带偏移抛出 IOException。 */
 final class SourceAppearanceFields {
     private static final int MAX_DEPTH=64;
     private static final int MAX_TEXT=64;
@@ -26,7 +26,7 @@ final class SourceAppearanceFields {
             reader.type(type);
             String key=reader.utf(true);
             boolean id="id".equals(key),byteField=contains(bytes,key),intField=contains(ints,key),floatField=contains(floats,key);
-            // 与 NBT compound 一致：同名后项覆盖前项，错误类型的后项也不能保留前项标量。
+            // 同名后项覆盖前项；后项类型错误时移除前项标量，与 NBT compound 语义一致。
             if(id||byteField||intField||floatField)fields.remove(key);
             if(id&&type==8){String value=reader.utf(true);if(value!=null)fields.put(key,SemanticValue.text(value));}
             else if(byteField&&type==1)fields.put(key,SemanticValue.byteValue((byte)reader.u8()));
@@ -65,7 +65,7 @@ final class SourceAppearanceFields {
                 selectCompound(output, names, depth + 1);
             } else {
                 skip(child, depth + 1);
-                // 外观快照不保留数组、列表或任意体积的二进制；必要数值和短文本按原编码保存。
+                // 输出限于白名单数值、文本与过滤后的 compound；数组和列表经校验后由游标跳过。
                 if (retain && child <= 8 && child != 7) output.write(input, start, position - start);
             }
         }
@@ -82,7 +82,7 @@ final class SourceAppearanceFields {
     private void advance(long count)throws IOException{require(count);position+=(int)count;}
     private void type(int type)throws IOException{if(type<1||type>11)throw invalid("外观 NBT 标签类型不属于 1.7.10 的 0..11");}
 
-    /** 按 DataInput modified UTF 的字节规则逐字符校验，不按声明长度创建 char 数组。 */
+    /** 按 DataInput modified UTF 逐字符校验，有界累积保留文本，超限返回空。 */
     private String utf(boolean retain)throws IOException{
         int count=u16();require(count);int end=position+count;
         StringBuilder text=retain?new StringBuilder():null;boolean overflow=false;
@@ -119,7 +119,7 @@ final class SourceAppearanceFields {
                 if(child==0){if(count!=0)throw invalid("外观 NBT 非空 list 不能使用 END 元素类型");return;}
                 type(child);
                 require((long)count*MIN_PAYLOAD[child]);
-                // 固定宽度数值序列直接跳过；变长容器按实际字节推进，不为元素创建对象。
+                // 固定宽度数值序列整段跳过，变长容器沿字节游标逐项校验。
                 if(child>=1&&child<=6){advance((long)count*MIN_PAYLOAD[child]);return;}
                 for(int i=0;i<count;i++)skip(child,depth+1);
                 return;

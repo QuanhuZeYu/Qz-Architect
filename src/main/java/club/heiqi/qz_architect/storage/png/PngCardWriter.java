@@ -29,7 +29,7 @@ public final class PngCardWriter {
     public static BlueprintIdentity write(Path body, Path target, CaptureRequest request) throws IOException {
         return write(body, target, request.id, request.owner, request.name, request.world);
     }
-    /** 跨端入库保留本体 UUID；所有者由接收边界取得，不能从来件自行授予。 */
+    /** 跨端入库保留本体 UUID，所有者由接收边界授权。 */
     public static BlueprintIdentity write(Path body, Path target, UUID id, UUID owner, String name, String world) throws IOException {
         MessageDigest hash = sha256(); byte[] buffer = new byte[BLOCK_SIZE];
         try (InputStream in = Files.newInputStream(body)) { int n; while ((n = in.read(buffer)) != -1) hash.update(buffer, 0, n); }
@@ -38,7 +38,7 @@ public final class PngCardWriter {
         ihdr.writeInt(1); ihdr.writeInt(1); ihdr.writeByte(8); ihdr.writeByte(6); ihdr.writeByte(0); ihdr.writeByte(0); ihdr.writeByte(0);
         ByteArrayOutputStream image = new ByteArrayOutputStream();
         try (DeflaterOutputStream compressed = new DeflaterOutputStream(image)) {
-            // 无需服务端渲染的 RGBA 占位图。
+            // 使用固定 RGBA 像素生成占位封面。
             compressed.write(new byte[] { 0, 80, 100, 120, (byte) 255 });
         }
         byte[] preliminary = header(owner, name, world, identity, Files.size(body), 0);

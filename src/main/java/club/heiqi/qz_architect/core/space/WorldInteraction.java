@@ -3,7 +3,7 @@ package club.heiqi.qz_architect.core.space;
 import java.util.UUID;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 
-/** 工具按完整包围框点选；仅计算位置，不读取预览、世界或内容本体。 */
+/** 工具依据实例事实的完整包围框计算点选结果。 */
 public final class WorldInteraction {
     private WorldInteraction() {}
     public static UUID pick(Iterable<InstanceFacts> instances,int dimension,double[] eye,double[] look,double reach,double blockDistance) {
@@ -37,7 +37,7 @@ public final class WorldInteraction {
     public static long[] placementAnchor(long sx,long sy,long sz,long[] target,double[] look) {
         SpatialTransform.identity(sx,sy,sz);check(look);
         if(target==null||target.length!=3)throw new IllegalArgumentException("非法放置目标");
-        // 中央由完整边界框 [0,size] 逐轴 floor 得到；偶数尺寸不能用格位索引中心。
+        // 对齐中心取完整边界框 [0,size] 的中点 floor，以统一奇偶尺寸口径。
         long[] align={sx/2,0,sz/2};
         if(look[0]==0&&look[2]==0){if(look[1]==0)throw new IllegalArgumentException("非法视线");align[1]=look[1]<0?sy-1:0;}
         else if(Math.abs(look[0])>=Math.abs(look[2]))align[0]=look[0]>0?0:sx-1;

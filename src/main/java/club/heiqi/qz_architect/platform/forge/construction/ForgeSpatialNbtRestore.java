@@ -7,8 +7,8 @@ import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.qz_architect.platform.forge.content.ForgeVanillaStateCodec;
 
-/** 方块实体中的已知姿态仅在 Forge 解释；先完成所有计算，成功后才复制并修改来源。
- * 库存、进度、主人及未知字段原样保留；无法解释任一关联状态时返回 null，由上层整体保留来源。
+/** Forge 解释方块实体的已知姿态；全部计算成功后复制并修改来源。
+ * 库存、进度、主人及未知字段原样保留；任一关联状态解释失败时返回 null，由上层整体保留来源。
  */
 final class ForgeSpatialNbtRestore {
     private static final String[] SIDES={"down","up","north","south","west","east"};
@@ -32,7 +32,7 @@ final class ForgeSpatialNbtRestore {
         Block block=Block.getBlockById(blockId);if(block==null||Block.getIdFromBlock(block)!=blockId||facing<0||facing>=SIDES.length)return null;
         Object registered=Block.blockRegistry.getNameForObject(block);if(registered==null)return null;
         String identity=registered.toString();
-        // 外层 metadata 是被移动方块的状态，不是 storedOrientation，必须使用嵌套身份同时解释。
+        // 外层 metadata 与 blockData 均表示被移动方块状态，二者按嵌套身份解释；facing 单独表示活塞朝向。
         if("minecraft:piston_extension".equals(identity)||"minecraft:skull".equals(identity)||"minecraft:bed".equals(identity)||"minecraft:double_plant".equals(identity)
             ||"minecraft:wooden_door".equals(identity)||"minecraft:iron_door".equals(identity))return null;
         int outer=ForgeVanillaStateCodec.transformSpatial(identity,source.metadata,transform);

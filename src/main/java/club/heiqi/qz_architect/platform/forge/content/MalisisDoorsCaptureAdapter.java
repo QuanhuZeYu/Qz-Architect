@@ -11,8 +11,8 @@ import club.heiqi.qz_architect.core.content.RecordRef;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.platform.forge.ForgeCaptureSource;
 
-/** 平台装配时核对实际注册项，后台只消费宿主采集的独立身份、状态及来源字节。
- * 原版替换按真实实现启用；其他已注册提供者保持所属责任，不覆盖其解释能力。
+/** 平台装配时核对实际注册项，后台消费宿主采集的独立身份、状态及来源字节。
+ * 原版替换按真实实现启用；已注册来源的解释能力由原提供者维护。
  */
 public final class MalisisDoorsCaptureAdapter {
     private MalisisDoorsCaptureAdapter() {}
@@ -31,7 +31,7 @@ public final class MalisisDoorsCaptureAdapter {
         SemanticValue state=MalisisDoorsStateCodec.decode(cell.identity,cell.metadata);
         if(state==null)return null;
         RecordRef content=assembler.content(definition.contract,state);
-        // 配置外观仍能读取完整来源；创造恢复备份由共同捕获入口另存，任何 TE 字段都不剥离。
+        // 配置外观保留全部 TE 来源字段；创造复原所需的完整来源由共同捕获入口另存。
         VanillaCaptureAdapter.remaining(cell,assembler,cell.nbt);
         return content;
     }

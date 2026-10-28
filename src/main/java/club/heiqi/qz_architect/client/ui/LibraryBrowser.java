@@ -15,7 +15,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.world.World;
 
-/** 页面会话拥有异步查询与动作；回执不能复活已关闭页面或进入另一世界。 */
+/** 页面会话持有异步查询与动作；回执按页面、世界和查询代核验，失效后丢弃。 */
 final class LibraryBrowser implements AutoCloseable {
     final Signal<List<PngCardReader.Summary>> cards;
     final Signal<List<InstanceFacts>> instances;
@@ -73,7 +73,7 @@ final class LibraryBrowser implements AutoCloseable {
             if(instance()==null) { selectedInstance.set(null); removeConfirm.set(null); }
         }
         if(!wasReady && ready.get())pending=true;
-        // 输入在宿主 tick 合并；最多一个查询在途，过期结果不覆盖新搜索。
+        // 宿主 tick 合并输入，最多一个查询在途；回执按查询代接收。
         if(pending && !inFlight && actionable())dispatchQuery();
     }
 
@@ -91,7 +91,7 @@ final class LibraryBrowser implements AutoCloseable {
     }
     private void dispatchQuery() {
         long version=queryVersion; UUID cursor=requestedCursor; int index=requestedPage; String search=requestedSearch;
-        // 同步资格只随这次查询消费；失败、抛错或后续请求替换都不能传给普通刷新。
+        // 名称同步资格归本次保存回读，派发即消费；失败、异常或请求替换后，普通刷新保留草稿。
         boolean synchronizeName=version==synchronizeNameVersion; synchronizeNameVersion=-1;
         pending=false; inFlight=true; loading.set(true);
         try {

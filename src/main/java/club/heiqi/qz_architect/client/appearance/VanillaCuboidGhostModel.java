@@ -23,7 +23,7 @@ final class VanillaCuboidGhostModel {
         return append(context, output, access, block, 0, null);
     }
 
-    /** 品种由 getIcon 选择，轴位决定端面和树皮走向；未知类型不猜测为立方体。 */
+    /** getIcon 选择品种，轴位决定端面与树皮走向；模型选择归上层提供者。 */
     static boolean appendPillar(ModelContext context, AppearanceMesh.Builder output, BlockAccess access,
         BlockRotatedPillar pillar, int metadata) {
         if (metadata < 0 || metadata > 15) return false;
@@ -36,7 +36,7 @@ final class VanillaCuboidGhostModel {
                 rotations[4] = rotations[5] = 1;
                 break;
             default:
-                // Y 轴与全树皮均不旋转。
+                // Y 轴与全树皮沿用原纹理方向。
                 break;
         }
         return append(context, output, access, pillar, metadata, rotations);
@@ -80,7 +80,7 @@ final class VanillaCuboidGhostModel {
         double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
         float shade = VanillaGhostGeometry.shade(side);
         if (rotations != null) {
-            // 柱状端面以整块坐标取纹理，不能与非对称小件的盒边界翻转合并。
+            // 柱状端面使用整块纹理坐标；非对称小件按自身盒边界映射 UV。
             VanillaGhostGeometry.blockFace(output, side, icon,
                 0L, 0L, 0L,
                 minX, minY, minZ, maxX, maxY, maxZ, rotations[side], side >= 4 && rotations[side] == 0,

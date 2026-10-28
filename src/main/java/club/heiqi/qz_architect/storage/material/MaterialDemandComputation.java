@@ -21,7 +21,7 @@ import club.heiqi.qz_architect.core.material.MaterialDemandResolver.Unit;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 
-/** 只按蓝图实际占位和正式分区计算；组合规范首成员承担一次完整组需求，不建立全量去重集合。 */
+/** 按蓝图实际占位和所属分区计算；组合的规范首成员承担一次完整组需求。 */
 final class MaterialDemandComputation {
     static final class Result {
         final Path rows;
@@ -80,7 +80,7 @@ final class MaterialDemandComputation {
         }
         if (!actual || first == null) throw new IOException("组合格位不属于实际语义组");
         if (coordinate(first, "x") != x || coordinate(first, "y") != y || coordinate(first, "z") != z) return;
-        // 单个组的解码工作集有界；资源额度不足是查询失败，不能冒充缺少材料能力。
+        // 单个组的解码工作集受额度约束；超额时查询失败，材料能力缺口另行表达。
         long bytes = body.recordMemoryBytes(ref);
         for (SemanticValue part : parts) bytes = Math.addExact(bytes, body.recordMemoryBytes(RecordRefs.read(field(part, "content", SemanticValue.Type.PROPERTIES))));
         if (bytes > 64L * 1024 * 1024) throw new IOException("材料组合解码超出工作集额度：" + group.contract + "，记录 " + ref.id);

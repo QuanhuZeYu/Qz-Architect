@@ -33,7 +33,7 @@ import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.storage.binary.ValueCodec;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 
-/** 本轮结果逐条落盘，完成才原子发布；停止仅删本轮文件，不覆盖上轮成功结果。
+/** 本轮结果逐条落盘，完成后原子发布；停止时清理本轮临时文件，保留上轮成功结果。
  * 数据行使用长度+CRC，读取生成中的文件只消费完整行；头部complete=false时总量仍在发现。
  */
 public final class ScanLedger implements Backend {
@@ -75,7 +75,7 @@ public final class ScanLedger implements Backend {
         club.heiqi.qz_architect.core.construction.ConstructionOrder.Box box=order.next();if(box==null){exhausted=true;return Collections.emptyList();}
         long x=box.low[0],y=box.low[1],z=box.low[2],ex=box.high[0]+1,ey=box.high[1]+1,ez=box.high[2]+1;
         List<Target> result=new ArrayList<>();reader.readCellRefs(x,y,z,ex-1,ey-1,ez-1,(cx,cy,cz,ref)->result.add(new Target(cx,cy,cz,ref)));
-        // 实体按不相交半开小段访问，不汇集全量实体或来源UUID。
+        // 实体按互斥的半开小段逐批访问。
         reader.readEntities(x,y,z,ex,ey,ez,entity->{
             double px=Double.longBitsToDouble(entity.value.propertyValues().get("x").bits());
             double py=Double.longBitsToDouble(entity.value.propertyValues().get("y").bits());
@@ -119,8 +119,8 @@ public final class ScanLedger implements Backend {
         out.seek(summaryOffset);writeSummary(true);out.getFD().sync();
         closeResources();Files.move(partial,complete,StandardCopyOption.ATOMIC_MOVE);return complete;
     }
-    // 固定实例metadata独立CRC；summary CRC关联metadata CRC，不能把别轮汇总接到该实例。
-    // 完成写头中途读取可能CRC失败，消费者可稍后重开；未完成的合法头不声明最终总量。
+    // 固定 metadata 独立校验，summary CRC 关联 metadata CRC，绑定本轮实例身份。
+    // 写头期间 CRC 可能校验失败，消费者可稍后重开；完成头发布最终总量。
     private void writeSummary(boolean finished)throws IOException {
         ByteArrayOutputStream bytes=new ByteArrayOutputStream();DataOutputStream data=new DataOutputStream(bytes);
         data.writeBoolean(finished);data.writeLong(finished?bodyCells:0);data.writeLong(finished?rows:0);for(long count:totals)data.writeLong(finished?count:0);data.flush();
@@ -138,17 +138,17 @@ public final class ScanLedger implements Backend {
     }
     private static void uuid(DataOutput out,UUID id)throws IOException{out.writeLong(id.getMostSignificantBits());out.writeLong(id.getLeastSignificantBits());}
     public static final class Row {
-        /** 原整数列只保留来源观测凭证；重建动作重新读取正式目标与现场，不解释这列状态。 */
+        /** sourceToken 保存来源观测凭证；重建动作重新读取正式目标与现场。 */
         public final Target target;public final String part,actualIdentity;public final Result result;public final int sourceToken;public final boolean tileEntity;public final double entityX,entityY,entityZ;
         Row(Target target,String part,Result result,String identity,int sourceToken,boolean tileEntity,double x,double y,double z){this.target=target;this.part=part;this.result=result;actualIdentity=identity;this.sourceToken=sourceToken;this.tileEntity=tileEntity;entityX=x;entityY=y;entityZ=z;}
     }
-    /** 顺序磁盘消费，不把需求或材料身份全量放入内存。实例保存层持久化完成产物的路径。 */
+    /** 逐行读取磁盘账本，实例保存层持久化完成产物的路径。 */
     public static final class Reader implements AutoCloseable {
         private final RandomAccessFile in;public final boolean complete;public final long bodyCells,rows,revision,sizeX,sizeY,sizeZ;
         public final UUID instance;public final BlueprintIdentity content;public final int dimension;public final InstanceFacts.Type type;public final SpatialTransform transform;
         public final long[] counts=new long[4];private final long[] actualCounts=new long[4];private long consumed,actualBodyCells;private final long boundary;
         public Reader(Path path)throws IOException{this(path,-1,0,0,null);}
-        /** 宿主公布完整段边界与冻结汇总，忽略可变summary区，避免finish改头与读查询竞争。 */
+        /** 宿主发布完整段边界与冻结汇总；读取使用冻结汇总，与 finish 的 summary 写入独立。 */
         public Reader(Path path,long boundary,long frozenRows,long frozenCells,long[] frozenCounts)throws IOException{
             this.boundary=boundary;Path readable=path;if(boundary>=0&&!Files.exists(readable)&&readable.getFileName().toString().endsWith(".partial")){String name=readable.getFileName().toString();readable=readable.resolveSibling(name.substring(0,name.length()-8)+".scan");}in=new RandomAccessFile(readable.toFile(),"r");
             try{byte[] metadata=new byte[METADATA_BYTES];in.readFully(metadata);DataInputStream data=new DataInputStream(new ByteArrayInputStream(metadata));
@@ -171,7 +171,7 @@ public final class ScanLedger implements Backend {
                 }
             }catch(IOException|RuntimeException e){try{in.close();}catch(IOException c){e.addSuppressed(c);}throw e;}
         }
-        /** 固定身份、尺寸和朝向不包含修订号与位置；各用途另查完成状态、位置和行数。 */
+        /** 固定事实核对身份、尺寸和朝向；完成状态、位置与行数由各读取用途分别核对。 */
         boolean matchesFixedFacts(InstanceFacts facts) {
             return instance.equals(facts.id) && content.equals(facts.content)
                 && dimension == facts.dimension && type == facts.type

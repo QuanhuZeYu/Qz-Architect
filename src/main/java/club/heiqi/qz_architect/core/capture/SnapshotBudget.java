@@ -4,8 +4,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import club.heiqi.qz_architect.core.job.JobScheduler;
 
-/** 全部捕获共享的快照字节余量。先预留再读世界，未交出、排队和处理中的资料均不逃出额度。
- * 字节数是平台声明的保守占用口径，不是 JVM heap 测量；后台页引用和编码工作区另有固定/片段上限。 */
+/** 全部捕获共享快照字节额度，读取世界前预留，覆盖采集、排队和处理阶段。
+ * 字节数采用平台声明的保守占用估算；后台页引用和编码工作区分别受固定或片段上限约束。 */
 public final class SnapshotBudget {
     private final JobScheduler scheduler;
     private final Map<JobScheduler.Job, Long> waiters = new LinkedHashMap<>();
@@ -18,11 +18,11 @@ public final class SnapshotBudget {
         if (bytes < 512) throw new IllegalArgumentException("快照额度至少512 bytes");
         limit = bytes; wakeAvailable();
     }
-    /** 登记等待和检查余量在同一把锁内，释放通知不会落在二者之间丢失。 */
+    /** 同锁检查余量并登记等待，使额度释放后的唤醒覆盖本次等待。 */
     public synchronized long acquire(JobScheduler.Job job, long minimum) {
         return acquire(job,minimum,Long.MAX_VALUE);
     }
-    /** 前瞻批次只取自身上限，给执行中和待准备的资料共同留在共享额度内。 */
+    /** 按批次上限预留，执行中与待准备的资料共同占用共享额度。 */
     public synchronized long acquire(JobScheduler.Job job,long minimum,long maximum) {
         if(minimum<=0||maximum<minimum)throw new IllegalArgumentException("快照预留范围非法");
         long available=Math.min(maximum,Math.max(0,limit-used));
@@ -34,14 +34,14 @@ public final class SnapshotBudget {
         used -= bytes; wakeAvailable();
     }
     /** 快照释放后仍驻留的页引用、缓存和文件句柄由会话许可约束。
-     * 首次采集前取得，直到整个后台会话关闭才释放；未取得者仅保留请求元数据。 */
+     * 首次采集前取得，整个后台会话关闭后释放；等待许可的作业仅保留请求元数据。 */
     public synchronized boolean acquireSession(JobScheduler.Job job) {
         if (sessions.contains(job)) return true;
         if (sessions.size() >= SESSION_LIMIT) { sessionWaiters.add(job); return false; }
         sessionWaiters.remove(job); sessions.add(job); return true;
     }
     public synchronized void releaseSession(JobScheduler.Job job) {
-        // 取消未获许可的作业也经过统一收尾，必须按持有者身份释放。
+        // 统一收尾先移除等待，再由实际持有者归还会话许可。
         sessionWaiters.remove(job);
         if (!sessions.remove(job)) return;
         for (JobScheduler.Job waiting : sessionWaiters) scheduler.wake(waiting);

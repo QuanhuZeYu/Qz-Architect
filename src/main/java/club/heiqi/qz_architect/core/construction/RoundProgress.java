@@ -5,7 +5,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
 
-/** 业务完成索引按long行号分页；不保存目标、材料或扫描行，完成页改变时复制以保持存档快照稳定。 */
+/** 按 long 行号分页保存业务完成状态，目标、材料与扫描行由各自产物维护；完成页更新时复制以保持存档快照稳定。 */
 public final class RoundProgress {
     public static final int WORDS=64,BITS=WORDS*Long.SIZE;
     public static final class Snapshot {

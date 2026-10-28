@@ -20,7 +20,7 @@ import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.job.JobScheduler;
 import club.heiqi.qz_architect.core.job.JobStep;
 
-/** 仅需求扫描：现场只在advance读取，后台只解释独立值并追加磁盘结果，不建造、不扣料。 */
+/** 需求扫描由宿主在 advance 读取现场，后台解释独立值并写入磁盘结果；建造与扣料归 BuildJob 负责。 */
 public final class ScanJob implements JobScheduler.Job {
     public enum State { RUNNING, COMPLETE, STOPPED, FAILED }
     public enum Status { SATISFIED, NEEDED, CONFLICT, UNSUPPORTED }
@@ -36,7 +36,7 @@ public final class ScanJob implements JobScheduler.Job {
     public interface Capability { Result compare(ContentRecord target,Actual actual,InstanceFacts.Type type); }
     public static final class Target {
         public final long x,y,z; public final RecordRef ref;
-        /** 仅运行态解析结果；存储行仍只写坐标与原始ref。成员是实际捕获的格位，不推断选区外内容。 */
+        /** 运行态持有解析内容与实际捕获的格位成员，存储行保存坐标与原始 ref。 */
         public final ContentRecord content;public final List<Target> members;public final long semanticBytes;
         public Target(long x,long y,long z,RecordRef ref){this(x,y,z,ref,null,java.util.Collections.emptyList());}
         public Target(long x,long y,long z,RecordRef ref,ContentRecord content,List<Target> members){this(x,y,z,ref,content,members,0);}
@@ -47,10 +47,10 @@ public final class ScanJob implements JobScheduler.Job {
     }
     public static final class Actual {
         public final Target target;public final String identity;public final SemanticValue state;public final boolean tileEntity;
-        /** 同一Source内的原始观测凭证，只用于并发核对和诊断，不参与状态解释或空间变换。 */
+        /** 同一 Source 内的原始观测凭证，用途限定为并发核对与诊断。 */
         public final int sourceToken;
         public final List<Actual> members;public final boolean solidSupport;
-        /** state为null表示宿主尚无正式解释；sourceToken仍保留现场变化。 */
+        /** state 为 null 表示正式解释缺失，现场变化仍由 sourceToken 标识。 */
         public Actual(Target target,String identity,SemanticValue state,int sourceToken,boolean tileEntity,boolean solidSupport,List<Actual> members){
             this.target=target;this.identity=Objects.requireNonNull(identity);this.state=state;this.sourceToken=sourceToken;this.tileEntity=tileEntity;this.solidSupport=solidSupport;this.members=java.util.Collections.unmodifiableList(new ArrayList<>(members));
         }

@@ -5,7 +5,7 @@ import cpw.mods.fml.relauncher.SideOnly;
 import net.minecraft.block.Block;
 import net.minecraft.util.IIcon;
 
-/** 原版活板门的稳定状态几何，不消费替换方块的渲染编号或现场 TileEntity。 */
+/** 原版活板门按已保存的 metadata 生成稳定几何，替换方块的渲染与实体归宿主管理。 */
 @SideOnly(Side.CLIENT)
 final class VanillaTrapdoorGhostModel {
     private static final double THICKNESS = 3.0D / 16.0D;

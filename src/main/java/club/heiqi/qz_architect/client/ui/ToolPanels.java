@@ -3,7 +3,7 @@ package club.heiqi.qz_architect.client.ui;
 import club.heiqi.qz_architect.client.ClientRuntime;
 import club.heiqi.qz_architect.client.ToolController;
 
-/** 工具入口只路由页面；各页拥有自己的呈现状态与订阅。 */
+/** 工具入口路由页面，各页持有自身呈现状态与订阅。 */
 public final class ToolPanels {
     private ToolPanels() {}
     public static void openSelection(ClientRuntime client,ToolController controller){CapturePage.open(client,controller);}

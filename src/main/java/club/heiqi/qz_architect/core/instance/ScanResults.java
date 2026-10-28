@@ -7,7 +7,7 @@ import java.util.List;
 import java.util.UUID;
 import club.heiqi.qz_architect.core.construction.ScanJob;
 
-/** 完成本轮扫描的只读结果，不表达容器库存。counts按Status.ordinal排列且计数单位为结果行。 */
+/** 本轮扫描完成后的只读结果；counts 按 Status.ordinal 排列，以结果行为单位，库存归材料容器维护。 */
 public final class ScanResults {
     public static final int MAX_ROWS=16,MAX_PACKET=24*1024,MAX_REASON=1024,MAX_IDENTITY=256,MAX_PART=128;
     public enum Availability { READY, RUNNING, UNAVAILABLE, FAILED, STALE, NOT_FOUND }

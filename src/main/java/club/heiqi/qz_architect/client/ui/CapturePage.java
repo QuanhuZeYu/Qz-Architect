@@ -20,7 +20,7 @@ import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.world.World;
 
-/** 捕获页只编辑工具草稿并展示当前作业；关闭释放订阅，草稿与作业继续由工具持有。 */
+/** 捕获页编辑工具草稿并展示当前作业；关闭释放订阅，草稿与作业继续由工具持有。 */
 final class CapturePage {
     private CapturePage() {}
     static void open(ClientRuntime client,ToolController controller){
@@ -67,7 +67,7 @@ final class CapturePage {
             ui.label(legend,"capture_legend_completed",false);
             ui.label(legend,"capture_processing_not_saved",true);
             SceneNode footer=ui.footer(panel);
-            // 名称与失败详情长度由输入决定，必须限制结果区，给主操作保留空间。
+            // 结果区限制高度，容纳可变长度的名称与失败详情，为主操作保留空间。
             SceneNode progress=PanelStyle.column();
             SceneNode progressViewport=SceneScrollArea.create(page,progress).node();footer.add(progressViewport);
             progressViewport.bind(NodeBinding.value(()->Math.max(1,Math.min(PanelStyle.em(page)*8,page.viewportHeight().get()/3)),
@@ -75,7 +75,7 @@ final class CapturePage {
             progress(progress);
             ui.text(progress,this::feedback,true);
             progressViewport.bind(NodeBinding.value(()->{revision.get();return capture!=null||!controller.captureStatus().isEmpty()||!feedback().isEmpty();},SceneNode::visible));
-            // 主动作留在固定页脚，长进度文本不会把开始与重新捕获推到滚动区之外。
+            // 主动作固定在页脚，长进度文本在结果区内滚动。
             SceneNode actions=ui.actions(footer);
             button(actions,"capture_start",PanelStyle.ActionStyle.PRIMARY,()->ready&&editor.ready(),()->{editor.requireReady();problem.set("");controller.captureSelection();});
             button(actions,"restart",PanelStyle.ActionStyle.QUIET,this::canRestart,()->{controller.restart();leave();});
@@ -98,7 +98,7 @@ final class CapturePage {
         }
         private boolean canRestart(){
             if(controller.captureState()==ToolController.CaptureState.EDITING)return true;
-            // 接受回执与首份作业快照之间同样属于运行中，不能遗失当前作业的结果入口。
+            // 接受回执到首份作业快照之间仍按运行中处理，保留当前作业的结果入口。
             return controller.captureState()==ToolController.CaptureState.ACCEPTED&&capture!=null&&(capture.state==CaptureJob.State.COMPLETE||capture.state==CaptureJob.State.CANCELLED||capture.state==CaptureJob.State.FAILED);
         }
         private String feedback(){revision.get();ToolText.track();return ready?problem.get():ToolController.sessionProblem(session);}

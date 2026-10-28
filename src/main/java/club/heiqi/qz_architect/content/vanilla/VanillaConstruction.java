@@ -5,7 +5,7 @@ import club.heiqi.qz_architect.core.construction.ScanJob;
 import club.heiqi.qz_architect.core.content.ContentRegistry;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
-/** 与捕获同一正式契约入口；状态及材料由贡献者解释，不从来源资料推断。 */
+/** 施工与捕获共用内容契约，注册能力负责状态与精确材料解释。 */
 public final class VanillaConstruction {
     private VanillaConstruction() {}
     public static ContentRegistry<ScanJob.Capability> registry(Map<String,ScanJob.Material> materials){return registry(materials,SpatialTransform.identity(1,1,1));}

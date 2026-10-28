@@ -5,7 +5,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 
-/** 宿主线程拥有的数据库式物品库存；不设总容量，精确标签由平台规范化。 */
+/** 宿主线程持有的数据库式物品库存，容量按需求扩展，精确标签由平台规范化。 */
 public final class MaterialContainer {
     public static final class Key {
         public final String key,identity;public final int damage;private final byte[] tag;
@@ -24,7 +24,7 @@ public final class MaterialContainer {
     public boolean empty(){return entries.isEmpty();}
     public Entry entry(String key){return entries.get(key);}
     public Map<String,Entry> snapshot(){return Collections.unmodifiableMap(new LinkedHashMap<>(entries));}
-    /** 宿主线程只读遍历；调用方按页停止，避免为分页复制整份库存。 */
+    /** 宿主线程按只读视图遍历，调用方按页停止以复用现有库存。 */
     public Iterable<Entry> entries(){return Collections.unmodifiableCollection(entries.values());}
     public Entry first(){return entries.isEmpty()?null:entries.values().iterator().next();}
     public void checkAdd(Key item,long count){Entry old=entries.get(item.key);if(old!=null&&(!old.item.identity.equals(item.identity)||old.item.damage!=item.damage||!java.util.Arrays.equals(old.item.tag(),item.tag())))throw new IllegalArgumentException("精确物品身份冲突");if(count<=0)throw new IllegalArgumentException("数量无效");Math.addExact(old==null?0:old.count,count);Math.incrementExact(revision);}

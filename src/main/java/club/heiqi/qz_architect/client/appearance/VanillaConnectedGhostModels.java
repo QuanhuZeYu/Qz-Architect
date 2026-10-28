@@ -10,11 +10,10 @@ import net.minecraft.block.BlockWall;
 import net.minecraft.util.IIcon;
 import net.minecraftforge.common.util.ForgeDirection;
 
-/** 原版连接方块的自有四边形模型，不调用宿主渲染器。 */
+/** 按蓝图邻接生成原版连接方块的自有四边形。 */
 @SideOnly(Side.CLIENT)
 final class VanillaConnectedGhostModels {
 
-    // 全息不透明度由绘制阶段统一调制；几何缓存只保存模型自身的 alpha。
     private static final float ALPHA = 1.0F;
 
     private VanillaConnectedGhostModels() {}

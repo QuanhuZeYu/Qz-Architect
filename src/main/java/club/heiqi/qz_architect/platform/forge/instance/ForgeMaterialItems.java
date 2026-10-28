@@ -16,10 +16,10 @@ import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import club.heiqi.qz_architect.platform.forge.content.NbtSnapshot;
 
-/** 精确物品身份留在平台：注册名、damage 和完整标签；数量不参与身份。
- * 标准 NBT 的 compound 写入顺序不承诺稳定，不能把原快照字节直接当同类物品键。
- * 只将 compound 的命名项排序，保持列表顺序、类型、数值位模式与数组内容，
- * 输出仍是 NbtSnapshot 可读取的标准根 compound；无标签与空标签分别保留。 */
+/** 平台以注册名、damage 和完整标签确定物品身份，数量单独结算。
+ * 标准 NBT 的 compound 写入顺序可变，生成物品键前先按命名项排序。
+ * 规范化保留列表顺序、类型、数值位模式与数组内容，输出为 NbtSnapshot 可读取的标准根 compound。
+ * 无标签与空标签分别保留。 */
 public final class ForgeMaterialItems {
     private static final char[] HEX="0123456789abcdef".toCharArray();
     private ForgeMaterialItems() {}
@@ -49,7 +49,7 @@ public final class ForgeMaterialItems {
         if(!(registered instanceof Item)||!identity.equals(Item.itemRegistry.getNameForObject(registered)))throw new IOException("物品注册身份当前不可用："+identity);
         if(amount<=0)throw new IllegalArgumentException("物品数量须为正整数");
         ItemStack stack=new ItemStack((Item)registered,amount,damage);
-        // 原版构造器会把负damage改为0；无法精确恢复时保留库存而不是生成另一个物品。
+        // 原版构造器会将负 damage 改为 0；精确恢复失败时报告原因并保留库存。
         if(stack.getItemDamage()!=damage)throw new IOException("当前物品无法精确恢复damage："+identity);
         if(tag!=null)stack.setTagCompound(NbtSnapshot.decode(tag));
         if(amount>stack.getMaxStackSize())throw new IllegalArgumentException("数量超过当前物品栈上限");
@@ -60,7 +60,7 @@ public final class ForgeMaterialItems {
             &&stack.getItemDamage()==damage&&Arrays.equals(tag,tag(stack));
     }
 
-    /** 输入为宿主取得的独立 NBT 快照，不接受客户端提供的物品描述来生成库存。 */
+    /** 输入采用宿主取得的独立 NBT 快照，库存生成权归服务器宿主。 */
     public static byte[] canonicalTag(byte[] encoded) throws IOException {
         DataInputStream in=new DataInputStream(new ByteArrayInputStream(encoded));
         if(in.readUnsignedByte()!=10)throw new IOException("物品标签必须为根compound");
@@ -70,7 +70,7 @@ public final class ForgeMaterialItems {
         out.writeByte(10);out.writeUTF("");out.write(payload);return bytes.toByteArray();
     }
     private static byte[] payload(DataInputStream in,int type,int depth) throws IOException {
-        // 与平台 NBT 读取的嵌套边界保持一致，不把未知标签类型当空资料。
+        // 嵌套深度沿用平台 NBT 边界；未知标签类型以解释失败报告。
         if(depth>512)throw new IOException("物品标签嵌套过深");
         ByteArrayOutputStream bytes=new ByteArrayOutputStream();DataOutputStream out=new DataOutputStream(bytes);
         switch(type) {

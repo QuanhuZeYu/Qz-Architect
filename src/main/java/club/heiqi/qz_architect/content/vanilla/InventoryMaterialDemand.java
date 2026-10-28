@@ -15,7 +15,7 @@ import club.heiqi.qz_architect.core.material.MaterialDemandResolver.Resolution;
 import club.heiqi.qz_architect.core.material.MaterialDemandResolver.Unit;
 
 /** 消费正式普通库存；平台解释完整物品资料并提供等同性身份。
- * 每条库存附件独立解算，主体或组合的去重不改变库存归属；注册版本沿用材料缓存失效通道。 */
+ * 每条库存附件独立归属并解算；注册版本驱动材料缓存失效。 */
 public final class InventoryMaterialDemand {
     private static final int MAX_ITEMS = 4096;
     private InventoryMaterialDemand() {}
@@ -34,7 +34,7 @@ public final class InventoryMaterialDemand {
         if (slots == null || slots.bits() < 0 || items == null || inventory.propertyValues().size() != 2)
             return Resolution.unresolved();
         List<SemanticValue> contents = items.list();
-        // 工作集超额属于查询失败；不能截断或把尚未访问的库存冒充空需求。
+        // 工作集超额时整次查询失败，完整需求由成功查询交付。
         if (contents.size() > MAX_ITEMS) throw new IOException("库存材料解算超过条目工作集额度");
         Set<Integer> occupied = new HashSet<>();
         Map<MaterialDemand.Row, Long> rows = new TreeMap<>(MaterialDemand.Row::compareItem);
@@ -54,7 +54,7 @@ public final class InventoryMaterialDemand {
                 throw new IOException("库存材料解算超过单元材料行额度");
             rows.put(item, Math.addExact(previous == null ? 0 : previous, item.count));
         }
-        // 未知物品只留下该库存的未解算标记；其余已明确的物品仍贡献精确需求。
+        // 库存记录物品能力缺口，同时汇总已明确物品的精确需求。
         List<MaterialDemand.Row> result = new ArrayList<>(rows.size());
         for (Map.Entry<MaterialDemand.Row, Long> entry : rows.entrySet()) result.add(entry.getKey().withCount(entry.getValue()));
         return new Resolution(result, resolved);

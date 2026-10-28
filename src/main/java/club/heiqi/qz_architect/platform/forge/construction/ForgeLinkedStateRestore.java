@@ -11,7 +11,7 @@ import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.qz_architect.platform.forge.content.ForgeVanillaStateCodec;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
 
-/** 门、床、双高植物只关联蓝图实际捕获的邻格；选区外或缺失组成不补造，也不单独改动其中一半。 */
+/** 门、床、双高植物按实际捕获邻格校验组成；组成完整时共同变换，选区外或组成缺失时沿用来源状态。 */
 final class ForgeLinkedStateRestore {
     private ForgeLinkedStateRestore(){}
     static boolean complete(BodyReader reader,long x,long y,long z,ForgeCreativeRestoreContent.Cell source,SpatialTransform transform,long workspaceLimit)throws IOException{
@@ -35,10 +35,10 @@ final class ForgeLinkedStateRestore {
     private static ForgeCreativeRestoreContent.Cell read(BodyReader reader,long x,long y,long z,long limit)throws IOException{
         final ForgeCreativeRestoreContent.Cell[] found={null};
         reader.readCellRefs(x,y,z,x,y,z,(cx,cy,cz,ref)->{
-            // 此处只限制本次额外持有量；首次组合成员解码与缓存仍归 BodyReader 负责。
+            // 此处限制本次额外持有量；首次组合成员解码与缓存由 BodyReader 负责。
             long bytes=reader.recordMemoryBytes(ref);if(bytes>limit)return;
             ContentRecord body=reader.record(ref);
-            // 完整性只依赖蓝图主体身份和状态，不扫描附件桶，也不解码邻格 NBT。
+            // 组成完整性由主体身份和状态裁决；邻格读取范围为主体记录。
             if(ContentRecord.COMPOSITE.equals(body.ref.partition)){
                 SemanticValue parts=ForgeCreativeRestoreContent.field(body.value,"parts");
                 if(!"minecraft:bed".equals(body.contract)||parts.type!=SemanticValue.Type.LIST)return;

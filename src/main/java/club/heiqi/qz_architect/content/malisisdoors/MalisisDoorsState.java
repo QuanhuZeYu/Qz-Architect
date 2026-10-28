@@ -9,9 +9,9 @@ import club.heiqi.qz_architect.content.vanilla.VanillaSpatialState;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
-/** 内容姿态只表达方向、半部、门组成、铰链、开合与碰撞形态；不接受宿主 metadata 或 NBT。
- * 门的上半部独立保存铰链，下半部独立保存朝向；缺失组成不会因变换而补出。
- * 木门与大门固定直立，活板门和舱盖可交换上下半部；混合块和传感器可六向转动。无法表达的姿态返回 null。
+/** 内容姿态表达方向、半部、门组成、铰链、开合与碰撞形态；宿主适配器负责数值编码。
+ * 门的上半部保存铰链，下半部保存朝向；变换保持已捕获的成员集合。
+ * 木门与大门固定直立，活板门和舱盖可交换上下半部；混合块和传感器可六向转动。姿态表达失败返回 null。
  */
 public final class MalisisDoorsState {
     private MalisisDoorsState() {}
@@ -24,7 +24,7 @@ public final class MalisisDoorsState {
             && !"up".equals(VanillaSpatialState.direction("up",transform)))return null;
         SemanticValue result=VanillaSpatialState.transform(state,transform);
         if(result==null)return null;
-        // 未经过放置的机器默认朝南；旋转后成为明确朝向，不把默认编码当作可旋转方向。
+        // 机器默认朝南；旋转离开默认朝向后清除 unoriented 标记。
         if((family==Family.MIXER || family==Family.FACTORY)
             && !"south".equals(text(result,"facing")) && flag(result,"unoriented")) {
             TreeMap<String,SemanticValue> fields=new TreeMap<>(result.propertyValues());

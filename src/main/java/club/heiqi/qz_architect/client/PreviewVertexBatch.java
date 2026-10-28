@@ -55,7 +55,7 @@ final class PreviewVertexBatch {
                 +"gl_FragColor=vec4(mix(base.rgb,vec3(0.3,0.9,1.0),highlight*0.75),base.a*opacity);}");
             candidate=GL20.glCreateProgram();GL20.glAttachShader(candidate,vertex);GL20.glAttachShader(candidate,fragment);GL20.glLinkProgram(candidate);
             if(GL20.glGetProgrami(candidate,GL20.GL_LINK_STATUS)==GL11.GL_FALSE)throw new IllegalStateException("预览程序链接失败："+GL20.glGetProgramInfoLog(candidate,8192));
-            // sampler 默认绑定 texture unit 0，无需改变调用方程序状态。
+            // sampler 使用默认 texture unit 0，程序初始化沿用调用方当前绑定。
             opacity=GL20.glGetUniformLocation(candidate,"opacity");scanPlane=GL20.glGetUniformLocation(candidate,"scanPlane");
             program=candidate;candidate=0;
         }finally{

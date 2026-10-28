@@ -3,7 +3,7 @@ package club.heiqi.qz_architect.platform.forge.content;
 import java.util.ArrayList;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 
-/** 版本编码器内部的语义字段组装，不把来源位运算泄漏到共同状态。 */
+/** 版本编码器将来源位域组装为共同状态使用的语义字段。 */
 final class ForgeSpatialStateFields {
     static final String[] SIDES={"down","up","north","south","west","east"};
     static final String[] HORIZONTAL={"south","west","north","east"};

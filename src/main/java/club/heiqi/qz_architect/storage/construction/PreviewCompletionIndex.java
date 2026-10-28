@@ -15,7 +15,7 @@ import club.heiqi.qz_architect.core.instance.PreviewCompletions;
 import club.heiqi.qz_architect.core.instance.ScanResults;
 
 /** 追加时维护磁盘AVL坐标索引。索引只定位行，完成事实仍由账本CRC及RoundProgress提供。
- * 索引与同名轮次的.partial/.scan共用侧文件；缺失或不一致明确失败，绝不回退全账本扫描。 */
+ * 索引与同轮 .partial/.scan 共用侧文件；缺失或身份校验失败时报告查询失败。 */
 public final class PreviewCompletionIndex {
     private static final long HEADER=72,NODE=64,ENTRY=32;
     private static final int MAGIC=0x515A5049;
@@ -37,7 +37,7 @@ public final class PreviewCompletionIndex {
         }
         public void append(long ordinal,long ledgerOffset,long x,long y,long z,String part,RecordRef ref)throws IOException{
             if(closed||ordinal<0||ledgerOffset<0||x<0||y<0||z<0)throw new IOException("局部索引追加无效");
-            // annex不覆盖主体或实体；实体身份由正式行ref读取，不复制语义或内容。
+            // 索引记录主体和实体的账本行位置；实体身份由对应行的 ref 读取。
             if(!part.equals("body")&&!part.equals("entity"))return;
             if(rows>=(Long.MAX_VALUE>>>6)-1)throw new IOException("局部索引行数超过游标容量");
             root=insert(root,x,y,z,ordinal,ledgerOffset);writeHeader();
@@ -70,7 +70,7 @@ public final class PreviewCompletionIndex {
         if(id<=0||id>nodes)throw new IOException("局部索引节点越界");
         file.seek(Math.addExact(HEADER,Math.multiplyExact(id-1,NODE)));
         Node n=new Node(file.readLong(),file.readLong(),file.readLong());n.left=file.readLong();n.right=file.readLong();n.head=file.readLong();n.height=file.readInt();int reserved=file.readInt();long crc=file.readLong();
-        // 先校验完整节点再使用任何指针；CRC绑定节点位置，不能把另一节点拷贝到查询路径上。
+        // 先校验完整节点再使用指针；CRC 同时绑定内容与节点位置。
         if(reserved!=0||crc!=nodeChecksum(id,n))throw new IOException("局部索引节点CRC错误");
         if(n.x<0||n.y<0||n.z<0||n.left<0||n.left>nodes||n.right<0||n.right>nodes||n.left==id||n.right==id||(n.left!=0&&n.left==n.right)||n.head<=0||n.head>rows||n.height<1||n.height>128)
             throw new IOException("局部索引节点结构无效");

@@ -14,7 +14,7 @@ import org.lwjgl.opengl.GL14;
 import org.lwjgl.opengl.GL20;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
-/** CPU外观指令由本仓回放；不进入原版RenderBlocks/TESR/Entity或Tessellator生命周期。 */
+/** 自有 backend 回放 CPU 外观指令；RenderBlocks、TESR、Entity 与 Tessellator 生命周期归宿主。 */
 public final class PreviewBackend {
     private final club.heiqi.qz_architect.client.appearance.VanillaBlockAppearance appearance=new club.heiqi.qz_architect.client.appearance.VanillaBlockAppearance();
     private final StateScope state=new StateScope();
@@ -37,7 +37,7 @@ public final class PreviewBackend {
         private final PreviewSession session;
         private final boolean terrain;
         private final List<Face> faces=new ArrayList<>();
-        // 几何合并不能丢掉内部占位格；交互拾取仍按全部实际格位判断，不从代表面反推。
+        // 拾取集合保存全部实际占位格，合并面的代表格负责面定位。
         private final java.util.Set<PreviewPart.Key> cells=new java.util.LinkedHashSet<>();
         private PreviewPlaceholderMesh placeholders;
         private final Map<PreviewPart.Key,Boolean> opaque=new java.util.HashMap<>();
@@ -80,7 +80,7 @@ public final class PreviewBackend {
             if(part.entityReason!=null)reasons.put("entity-limit",part.entityReason);
             return new Mesh(faces,reasons,section,cells);
         }
-        /** 只解释与本分区共面的第一层邻格；更外层资料仅供模型查询，不推导其遮挡。 */
+        /** 遮挡解释限于与分区共面的第一层邻格；更外层资料供模型查询。 */
         private boolean adjacent(PreviewPart.Key key){
             long x=key.x-part.key.x*PreviewPart.EDGE,y=key.y-part.key.y*PreviewPart.EDGE,z=key.z-part.key.z*PreviewPart.EDGE;
             int edge=PreviewPart.EDGE;
@@ -90,7 +90,7 @@ public final class PreviewBackend {
         private void entity(PreviewPart.EntityMark entity){
             String key=entity.droppedItem?(entity.item==null?"item-unknown":"minecraft:item"):"entity-unknown";
             reasons.put(key,club.heiqi.qz_architect.client.appearance.EntityAppearance.reason(entity));
-            // 小盒为有理由的纯外观标记，避免以不存在的图集材质冒充原版物品模型。
+            // 实体以带缺能力原因的小盒和方向条呈现。
             for(int side=0;side<12;side++){
                 double[] vertices=club.heiqi.qz_architect.client.appearance.EntityAppearance.face(entity,side);
                 orientation.sourceEntityVertex(vertices,entity.x,entity.y,entity.z);
@@ -105,7 +105,7 @@ public final class PreviewBackend {
             if(problem==null)try{
                 model=appearance.compile(orientation.target,target,terrain);
             }catch(RuntimeException|LinkageError error){
-                // 外观提供者失败必须暴露上下文，同时隔离单格，不能停止整个蓝图。
+                // 提供者失败时记录单格上下文，并以占位继续准备其余蓝图。
                 org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").error(
                     "预览单格外观失败 session="+session.id+" cell="+key+" contract="+cell.record.contract,error);
                 problem="单格外观解释失败，详情见日志";
@@ -170,7 +170,7 @@ public final class PreviewBackend {
                 s.scanPosition=s.bounds.scanPosition(s.construction.axis.ordinal(),s.construction.reverse,scanPhase);
                 for(Mesh mesh:s.meshes.values()){
                     totalSections++;mesh.section.prepare(s,cx,cy,cz);
-                    // 不可见分区不排序、不上传、不提交GPU，转回视野时继续原有有界推进。
+                    // 可见分区参与排序、上传与绘制；重返视野后接续有界推进。
                     if(!mesh.section.visible(frustum,cx,cy,cz)){culledSections++;continue;}
                     candidateFaces+=mesh.section.faceCount();commands.add(mesh);
                 }
@@ -182,7 +182,7 @@ public final class PreviewBackend {
             renderingSessions=null;commands.clear();drawCommands.clear();renderNanos=System.nanoTime()-start;maxRenderNanos=Math.max(maxRenderNanos,renderNanos);
         }
     }
-    /** 原地最小堆输出远到近顺序，避免每帧TimSort临时数组。 */
+    /** 原地最小堆输出远到近顺序，复用列表存储。 */
     private void sortCommands(){
         int size=drawCommands.size();for(int i=size/2-1;i>=0;i--)siftCommands(i,size);
         for(int end=size-1;end>0;end--){Mesh first=drawCommands.get(0);drawCommands.set(0,drawCommands.get(end));drawCommands.set(end,first);siftCommands(0,end);}
@@ -233,7 +233,7 @@ public final class PreviewBackend {
         for(Mesh mesh:drawCommands)if(batch.draw(mesh.section)){drawCalls++;submittedFaces+=mesh.section.submittedFaceCount();}
     }
     private final CaptureSelectionRenderer captureSelection=new CaptureSelectionRenderer();
-    /** 准备阶段仅更新 CPU 几何，UI/tick 不触发 GL。 */
+    /** tick 准备 CPU 几何，GL 回放归 render 阶段。 */
     void prepareSelection(ToolController.Selection selection,club.heiqi.qz_architect.core.capture.CaptureProgress progress,
         double cx,double cy,double cz,int distance){captureSelection.prepare(selection,progress,cx,cy,cz,distance);}
     void clearSelection(){captureSelection.clear();}
@@ -243,7 +243,7 @@ public final class PreviewBackend {
         captureSelection.camera(cx,cy,cz,Math.max(1f,Minecraft.getMinecraft().displayHeight/720f));
         state.run(captureSelection);
     }
-    /** 固定管线状态由attrib栈保存；program不在该栈中，必须单独恢复。 */
+    /** attrib 栈保存固定管线状态；program 由独立快照恢复。 */
     private static final class StateScope {
         void run(Runnable draw){
             int matrix=GL11.glGetInteger(GL11.GL_MATRIX_MODE),unit=GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
@@ -251,7 +251,7 @@ public final class PreviewBackend {
             GL11.glPushAttrib(GL11.GL_ALL_ATTRIB_BITS);
             try{
                 GL20.glUseProgram(0);
-                // 世界lightmap不能参与自身外观回放；不读取或调用原版渲染器。
+                // 回放使用自身材质颜色，暂时关闭宿主 lightmap 纹理单元。
                 GL13.glActiveTexture(GL13.GL_TEXTURE1);GL11.glDisable(GL11.GL_TEXTURE_2D);
                 GL13.glActiveTexture(GL13.GL_TEXTURE0);GL11.glTexEnvi(GL11.GL_TEXTURE_ENV,GL11.GL_TEXTURE_ENV_MODE,GL11.GL_MODULATE);
                 GL11.glDisable(GL11.GL_FOG);draw.run();

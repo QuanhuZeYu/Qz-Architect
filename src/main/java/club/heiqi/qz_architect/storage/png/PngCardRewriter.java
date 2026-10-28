@@ -24,11 +24,11 @@ public final class PngCardRewriter {
 
     public interface Replacement { void publish(Path staged,Path target) throws IOException; }
 
-    /** 复制时核对 PNG 与本体哈希，再原子替换；不支持原子替换时保留原文件并报错。 */
+    /** 复制时核对 PNG 与本体哈希，再原子替换；文件系统缺少原子替换能力时保留原文件并报错。 */
     public static BlueprintIdentity rename(Path card, BlueprintIdentity expected, String name) throws IOException {
         return rename(card,expected,name,(staged,target)->Files.move(staged,target,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING));
     }
-    /** 宿主在最终发布点校验会话所有权；后台重写期间不持有业务锁。 */
+    /** 后台独立重写文件；会话所有权由宿主在最终发布点校验。 */
     public static BlueprintIdentity rename(Path card,BlueprintIdentity expected,String name,Replacement replacement) throws IOException {
         Objects.requireNonNull(expected); Objects.requireNonNull(name); Objects.requireNonNull(replacement);
         BasicFileAttributes version = attributes(card);
@@ -42,7 +42,7 @@ public final class PngCardRewriter {
         if (preliminary.length > PngCardWriter.MAX_HEADER) throw new IOException("卡片说明超过限额");
         Path temporary = Files.createTempFile(card.toAbsolutePath().getParent(), "card-rename-", ".tmp");
         try {
-            // 改名本来就需复制整文件；CRC、顺序和 SHA 在这一次有界复制中完成，不遍历本体语义。
+            // CRC、块顺序和 SHA 校验合并到同一次有界字节复制。
             rewrite(card, temporary, metadata, name, preliminary.length);
             try (PngCardReader rewritten = PngCardReader.openStreaming(temporary, () -> true)) {
                 if (!metadata.matches(rewritten, name)) throw new IOException("改名产物元数据不匹配");
@@ -87,7 +87,7 @@ public final class PngCardRewriter {
                 byte[] chunkMetadata = copyChunk(original, out, type, typeBytes, length, buffer, digest);
                 if (type.equals("qzHd")) {
                     state.bodyOffset = original.getFilePointer();
-                    // 重读到的原始头须仍与流式快照一致，不能把期间变化的所有者或本体定位带入产物。
+                    // 重读头须与打开时快照一致；头部变化使本次重写失败。
                     if (!Arrays.equals(chunkMetadata, metadata.header(metadata.name, state.bodyOffset)))
                         throw new IOException("改名期间卡片头已变化");
                     long newOffset = Math.addExact(state.bodyOffset, Math.subtractExact((long) headerLength, length));
@@ -145,7 +145,7 @@ public final class PngCardRewriter {
         }
     }
 
-    /** 复制中的格式状态沿用卡片要求，既不提前扫源文件，也不回头扫描产物。 */
+    /** 沿复制进度校验卡片格式与块顺序。 */
     private static final class CopyState {
         final long bodyLength;
         long bodyOffset, bodySeen, imageBytes;

@@ -4,7 +4,7 @@ plugins {
     id("com.gtnewhorizons.gtnhconvention")
 }
 
-// 桌面入口只借用本仓生产输出；运行依赖独立装配，不继承 Forge/Minecraft classpath。
+// 桌面入口复用本仓生产输出，运行依赖按独立 source set 装配。
 val desktop by sourceSets.creating {
     compileClasspath += sourceSets.main.get().output
     runtimeClasspath += sourceSets.main.get().output
@@ -17,7 +17,7 @@ tasks.named<JavaCompile>(desktop.compileJavaTaskName) {
     javaCompiler.set(javaToolchains.compilerFor { languageVersion.set(JavaLanguageVersion.of(21)) })
     options.release.set(21)
 }
-// 普通 Mod 检查只遍历生产 source set；桌面预览按需编译、检查，不加入 build 的工具链与依赖解析路径。
+// Mod 构建检查生产 source set，desktopCheck 按需编译和检查桌面预览。
 val modChecks = sourceSets.matching { it.name != desktop.name }
 extensions.configure<org.gradle.api.plugins.quality.CheckstyleExtension> {
     setSourceSets(modChecks)

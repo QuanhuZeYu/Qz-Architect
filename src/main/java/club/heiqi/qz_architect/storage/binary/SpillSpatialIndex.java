@@ -6,8 +6,8 @@ import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 
-/** 稀疏归属链顺序落盘，固定桶头驻留到关闭时批量写出；不随记录数增长 heap。
- * 固定桶仅筛选候选，业务位置和归属仍由分类记录表达。写入期间没有索引读取者。 */
+/** 稀疏归属链顺序落盘；内存保留固定桶头，关闭时批量写出。
+ * 固定桶筛选候选，分类记录表达位置和归属；写入会话独占索引。 */
 final class SpillSpatialIndex implements Closeable {
     static final int BUCKETS = 4096, ROW_SIZE = 40;
     final Path headsPath, rowsPath;

@@ -28,7 +28,7 @@ import net.minecraftforge.common.util.ForgeDirection;
 
 /**
  * 从 MalisisDoors 1.19.11-GTNH 的特殊方块和 renderer 移植静态外观语义。
- * 几何只写自有网格；没有序列化的门动画计时按保存状态选择端点，不读取现场 TE。
+ * 几何写入自有网格，门动画按已保存状态选择端点；实时计时与现场 TE 归宿主。
  */
 final class MalisisDoorsSpecialModels {
     private MalisisDoorsSpecialModels() { }
@@ -105,7 +105,7 @@ final class MalisisDoorsSpecialModels {
             AppearanceMesh.Builder overlay = AppearanceMesh.builder();
             for (int q = 0; q < mesh.getVertexCount(); q += 4) {
                 int face = side(mesh, q);
-                // 复制模型可能使用箱子等专用 sprite，覆盖材质按面几何投影，不能反解 block.getIcon 的 UV。
+                // 复制模型可能使用箱子等专用 sprite，覆盖材质按面几何投影，独立于 block.getIcon 的 UV。
                 for (int i = 0; i < 4; i++) {
                     int v = q + i;
                     double u = face < 4 ? mesh.get(v, 0) : mesh.get(v, 2);
@@ -120,7 +120,7 @@ final class MalisisDoorsSpecialModels {
         }
     }
 
-    /** 混合块源码使用两组缺面的 Cube；第二层逐顶点渐变，第一层背缘微缩避免共面。 */
+    /** 混合块使用两组缺面的 Cube；第二层逐顶点渐变，第一层背缘微缩以分离表面。 */
     private static void mixed(MalisisDoorsModelContext c, AppearanceMesh.Builder out) {
         Block a = c.material("block1"), b = c.material("block2");
         c.requireModel(a != null && b != null && a != Blocks.air && b != Blocks.air);
@@ -160,7 +160,7 @@ final class MalisisDoorsSpecialModels {
     }
 
     private static void bigDoor(MalisisDoorsModelContext c, AppearanceMesh.Builder out) {
-        // 旧存档中副格仍可能保留旧主体身份；其 multiBlock 原点必须去重。
+        // 副格可能保留主体身份，整门绘制按 multiBlock 原点去重。
         if (c.data.hasKey("mbOffsetX") && !origin(c.data)) return;
         Block frame = c.material("block");
         if (frame == null && !c.data.hasKey("block")) frame = Blocks.stonebrick;
@@ -282,7 +282,7 @@ final class MalisisDoorsSpecialModels {
         if (!d.hasKey("state")) return (metadata & 4) != 0;
         int state = d.getInteger("state");
         if (state < 0 || state > 3) throw new IllegalArgumentException("门保存状态无效: " + state);
-        // 没有保存动画相位：OPENING/CLOSING 采用对应运动目标端点。
+        // 动画相位归宿主运行状态，OPENING/CLOSING 按保存状态选择运动目标端点。
         return state == 2 || state == 3;
     }
     private static double bigAngle(int direction) {

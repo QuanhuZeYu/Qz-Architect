@@ -2,7 +2,7 @@ package club.heiqi.qz_architect.client.appearance;
 
 import java.util.Arrays;
 
-/** 不包含平台或渲染器类型的不可变四边形网格。 */
+/** 平台独立的不可变四边形网格；顶点保存模型颜色与 alpha，实例不透明度由 backend 调制。 */
 public final class AppearanceMesh {
 
     public static final int FLOATS_PER_VERTEX = 9;

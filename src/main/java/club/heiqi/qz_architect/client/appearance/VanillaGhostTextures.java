@@ -28,24 +28,22 @@ import net.minecraft.util.MathHelper;
 import net.minecraft.util.ResourceLocation;
 
 /**
- * 将原版方块模型使用的有限组实体 PNG 拼入方块图集，供同一 atlas 的 ghost mesh 使用。
+ * 将原版模型的白名单实体 PNG 拼入方块图集，供同一 atlas 的 ghost mesh 使用。
  *
- * <p>客户端在每次方块 {@code TextureStitchEvent.Pre} 中恰好调用一次 {@link #register(TextureMap)}；
- * 它替换本轮全部 sprite，不保留旧图集或像素缓存。只有完成本轮 stitch 后才可查询 {@link #icon(String)}。
- * 模型与 mesh 缓存须随标准 stitch 事件失效，不能跨重载保存返回的 icon 或其 UV。全部调用遵循客户端
- * 资源加载／渲染线程的顺序，不提供跨线程访问。资源由当前 {@code IResourceManager} 解析，资源包覆盖与重载
- * 均走正常加载流程；不复制资产，不拼接相对跳转路径，也不下载玩家皮肤。</p>
+ * <p>每次方块 {@code TextureStitchEvent.Pre} 注册一次新 sprite，更新当轮图集引用。
+ * {@link #icon(String)} 在当轮 stitch 完成后可用；icon、UV、模型与 mesh 缓存随标准 stitch 失效。
+ * 全部访问归客户端资源加载／渲染线程，按宿主顺序执行。当前 {@code IResourceManager} 按白名单完整路径
+ * {@code minecraft:textures/...png} 读取资源，资源包负责资产与覆盖，玩家皮肤由宿主管理。</p>
  *
- * <p>key 必须是白名单内的完整 {@code minecraft:textures/...png}。icon 的宽高为本轮 PNG 的实际宽高，
- * {@code getInterpolatedU/V(0..16)} 对应整张原 PNG；模型自身负责把其面 UV 归一化到该范围。PNG 作为
- * 静态整图读取，保留 ARGB，不使用方块动画或额外 mipmap 元数据。原图可为矩形或非二次幂尺寸；内部补边
- * 为方形二次幂 sprite，以免 1.7.10 Stitcher 旋转矩形后与不旋转像素的标准上传错位。返回的 icon 不暴露
- * 补边区域。输入至多 32 MiB、原图每边为 1..2048 像素，超限明确加载失败。mipmap 生成、stitch、
- * 上传及上传后释放帧数据仍由标准 TextureMap 流程处理；图集容量不足仍由标准 stitch 过程报错。</p>
+ * <p>像素来源限于 PNG 静态整图并保留 ARGB。icon 暴露原图实际宽高与 UV 范围，
+ * {@code getInterpolatedU/V(0..16)} 映射整张原图，面 UV 归一化由模型负责。矩形与非二次幂图片
+ * 在内部补边为方形二次幂 sprite，解决 1.7.10 Stitcher 旋转矩形而标准上传保持像素原向的错位。
+ * 输入至多 32 MiB、原图每边为 1..2048 像素，超限报告加载失败。mipmap 生成、stitch、上传
+ * 与帧数据释放归标准 TextureMap 流程，图集容量不足由 stitch 报错。</p>
  */
 @SideOnly(Side.CLIENT)
 public final class VanillaGhostTextures {
-    // 解码前限尺寸与输入长度；每张内部底层像素至多 2048²，拒绝超限而不静默缩放或替换为 missingno。
+    // 解码前校验尺寸与输入长度，超限记录加载失败；像素按原尺寸保留。
     private static final int MAX_IMAGE_SIDE = 2048;
     private static final int MAX_PNG_BYTES = 32 * 1024 * 1024;
     private static final String SPRITE_PREFIX = "qz_architect:ghost/vanilla/";
@@ -75,8 +73,8 @@ public final class VanillaGhostTextures {
     /**
      * 在方块图集 Pre 中注册本轮的新 sprite；物品图集调用无操作。
      *
-     * <p>TextureMap 在每次 Pre 前清空注册表。Forge 的 setTextureEntry 已存在时返回 false，
-     * 并不会覆盖，因此同一轮重复注册或命名冲突明确失败。</p>
+     * <p>TextureMap 在每次 Pre 前清空注册表；setTextureEntry 遇到已有身份返回 false，
+     * 同轮重复注册或命名冲突时抛出异常。</p>
      */
     public static void register(TextureMap map) {
         Objects.requireNonNull(map, "map");
@@ -98,9 +96,9 @@ public final class VanillaGhostTextures {
     }
 
     /**
-     * 获取已成功加载并上传到本轮方块图集的整图 icon，绝不返回 missingno。
+     * 返回本轮成功加载并上传的原图 icon；失败或图集身份变化时抛出异常。
      *
-     * @throws IllegalArgumentException key 不在固定白名单内，包括省略域名、char.png 或任意外部资源
+     * @throws IllegalArgumentException key 超出固定白名单，包括省略域名、char.png 或任意外部资源
      * @throws IllegalStateException 尚未注册、未完成 stitch、资源读取／解码失败或图集注册身份改变
      */
     public static IIcon icon(String resourcePath) {
@@ -135,7 +133,7 @@ public final class VanillaGhostTextures {
             }
             encoded = bytes.toByteArray();
         }
-        // 固定使用 PNG reader，在分配像素前检查头部尺寸；内存流不改变 ImageIO 全局缓存设置。
+        // PNG reader 在像素分配前检查头部尺寸，缓存归独立内存流。
         ImageReader reader = ImageIO.getImageReadersByFormatName("png").next();
         try (MemoryCacheImageInputStream input = new MemoryCacheImageInputStream(new ByteArrayInputStream(encoded))) {
             reader.setInput(input, true, true);
@@ -182,7 +180,7 @@ public final class VanillaGhostTextures {
                 int side = Math.max(16, MathHelper.roundUpToPowerOfTwo(Math.max(sourceWidth, sourceHeight)));
                 int[] pixels = new int[side * side];
                 image.getRGB(0, 0, sourceWidth, sourceHeight, pixels, 0, side);
-                // 延展边缘 ARGB，防止 mipmap 在补边处混入背景；原图所有像素及 alpha 不变。
+                // 补边延展边缘 ARGB，使 mipmap 保持边缘颜色与透明度，原图像素完整保留。
                 for (int y = 0; y < sourceHeight; y++) {
                     Arrays.fill(pixels, y * side + sourceWidth, (y + 1) * side, pixels[y * side + sourceWidth - 1]);
                 }
@@ -202,7 +200,7 @@ public final class VanillaGhostTextures {
                 loadFailure = failure;
                 FMLClientHandler.instance().trackBrokenTexture(source, failure.toString());
             }
-            // true 让 TextureMap 跳过此 sprite；即使随后 copyFrom(missingno)，icon() 仍明确拒绝它。
+            // true 使 TextureMap 跳过此 sprite；icon() 按 loadFailure 报错，保留原始失败原因。
             return true;
         }
 

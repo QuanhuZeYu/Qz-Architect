@@ -8,7 +8,7 @@ import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.storage.ContentReader;
 
-/** 后台按快照声明补充多格主块，不把任意大型结构扩为整块区域扫描。 */
+/** 后台按快照声明的相对格位补充多格主块，访问量受单局部预算约束。 */
 final class AppearanceNeighborhood {
     private static final int MAX_EXTRA_CELLS = 4096;
     private AppearanceNeighborhood() { }

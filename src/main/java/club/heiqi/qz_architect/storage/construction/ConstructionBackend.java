@@ -17,7 +17,7 @@ import club.heiqi.qz_architect.core.library.BlueprintLibrary;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 
-/** 同一共享后台顺序使用；完整账本不驻内存，剩余项顺序读取且仅保留当前有界段。 */
+/** 共享后台顺序读取账本，内存保留当前有界段。 */
 public final class ConstructionBackend implements BuildJob.Backend {
     private final InstanceFacts facts;private final BlueprintLibrary library;private final ContentRegistry<ScanJob.Capability> registry;private final ScanLedger ledger;
     private SnapshotBudget budget;private JobScheduler.Job owner;private volatile boolean cancelled;
@@ -58,7 +58,7 @@ public final class ConstructionBackend implements BuildJob.Backend {
                     }
                 }
                 if(minimum>reserved){
-                    // 等待整个组所需额度，不能持有半份额度再等待余量造成多作业互锁。
+                    // 先释放当前额度，再申请整组额度，使各作业独立等待完整工作集。
                     budget.release(reserved);reserved=0;reserved=budget.acquire(owner,minimum);if(reserved==0)return null;
                 }
             }

@@ -8,7 +8,7 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.Objects;
 
-/** 平台无关的不可变值；缺省是属性不存在，NULL 是明确空值。浮点保存原始位。 */
+/** 平台无关的不可变值，属性缺席表示缺省，NULL 表示明确空值，浮点保存原始位。 */
 public final class SemanticValue {
     public enum Type { NULL, BOOLEAN, BYTE, SHORT, INT, LONG, FLOAT, DOUBLE, TEXT, BYTES, LIST, PROPERTIES }
     public final Type type;
@@ -64,7 +64,7 @@ public final class SemanticValue {
     private void require(Type expected) {
         if (type != expected) throw new IllegalStateException("值类型：" + type + "，需要：" + expected);
     }
-    /** 快照预算的保守结构估算，包含容器、属性键及子值；不复制BYTES正文。 */
+    /** 快照预算的保守结构估算，包含容器、属性键及子值；BYTES 按正文长度计入。 */
     public long memoryBytes() {
         long size=80;
         if(type==Type.TEXT)return Math.addExact(size,48L+Math.multiplyExact(text.length(),2L));

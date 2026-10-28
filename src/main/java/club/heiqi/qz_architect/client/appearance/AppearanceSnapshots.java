@@ -6,7 +6,7 @@ import club.heiqi.qz_architect.core.content.ContentRegistry;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.storage.ContentReader;
 
-/** 后台外观提取责任：专用内容从完整来源提取必要资料，预览缓存不保存整份库存或实体。 */
+/** 后台按内容能力提取独立外观字段；预览缓存保存提取结果，完整库存与实体由来源管理。 */
 public final class AppearanceSnapshots {
     public interface Capability { SemanticValue extract(SemanticValue source) throws IOException; }
     private static final ContentRegistry<Capability> REGISTRY = new ContentRegistry<>("appearance-snapshot");

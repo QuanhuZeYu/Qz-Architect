@@ -45,7 +45,7 @@ final class VanillaNaturalGhostModels {
                 case CROPS: appendCrops(context, output, block, metadata); break;
                 default: throw new IllegalStateException("Unknown natural ghost model");
             }
-            // 邻域完全遮住仍是已支持模型，不能误报成适配失败。
+            // 邻域完全遮挡时仍返回已支持的空网格。
             return true;
         }
     }
@@ -80,7 +80,7 @@ final class VanillaNaturalGhostModels {
     }
 
     private static void appendGroundedFire(ModelContext context, AppearanceMesh.Builder output, IIcon[] icons) {
-        // 内外两圈各有四张倾斜面；两套火焰纹理交错，不能用植物十字面代替。
+        // 火焰由内外两圈倾斜面组成，两套纹理交错呈现。
         for (int axis = 0; axis < 2; axis++) {
             for (int pair = 0; pair < 2; pair++) {
                 double innerBase = axis == 0 ? .7 - .4 * pair : .3 + .4 * pair;
@@ -196,7 +196,7 @@ final class VanillaNaturalGhostModels {
                 { .5, .5 }, { 0, .5 } }, shade(rgb, side < 4 ? .8 : .6), true);
     }
 
-    /** 角点共享四格采样：上方同液体封顶，源头及下落流权重更高，实心邻格不拉低液面。 */
+    /** 角点共享四格采样；上方同液体封顶，源头及下落流权重更高，实心邻格保持零权重。 */
     private static double liquidCorner(BlockAccess access, Material material, int x, int y, int z) {
         double weightedHeight = 0;
         int totalWeight = 0;
@@ -258,7 +258,7 @@ final class VanillaNaturalGhostModels {
         IIcon icon = block.getIcon(side, metadata);
         if (icon == null) throw new IllegalArgumentException("仙人掌模型缺少纹理");
         float brightness = side == 0 ? .5F : side == 1 ? 1F : side < 4 ? .8F : .6F;
-        // 仅平移四张侧面，保留整幅 UV 与端面尺寸，不能裁成内缩小方柱。
+        // 四张侧面向内平移，保留整幅 UV 与端面尺寸。
         VanillaGhostGeometry.blockFace(output, side, icon,
             0L, 0L, 0L,
             side == 4 ? 1.0 / 16 : 0, 0, side == 2 ? 1.0 / 16 : 0,
@@ -344,7 +344,7 @@ final class VanillaNaturalGhostModels {
         double u0 = (15 - widthPixels) / 16.0;
         double u1 = 15.0 / 16;
         double vBottom = (4 + heightPixels) / 16.0;
-        // 果荚侧壁、端盖和挂接柄各占贴图不同区域，不能共用缩放后的整幅纹理。
+        // 果荚侧壁、端盖与挂接柄分别取样各自的贴图区域。
         upright(context, output, icon, minX, minZ, minX, maxZ, bottom, .75, u0, u1, .25, vBottom, WHITE, false);
         upright(context, output, icon, maxX, maxZ, maxX, minZ, bottom, .75, u0, u1, .25, vBottom, WHITE, false);
         upright(context, output, icon, maxX, minZ, minX, minZ, bottom, .75, u0, u1, .25, vBottom, WHITE, false);

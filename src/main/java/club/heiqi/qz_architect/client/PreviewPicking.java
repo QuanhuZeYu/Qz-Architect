@@ -2,7 +2,7 @@ package club.heiqi.qz_architect.client;
 
 import net.minecraft.util.Vec3;
 
-/** 只从已准备的蓝图格取抓取点；点选时读取一次，不在拖动帧访问文件或扫描世界。 */
+/** 点选时从已准备的蓝图格选取抓取点，拖动沿用该点的相机相对偏移。 */
 final class PreviewPicking {
     private PreviewPicking() {}
     static double[] cell(PreviewSession session, Vec3 eye, Vec3 look) {

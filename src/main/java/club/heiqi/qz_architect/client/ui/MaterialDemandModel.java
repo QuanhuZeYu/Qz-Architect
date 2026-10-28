@@ -11,7 +11,7 @@ import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.edit.SceneEditState;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 
-/** 蓝图总需求与现场进度无关；每次只保留一页，宿主 tick 合并搜索并拒收陈旧回执。 */
+/** 展示蓝图总需求，现场进度由实例事实提供；保留当前一页，宿主 tick 合并搜索并丢弃陈旧回执。 */
 final class MaterialDemandModel implements AutoCloseable {
     final Signal<List<MaterialDemand.Row>> rows;
     final Signal<Boolean> loading,known;

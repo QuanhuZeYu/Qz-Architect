@@ -52,8 +52,8 @@ final class PanelSurface implements SceneControl {
     @Override public void paint(SceneNode node,SceneGeometryView geometry,PaintPlanBuilder paint){
         SceneGeometryView.Entry entry=geometry.get(node);if(entry==null)return;
         int radius=metrics.get().radius;
-        // 圆角填充与独立描边保留中心 alpha；整面实心边框铺底会使透明失效。
-        // 装饰只画自身，避免给大正文的每条绘制命令增加形状裁剪求交。
+        // 圆角填充与独立描边保留中心 alpha；整面实心边框铺底会覆盖中心透明度。
+        // 装饰绘制归自身，正文沿用矩形裁剪；子树形状裁剪会增加逐条命令求交成本。
         ScenePaintShapes.rounded(paint,entry.box,entry.clip,node.background(),radius);
         ScenePaintShapes.roundedOutline(paint,entry.box,entry.clip,edge.get(),radius);
     }

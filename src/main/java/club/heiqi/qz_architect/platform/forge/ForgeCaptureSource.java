@@ -22,8 +22,8 @@ import club.heiqi.qz_architect.core.capture.SnapshotBatch;
 import club.heiqi.qz_architect.storage.binary.BodyWriter;
 import club.heiqi.qz_architect.storage.binary.ValueCodec;
 
-/** 仅服务器线程读取现场；后台拿到身份、数值和原始字节，不持有活跃平台对象。
- * 选区相对 16³ 单元合批，存储页仍独立；时间/字节不足时交出已有短段，宿主只保留游标和有票据的区块窗口。 */
+/** 服务器宿主线程读取现场，向后台交接身份、数值和原始字节；活跃平台对象留在宿主。
+ * 选区相对 16³ 单元合批，存储页独立；时间或字节额度不足时交出已有短段，宿主保留游标和有票据的区块窗口。 */
 public final class ForgeCaptureSource implements CaptureJob.Source {
     private final WorldServer world;
     private final CaptureRequest request;
@@ -70,7 +70,7 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
         int nz = (int) Math.min(BodyWriter.PAGE_SIZE, request.sizeZ() - pz * BodyWriter.PAGE_SIZE);
         int total = BodyWriter.cellCount(px, py, pz, request.sizeX(), request.sizeY(), request.sizeZ());
         int start = cursor;
-        // null 分节才代表确定的全空气；isEmpty() 不保证metadata为空，不能据此跳过数据。
+        // null 分节代表全空气；isEmpty() 分节仍可能含 metadata，按实际存储逐格读取。
         if(emptyPage(deadline)){
             ModContainer mod=Loader.instance().getIndexedModList().get("minecraft");
             String version=mod==null?"unknown":mod.getVersion();
@@ -86,11 +86,11 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
             int x = Math.toIntExact(request.minX + px * BodyWriter.PAGE_SIZE + cursor / (ny * nz));
             int y = Math.toIntExact(request.minY + py * BodyWriter.PAGE_SIZE + (cursor / nz) % ny);
             int z = Math.toIntExact(request.minZ + pz * BodyWriter.PAGE_SIZE + cursor % nz);
-            // 仅加载当前格位所在区块，加载后重新检查软预算；窗口最多覆盖当前单元的四个水平区块。
+            // 按当前格位加载区块，加载后重查软预算；窗口最多覆盖当前单元的四个水平区块。
             if (chunk == null || chunk.xPosition != (x >> 4) || chunk.zPosition != (z >> 4)) {
                 chunk=chunk(x>>4,z>>4);if(System.nanoTime()>=deadline)break;
             }
-            // 直接使用MC的分节存储入口，保留宿主对ID与metadata的扩展（例如EndlessIDs），不手拆原版位宽。
+            // 使用 MC 分节存储入口，保留 EndlessIDs 等宿主扩展的 ID 与 metadata 位宽。
             ExtendedBlockStorage[] sections=chunk.getBlockStorageArray();
             ExtendedBlockStorage section=y>=0&&(y>>4)<sections.length?sections[y>>4]:null;
             Block block = section==null ? Blocks.air : section.getBlockByExtId(x&15,y&15,z&15);
@@ -103,11 +103,11 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
             }
             String identity = info[0], version = info[1], implementation = info[2];
             int metadata = section==null ? 0 : section.getExtBlockMetadata(x&15,y&15,z&15);
-            // 世界入口保留待安装TE的宿主语义；普通方块不进入重复区块/TE查找。
+            // 含 TE 的方块通过世界入口处理待安装 TE，普通方块直接使用分节数据。
             TileEntity tile = block.hasTileEntity(metadata) ? world.getTileEntity(x, y, z) : null;
             String machine = club.heiqi.qz_architect.platform.forge.content.GregTechCapture.basicMachineName(tile);
-            // 包含 Cell、列表/数组引用和字符串的保守计费；实现身份新增 8 字节引用、32 字节字符串结构及 UTF-16 正文。
-            // 实现字符串由身份缓存共享，这里仍逐格保守计费；NBT 另计复制与序列化缓冲余量。
+            // 逐格保守计入 Cell、集合引用与共享身份字符串；实现身份按 8 字节引用、32 字节字符串结构及 UTF-16 正文计费。
+            // NBT 另计复制与序列化缓冲余量。
             long base = 200L + identity.length() * 2L + version.length() * 2L + implementation.length() * 2L + (machine == null ? 0 : machine.length() * 2L);
             if (base > availableBytes - occupied) {
                 if (!cells.isEmpty()) break;
@@ -146,7 +146,7 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
         }
         return true;
     }
-    /** 单元内先完成存储页，低额度仍只保留一页引用；竖直单元连续处理以复用水平区块占用。 */
+    /** 单元内逐页完成，低额度保留当前页引用；竖直单元连续处理以复用水平区块占用。 */
     private void advancePage() {
         if(pz<Math.min((uz+1)*UNIT_PAGES-1,(request.sizeZ()-1)/BodyWriter.PAGE_SIZE)){pz++;return;}
         pz=uz*UNIT_PAGES;
@@ -176,7 +176,7 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
         return window[index];
     }
     private SnapshotBatch collectEntities(long deadline,long availableBytes) throws IOException {
-        // 每次只看当前 chunk 的原有分层集合，绝不复制整份活跃 Entity 引用列表。
+        // 从当前 chunk 的原有分层集合分段提取整数 ID，活跃 Entity 引用留在宿主集合。
         openWindow(entityChunkX,entityChunkZ);
         Chunk chunk=chunk(entityChunkX,entityChunkZ);
         if(System.nanoTime()>=deadline)return null;
@@ -188,12 +188,12 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
             if (!entityIds.hasCandidate()) { entityIds.sectionDone(); entitySection++; continue; }
             int candidate=entityIds.candidate();
             net.minecraft.entity.Entity entity=world.getEntityByID(candidate);
-            // ID 段只提供候选；重查活跃归属。玩家不属于可生成的蓝图实体，明确排除所有玩家子类。
+            // 按候选 ID 重查活跃归属；玩家及其子类由玩家生命周期管理，捕获时跳过。
             if (entity==null || entity instanceof net.minecraft.entity.player.EntityPlayer
                 || !entity.addedToChunk || entity.chunkCoordX!=entityChunkX
                 || entity.chunkCoordY!=entitySection || entity.chunkCoordZ!=entityChunkZ) { entityIds.advance(); continue; }
             double x=entity.posX-request.minX,y=entity.posY-request.minY,z=entity.posZ-request.minZ;
-            // 提前排除明确选区外资料；后台仍以独立位置最终筛选，选区外 UUID 不入去重集合。
+            // 宿主先筛选选区内实体；后台再按独立位置裁决，通过选区筛选后登记 UUID 去重。
             if (entity.isDead || !Double.isFinite(x)||!Double.isFinite(y)||!Double.isFinite(z)
                 || x<0||y<0||z<0||x>=request.sizeX()||y>=request.sizeY()||z>=request.sizeZ()) { entityIds.advance(); continue; }
             String identity=net.minecraft.entity.EntityList.getEntityString(entity);
@@ -253,7 +253,7 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
     }
     public static final class Cell {
         public final String identity, modVersion, machineName;
-        /** 实现归属由宿主采集；后台识别原版注册名被替换的来源时不读取活跃注册表。 */
+        /** 宿主采集实现归属；后台据此识别原版注册名被替换的来源，注册表访问归宿主负责。 */
         public final String implementation;
         public final long x, y, z;
         public final int metadata;
@@ -286,7 +286,7 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
         @Override public long occupiedBytes() { return bytes; }
         @Override public void release() { entities=null; }
     }
-    /** 同一 16³ 单元中的页短段一次交接；不足整单元时不额外等待后续 tick。 */
+    /** 同一 16³ 单元中的已有页短段立即交接。 */
     public static final class UnitBatch implements SnapshotBatch {
         public Batch[] parts;
         private final long bytes;

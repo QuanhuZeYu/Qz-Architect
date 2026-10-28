@@ -2,11 +2,11 @@ package club.heiqi.qz_architect.client;
 
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
-/** 不变变换下复用世界包围盒，供距离判断、扫描范围与实例体积绘制使用。 */
+/** 变换与尺寸稳定时复用世界包围盒，供距离判断、扫描范围与实例体积绘制使用。 */
 final class PreviewBounds {
     private final double[] minimum=new double[3],maximum=new double[3];
     private final RegionOverlayRenderer.Geometry geometry=new RegionOverlayRenderer.Geometry(
-        // 实例用更清晰的面色与很淡的遮挡面表达体积；捕获框选不启用遮挡填面。
+        // 实例以面色和淡遮挡面表达体积；捕获框选使用可见面与遮挡虚线。
         new RegionOverlayRenderer.Style(.3f,.8f,1f,.14f,.025f,(short)0xFFFF));
     final RegionOverlayRenderer overlay=new RegionOverlayRenderer(geometry);
     private SpatialTransform transform;

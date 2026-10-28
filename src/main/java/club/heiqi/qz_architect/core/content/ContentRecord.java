@@ -2,7 +2,7 @@ package club.heiqi.qz_architect.core.content;
 
 import java.util.Objects;
 
-/** 分区规定含义；存储仅保存契约和值，不解读业务属性。 */
+/** 分区规定记录含义，存储保存契约和值，业务属性由对应能力解释。 */
 public final class ContentRecord {
     public static final String ENTRY = "qz:entry";
     public static final String SOURCE = "qz:source";

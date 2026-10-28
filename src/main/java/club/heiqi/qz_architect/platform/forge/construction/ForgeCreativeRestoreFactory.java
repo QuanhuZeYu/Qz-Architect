@@ -15,14 +15,14 @@ import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.job.JobScheduler;
 import club.heiqi.qz_architect.core.library.BlueprintLibrary;
 
-/** 权限由调用方按当前玩家事实裁决；本入口不把实例放置时的 type 当成当前权限。
- * 必须在服务器线程创建，返回值尚未加入 scheduler。 */
+/** 调用方按当前玩家事实裁决权限；实例 type 表示放置时的模式。
+ * 服务器宿主线程创建作业，调用方负责加入 scheduler。 */
 public final class ForgeCreativeRestoreFactory {
     private ForgeCreativeRestoreFactory(){}
     public static CreativeRestoreJob start(InstanceFacts facts,WorldServer world,BlueprintLibrary library,
         ExecutorService worker,JobScheduler scheduler,SnapshotBudget budget,Consumer<CreativeRestoreJob> listener){
         Objects.requireNonNull(facts);Objects.requireNonNull(library);
-        // 格位跟随实例变换；正文按来源建造，仅由已注册语义能力覆盖可表达的方向状态。
+        // 格位使用实例变换，正文以完整来源恢复；已注册语义能力负责可表达方向的变换。
         ForgeCreativeRestoreWorld access=new ForgeCreativeRestoreWorld(facts,world);
         String context="instance="+facts.id+" round="+UUID.randomUUID()+" direction="+facts.construction.axis
             +(facts.construction.reverse?"-":"+")+" chunkSlices="+facts.construction.chunkSlices;

@@ -6,7 +6,7 @@ import net.minecraft.command.CommandBase;
 import net.minecraft.command.ICommandSender;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
-/** 开发入口只调用正式服务；不直接读捕获态，不创建原版GUI。 */
+/** 开发命令通过 ClientRuntime 管理预览会话、展示条件与诊断。 */
 public final class PreviewDevCommand extends CommandBase {
     private final ClientRuntime runtime;
     public PreviewDevCommand(ClientRuntime runtime){this.runtime=runtime;}

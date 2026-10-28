@@ -29,8 +29,8 @@ import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.storage.binary.ValueCodec;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 
-/** 后台先顺序整理附件索引，正文按当前单元读取，不预解码整份蓝图。
- * 后续阶段清单随方块流生成；局部错误记录并跳过，文件版本变化与清单 I/O 失败结束作业。 */
+/** 后台顺序整理附件索引，正文按当前单元解码，后续阶段清单随方块流生成。
+ * 局部错误记录并跳过；文件版本变化或清单 I/O 失败时结束作业。 */
 final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private static final int[] PHASES={0,1,3,4,5,2};
     private static final String[] NAMES={"流式恢复方块","恢复全部TE","重建光照","发布世界更新","核验恢复结果","恢复实体"};
@@ -63,8 +63,8 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private long entityOrdinal,lightX,lightZ,minLightX,minLightZ,maxLightX,maxLightZ;
     private long[] deferred;
     private CellRead reading;
-    // prepared 仅归当前 preparing 槽；已发布的 Work 只由各批 Completion 持有。
-    // deferredWork/queuedWork 是既有的单条解码工作区，不会进入两个批次闭包。
+    // prepared 由当前 preparing 槽持有；发布后 Work 转由对应批次的 Completion 持有。
+    // deferredWork/queuedWork 各保存一条有界解码结果，交接时归入单一批次。
     private boolean lightsEnded;
 
     ForgeCreativeRestoreBackend(InstanceFacts facts,BlueprintLibrary library,ForgeCreativeRestoreWorld world){
@@ -79,7 +79,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     @Override public synchronized void problem(Throwable error){
         errors=Math.incrementExact(errors);
         Throwable cause=error instanceof ForgeConstructionChunks.ChunkNotReadyException?error:error.getCause();
-        // 只汇总已确认的区块就绪缺口；伴随清理异常时仍保留完整堆栈，不能掩盖资源释放失败。
+        // 区块就绪缺口按类型汇总；伴随资源清理异常时记录完整堆栈。
         if(cause instanceof ForgeConstructionChunks.ChunkNotReadyException&&error.getSuppressed().length==0&&cause.getSuppressed().length==0){
             chunkNotReady=Math.incrementExact(chunkNotReady);
             if(chunkNotReady==1)ServerRuntime.LOG.warn("创造复原动作区块尚未就绪 instance="+facts.id
@@ -119,13 +119,13 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
             final ContentRecord[] found={null};reader.readCells(local[0],local[1],local[2],local[0],local[1],local[2],(x,y,z,value)->found[0]=value);content=found[0];
         }
     }
-    /** null仅表示附件预算未完；缺少方向能力仍会按来源状态生成建造动作。 */
+    /** null 表示附件读取在预算内尚未完成；方向能力缺失时仍按来源状态生成动作。 */
     private Work cell(long[] point,long deadline,long workspaceLimit)throws IOException {
         if(reading==null)reading=new CellRead(point);
         if(!unit.read(point,reading.parts,deadline))return null;
         CellRead result=reading;reading=null;int[] p=result.worldPosition;long[] local=result.local;
         ForgeCreativeRestoreContent.Cell cell=ForgeCreativeRestoreContent.cell(reader,local[0],local[1],local[2],result.content,result.parts);
-        // 注册对象已在宿主启动阶段完成装配；只读取实际 class 身份，不调用其动态渲染或世界方法。
+        // 后台在此仅读取宿主已装配注册对象的 class 身份。
         Block block=ForgeCreativeRestoreWorld.block(cell.identity);String identity=cell.identity;
         cell=new ForgeCreativeRestoreContent.Cell(cell.identity,cell.metadata,cell.tag,block.getClass().getName());
         // 模组的绝对主格链接在纯平移时也必须按来源坐标重定位。
@@ -150,11 +150,11 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         if(!Double.isFinite(target[0])||!Double.isFinite(target[1])||!Double.isFinite(target[2])||target[0]<-30000000||target[0]>=30000000||target[2]<-30000000||target[2]>=30000000||target[1]<0||target[1]>=height)throw new IOException("实体恢复坐标越界");
         NBTTagList source=tag.getTagList("Pos",6);
         if(source.tagCount()!=3)throw new IOException("实体原始Pos缺失");
-        // 捕获独立位置是实体实际位置；原始 PosY 可能含 ySize，不将其当实际点覆盖。
+        // 实体目标点取自独立捕获位置；含 ySize 的来源 PosY 用于计算悬挂锚点的位移。
         double dx=target[0]-source.func_150309_d(0),dy=target[1]-source.func_150309_d(1),dz=target[2]-source.func_150309_d(2);
         translateHanging(tag,dx,dy,dz);
         NBTTagList position=new NBTTagList();for(double coordinate:target)position.appendTag(new NBTTagDouble(coordinate));tag.setTag("Pos",position);
-        // 未解释实体朝向沿来源保留，仅实际位置随实例空间变换。
+        // 实体朝向沿用来源，实际位置随实例空间变换。
         NBTTagList rotation=new NBTTagList();rotation.appendTag(new NBTTagFloat(Float.intBitsToFloat((int)ForgeCreativeRestoreContent.number(record.value,"yaw",SemanticValue.Type.FLOAT))));
         rotation.appendTag(new NBTTagFloat(Float.intBitsToFloat((int)ForgeCreativeRestoreContent.number(record.value,"pitch",SemanticValue.Type.FLOAT))));tag.setTag("Rotation",rotation);
         return new Work(2,(int)Math.floor(target[0]),(int)Math.floor(target[1]),(int)Math.floor(target[2]),"",0,tag,true);
@@ -183,7 +183,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         CreativeRestoreJob.Operation operation(){return new CreativeRestoreJob.Operation(){
             @Override public void apply()throws IOException {
                 try{
-                    // 只预检当前动作；可选 TE 工厂对当前 metadata 返回 null 时允许无 NBT 格位。
+                    // 逐动作预检；当前 metadata 的 TE 工厂返回 null 时，允许来源省略 NBT。
                     if(phase==0){
                         if(tag!=null)preflight("tile",tag.getString("id"));
                         else if(ForgeCreativeRestoreWorld.block(identity).hasTileEntity(metadata))world.apply(6,x,y,z,identity,metadata,null);
@@ -200,7 +200,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private void append(int phase,byte[] payload)throws IOException {
         ensureDirectory();
         if(spools[phase]==null){paths[phase]=directory.resolve(phase+".work");indexes[phase]=directory.resolve(phase+".heads");
-            // 来源已经按正式建造顺序读取，后续阶段只需单链，不预分配全蓝图层索引。
+            // 来源已按建造顺序读取，后续阶段使用单链清单和固定规模索引。
             spools[phase]=new ConstructionSliceSpool(paths[phase],indexes[phase],1,ValueCodec.MAX_BYTES,this::check);}
         spools[phase].append(0,payload);total=Math.incrementExact(total);
     }
@@ -244,7 +244,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         return new CreativeRestoreJob.Next(operations,512,false,occupied,false,new BatchCompletion(work));
     }
     @Override public CreativeRestoreJob.Next next(long available,long limit,long workNanos)throws IOException {
-        // 沿用调用方本次响应预算的时长；后台从实际开始时起算，不把排队时间误算成工作时间。
+        // 后台从实际执行时起算调用方本次响应预算的时长。
         long deadline=System.nanoTime()+workNanos;
         unchanged();
         if(attachments==null){ensureDirectory();attachments=new ForgeConstructionAttachments(facts,units,reader,directory,this::check,this::problem);}
@@ -359,7 +359,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
             if(charged>limit){problem(new IOException("单条创造恢复资料超过快照额度 @ "+point[0]+","+point[1]+","+point[2]));continue;}
             if(charged>available-preparedBytes){
                 deferred=point;
-                // 已解码的单条工作区与原有 reading 一样有片段上限；下一批无需重读已消费的附加流。
+                // 单条解码工作区沿用 reading 的片段上限，下一批复用结果以衔接已消费的附件流。
                 deferredWork=work;
                 if(!prepared.isEmpty())return publishUnit();
                 minimum=charged;break;
@@ -369,7 +369,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         unchanged();detail="流式准备16³建造单元（已就绪 "+prepared.size()+" 格）";
         return empty(minimum,false,false);
     }
-    /** 完整单元或已达额度的部分交接宿主，当前解码工作区不进入已发布批次。 */
+    /** 完整单元或已达额度的部分交接宿主，当前解码工作区由后台继续独占。 */
     private CreativeRestoreJob.Next publishUnit()throws IOException {
         unchanged();List<CreativeRestoreJob.Operation> result=new ArrayList<>(prepared.size());
         List<Work> work=new ArrayList<>(prepared);

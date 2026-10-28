@@ -32,7 +32,7 @@ final class PanelStyle {
 
     PanelStyle(ScenePageContext page,PanelText text){this.page=page;this.text=java.util.Objects.requireNonNull(text);page.density(()->SceneDensity.COMPACT);appearance=new SceneAppearance(page,page.theme());}
     static SceneNode column(){return new SceneNode().size(Size.fill(1),Size.natural()).gap(6);}
-    // 普通行允许在同一组节点上动态换轴，不安装方向固定的布局控制器。
+    // 普通行通过节点 axis 动态换轴，复用同一组子节点。
     static SceneNode row(int gap){return column().axis(SceneNode.Axis.ROW).gap(gap);}
     static SceneNode row(SceneNode parent){SceneNode node=row(8);parent.add(node);return node;}
     static SceneNode cell(SceneNode parent){return cell(parent,1);}
@@ -62,7 +62,7 @@ final class PanelStyle {
         content.bind(NodeBinding.value(()->Math.max(em(page)*26,panelHeight(page)-2),
             (node,height)->node.size(Size.fill(1),Size.fixed(height))));
         SceneAppearance appearance=new SceneAppearance(page,page.theme());
-        // 只降低表面颜色的 alpha，文字、图标和控件反馈保持各自完整的绘制语义。
+        // 透明度由表面颜色表达，文字、图标和控件反馈沿用各自的绘制语义。
         SceneNode surface=PanelSurface.create(page,content,appearance.colors,SceneControlMetrics.Kind.PANEL,0xB8)
             .padding(1).own(appearance.scope);
         SceneNode viewport=SceneScrollArea.create(page,surface).node();
@@ -107,7 +107,7 @@ final class PanelStyle {
         SceneNode tabs=SceneLayouts.wrap(4).size(Size.natural(),Size.natural()).padding(4);
         attach(parent,pane(tabs).size(Size.natural(),Size.natural()));return tabs;
     }
-    /** 操作按实际文字宽度换行，兼顾翻译、字号与可用空间，不挤压主动作。 */
+    /** 操作按实际文字宽度换行，随翻译、字号与可用空间调整。 */
     SceneNode actions(SceneNode parent){return attach(parent,SceneLayouts.wrap(8));}
     SceneNode section(SceneNode parent,String title,String description){
         SceneNode section=column().bind(NodeBinding.value(()->Math.max(8,em(page)*3/4),SceneNode::gap));

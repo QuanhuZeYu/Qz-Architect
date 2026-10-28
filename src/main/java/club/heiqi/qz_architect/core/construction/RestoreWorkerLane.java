@@ -7,8 +7,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ForkJoinPool;
 import java.util.function.Predicate;
 
-/** 每个恢复会话只有一个后台所有者；每片结束优先确认宿主已提交的批次，再续读。
- * 票据各自保留交接时钟，切片重排不阻塞 worker，也不会覆盖其它批次的测量。 */
+/** 每个恢复会话由单一后台持有，每片结束后优先确认宿主已提交的批次，再续读。
+ * 各票据独立记录交接时钟，切片通过排队重排交回 worker 执行权。 */
 final class RestoreWorkerLane {
     static final class Ticket<T> {
         final CompletableFuture<T> result=new CompletableFuture<>();
@@ -62,7 +62,7 @@ final class RestoreWorkerLane {
             synchronized(this){
                 if(urgent.isEmpty()&&normal.isEmpty())scheduled=false;
                 else{
-                    // 已接受的任务即使执行器开始关闭也必须排尾，不能丢掉拥有 reader 的续片。
+                    // 执行器关闭时将已接纳的续片交给公共线程池，维持 reader 所有权及排尾顺序。
                     try{worker.execute(this::runOne);}catch(RuntimeException rejected){ForkJoinPool.commonPool().execute(this::runOne);}
                 }
             }

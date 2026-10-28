@@ -2,7 +2,7 @@ package club.heiqi.qz_architect.core.capture;
 
 import java.util.UUID;
 
-/** 服务端接管后固定的请求。核心各轴用 long，不计算总体积。 */
+/** 服务端接管时固定的请求快照，各轴以 long 独立表达和校验尺寸。 */
 public final class CaptureRequest {
     public final UUID id = UUID.randomUUID();
     public final UUID owner;

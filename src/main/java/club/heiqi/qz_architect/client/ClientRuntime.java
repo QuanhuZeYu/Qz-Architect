@@ -45,10 +45,10 @@ public final class ClientRuntime {
     private boolean pollingContent;
     public club.heiqi.qz_architect.core.tool.SingleplayerSession session(){return singleplayer;}
     public ToolController toolController(){return toolController;}
-    /** 后台结果仅排队；UI 状态与节点始终在客户端状态域内更新。 */
+    /** 后台回执入队，UI 状态与节点由客户端状态域更新。 */
     public void post(Runnable action){returned.add(action);}
     public ReadableSignal<Boolean> diagnosticsSaving(){return diagnosticsSaving;}
-    /** 游戏级配置不借用世界会话；后台只写同一事实源，回执在客户端域释放全局在途状态。 */
+    /** 游戏级配置独立保存；后台写入配置事实源，回执在客户端域释放全局在途状态。 */
     public void configureDiagnostics(boolean debug,boolean efficiency,Consumer<Outcome<Void>> reply){
         java.util.Objects.requireNonNull(reply,"诊断配置回执");
         if(diagnosticsSaving.get())throw new IllegalStateException("诊断配置正在保存，请稍后重试");
@@ -111,7 +111,7 @@ public final class ClientRuntime {
             sessions.put(preview.id,preview);worldPreviews.put(fact.id,preview.id);
         }
     }
-    /** 只改变预览变换，复用已有网格，不触碰实例事实与持久化。 */
+    /** 更新本地预览变换；平移复用网格，姿态变化由预览会话使模型失效，实例事实归服务器。 */
     void previewTransform(java.util.UUID instance,SpatialTransform transform){
         Integer id=worldPreviews.get(instance);PreviewSession preview=id==null?null:sessions.get(id);
         if(preview!=null)preview.transform=transform;
@@ -127,7 +127,7 @@ public final class ClientRuntime {
     @SubscribeEvent public void moveScreen(net.minecraftforge.client.event.GuiOpenEvent event){
         if(event.gui!=null)toolController.cancelMove();
     }
-    /** 文件事件的 stamp 校验也留在后台，客户端帧不做磁盘读取。 */
+    /** 文件事件与 stamp 校验由后台处理，回执在客户端帧释放查询状态。 */
     private void pollContentChanges(){
         long now=System.nanoTime();if(pollingContent||now<nextContentPoll)return;
         pollingContent=true;nextContentPoll=now+250_000_000L;
@@ -136,7 +136,7 @@ public final class ClientRuntime {
     }
     private final SharedContentAccess content;
     private final ThreadPoolExecutor worker;
-    // 小文件保存独立排队，关闭探针无需等待大蓝图预览读取；守护工作者随客户端进程结束。
+    // 配置保存使用独立队列，及时响应关闭探针；守护工作者随客户端进程结束。
     private final ThreadPoolExecutor settingsWorker=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<>(1),r->{
         Thread thread=new Thread(r,"Qz-Architect settings writer");thread.setDaemon(true);return thread;});
     private final ConcurrentLinkedQueue<Runnable> returned=new ConcurrentLinkedQueue<>();
@@ -179,7 +179,7 @@ public final class ClientRuntime {
     private boolean cacheClearPending;
     private PreviewPreparation preparation;
     private static final int ACQUIRE_LIMIT=16;
-    // 限制新增工作而非可见用途数量；关闭积压最多来自既有租约与已取得任务，不继续扩张。
+    // 新租约受在途上限与关闭积压背压；可见用途独立保留，关闭积压来自既有租约和已提交任务。
     private int acquiringLeases,retiringLeaseCount;
     private boolean closingLeases;
     private final java.util.ArrayDeque<SharedContentAccess.Lease> retiringLeases=new java.util.ArrayDeque<>();
@@ -215,7 +215,7 @@ public final class ClientRuntime {
                     ||size[0]!=s.sx||size[1]!=s.sy||size[2]!=s.sz))throw new IOException("本体身份或尺寸与实例事实不一致");
                 SharedContentAccess.Lease result=lease;lease=null;
                 returned.add(()->{acquiringLeases--;s.opening=false;
-                    // 文件取得不依赖外观代次：mode/reload期间取得成功仍归属同一用途。
+                    // 文件租约归用途与来源路径所有，mode/reload 改变外观代次后仍可接收同一来源的租约。
                     if(s.closed||sessions.get(s.id)!=s||!acquiredSource.equals(s.source)){retireLease(result);return;}
                     if(!result.valid()){retireLease(result);previewFailed(s,"取得期间文件变化，请在蓝图浏览器重新读取预览");return;}
                     if(s.transform==null)s.opened(result,size,x,y,z);else{s.lease=result;s.status="局部准备中";}
@@ -238,7 +238,7 @@ public final class ClientRuntime {
     private void submitCacheClear(){
         if(!cacheClearPending)return;
         try{worker.execute(planner::clear);cacheClearPending=false;}
-        catch(RejectedExecutionException e){/* 保留需求，下个客户端帧重试，不在客户端线程触碰后台缓存。 */}
+        catch(RejectedExecutionException e){/* 保留清理需求，下个客户端帧重新提交后台缓存清理。 */}
     }
     public void configureDistance(double value){if(!Double.isFinite(value)||value<=0||value>512)throw new IllegalArgumentException("展示距离需在(0,512]内");distance=value;worldDirty=true;}
     public void configureBudget(double ms){if(!Double.isFinite(ms)||ms<=0||ms>50)throw new IllegalArgumentException("准备预算需在(0,50]毫秒内");budgetNanos=(long)(ms*1_000_000);}
@@ -248,7 +248,7 @@ public final class ClientRuntime {
     @SubscribeEvent public void tick(TickEvent.ClientTickEvent event){
         if(event.phase!=TickEvent.Phase.END)return;
         // 切屏位于状态域外：旧页 close 的顶层清理必须完成，才能同步 initGui 取得下一页原生输入桥。
-        // 只消费本轮起点已有的动作，切页或状态回调追加的动作留到下一 tick。
+        // 本轮消费起点已有动作；切页或状态回调追加的动作在下一 tick 执行。
         for(int count=uiActions.size();count>0;count--){Runnable action=uiActions.poll();if(action!=null)action.run();}
         uiDomain.execute(this::advanceClient);
     }
@@ -278,13 +278,13 @@ public final class ClientRuntime {
         if(!list.isEmpty())java.util.Collections.rotate(list,-Math.floorMod(roundRobin++,list.size()));
         fillPreparation(list,deadline);
         preparation.advance(deadline,()->{
-            // 外观生成期间完成的读取立即入流水，避免每批都空等下一个客户端 tick。
+            // 外观生成期间接收已完成的读取，在当前预算内继续流水。
             Runnable ready; while(System.nanoTime()<deadline&&(ready=returned.poll())!=null)ready.run();
             fillPreparation(list,deadline);
         });
     }
     private void fillPreparation(List<PreviewSession> list,long deadline){
-        // 在途租约和局部槽位各自背压；有空位便补充，不按 tick 限制提交次数。
+        // 在途租约和局部槽位各自背压，在当前预算内按空位补充。
         for(PreviewSession s:list){
             if(System.nanoTime()>=deadline)break;
             if(s.closed||!s.active||s.lease!=null||s.failed||s.opening||(s.transform==null&&s.openingAnchor==null))continue;
@@ -314,7 +314,7 @@ public final class ClientRuntime {
         java.util.UUID captureId=toolController.captureId();
         if(singleplayer!=null&&captureId!=null)for(club.heiqi.qz_architect.core.tool.SingleplayerSession.CaptureStatus status:singleplayer.captures())
             if(captureId.equals(status.id)){progress=status.progress;break;}
-        // 格网窗口沿用可配置预览距离，并跟随宿主可视距离；前缀区域轮廓不按距离丢弃。
+        // 格网窗口跟随预览配置与宿主可视距离；已处理前缀的区域轮廓保持完整。
         int range=(int)Math.max(16,Math.min(distance,mc.gameSettings.renderDistanceChunks*16L));
         backend.prepareSelection(toolController.previewSelection(),progress,eye.posX,eye.posY,eye.posZ,range);
     }
@@ -334,7 +334,7 @@ public final class ClientRuntime {
         try{worker.execute(()->{try{for(SharedContentAccess.Lease lease:closing)closeLeaseNow(lease);}
             finally{post(()->{retiringLeaseCount-=closing.size();closingLeases=false;submitLeaseClosures();});}});
             closingLeases=true;retiringLeases.clear();}
-        catch(RejectedExecutionException error){/* 保留所有权，下轮优先重试；关闭回执归还前不再取得新租约。 */}
+        catch(RejectedExecutionException error){/* 保留租约所有权，下轮重试关闭；关闭回执归还后恢复取得新租约。 */}
     }
     private static void closeLeaseNow(SharedContentAccess.Lease lease){try{lease.close();}catch(IOException|RuntimeException e){org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").error("关闭蓝图读取失败",e);}}
     private static void debugTell(String text){if(club.heiqi.qz_architect.platform.forge.ArchitectDiagnostics.debugEnabled())tell(text);}

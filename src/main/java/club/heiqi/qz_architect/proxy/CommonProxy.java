@@ -9,7 +9,7 @@ import club.heiqi.qz_architect.platform.forge.ServerRuntime;
 import club.heiqi.qz_architect.platform.forge.dev.CaptureDevCommand;
 import club.heiqi.qz_architect.platform.forge.dev.CardInspectCommand;
 
-/** 公共侧仅装配单人宿主通路；专用服不建立工具业务或注册网络。 */
+/** 公共侧装配私有单人服务器会话，由客户端代理提供宿主判定。 */
 public class CommonProxy {
     private volatile ServerRuntime runtime;
     public void useTool(club.heiqi.qz_architect.platform.forge.ArchitectTools.Kind kind,
@@ -22,7 +22,7 @@ public class CommonProxy {
     protected java.nio.file.Path gameRoot() {
         return cpw.mods.fml.common.Loader.instance().getConfigDir().toPath().toAbsolutePath().normalize().getParent();
     }
-    /** 客户端代理负责解释内置服务器发布状态，公共侧不加载其专用类。 */
+    /** 客户端代理加载宿主专用类并解释内置服务器发布状态。 */
     protected boolean privateSingleplayer(MinecraftServer server) { return false; }
     public SingleplayerSession session() {
         ServerRuntime current = runtime; return current == null ? null : current.session();

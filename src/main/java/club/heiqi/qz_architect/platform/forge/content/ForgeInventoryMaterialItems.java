@@ -6,9 +6,9 @@ import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.qz_architect.platform.forge.instance.ForgeMaterialItems;
 
-/** 运行时解释物品来源。完整扩展字段参与身份；规范化只排序 compound 键，保留全部值。
- * 核心收到不透明资料，旧蓝图 source 沿同一入口继续解释，读取过程保持来源不变。
- * 此处解释 1.7.10 库存来源的精确等同性；跨版本子类型和嵌套引用归专用适配。 */
+/** 运行时解释 1.7.10 库存来源的精确等同性；完整扩展字段参与身份。
+ * compound 键排序后保留全部值，核心接收不透明资料，蓝图 source 保持原样。
+ * 跨版本子类型和嵌套引用由专用适配器解释。 */
 public final class ForgeInventoryMaterialItems {
     private ForgeInventoryMaterialItems() {}
 

@@ -9,7 +9,7 @@ import club.heiqi.qz_architect.core.content.RecordRef;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.storage.ContentWriteSession;
 
-/** 本作业后台顺序调用；有界缓存加写入会话磁盘候选，来源实例资料始终独立保存。 */
+/** 作业后台串行组装内容，结合有界缓存与磁盘候选复用条目；来源实例资料独立保存。 */
 public final class ContentAssembler {
     private final ContentWriteSession writer;
     private long nextId;
@@ -34,7 +34,7 @@ public final class ContentAssembler {
         RecordRef ref = new RecordRef(ContentRecord.SOURCE, nextId); nextId = Math.incrementExact(nextId);
         writer.append(new ContentRecord(ref, sourceType, value)); return ref;
     }
-    /** 明确组合关联由适配器提供；未捕获的部分不因 key 存在而补入。 */
+    /** 组合关联由适配器声明，成员范围以实际捕获的部分为准。 */
     public RecordRef compositePart(String contract, String key, int maxParts, long x, long y, long z, String role, RecordRef content) throws IOException {
         RecordRef ref = writer.findComposite(contract, key);
         if (ref == null) {
@@ -47,7 +47,7 @@ public final class ContentAssembler {
             SemanticValue.property("content", club.heiqi.qz_architect.core.content.RecordRefs.value(content))));
         return ref;
     }
-    /** 附加资料独立归属实际格位；主体复用不吞并库存或未解释来源。 */
+    /** 附加资料归属实际格位，库存与未解释来源随格位独立保存。 */
     public RecordRef attachment(long x, long y, long z, String contract, SemanticValue data) throws IOException {
         RecordRef ref = new RecordRef(ContentRecord.ANNEX, nextId); nextId = Math.incrementExact(nextId);
         writer.appendAttachment(x, y, z, new ContentRecord(ref, contract, SemanticValue.properties(
@@ -55,8 +55,8 @@ public final class ContentAssembler {
             SemanticValue.property("z", SemanticValue.longValue(z)), SemanticValue.property("data", data))));
         return ref;
     }
-    /** 选区筛选先于此入口，解析按采集序号顺序接续；重复 UUID 不分配实体记录。
-     * 首轮尚未声明骑乘组合能力，来源关联保留原始资料，不猜成可恢复关系。 */
+    /** 调用方先完成选区筛选，解析按采集序号接续；重复 UUID 返回 null。
+     * 骑乘关联作为来源原始资料保存，当前实体记录按独立实体解释。 */
     public RecordRef entity(java.util.UUID source, long sequence, double x, double y, double z, float yaw, float pitch,
         String contract, SemanticValue data) throws IOException {
         if (!writer.acceptEntity(source)) return null;
@@ -73,7 +73,7 @@ public final class ContentAssembler {
         return ref;
     }
     public void page(long x, long y, long z, RecordRef[] cells) throws IOException { writer.appendPage(x, y, z, cells); }
-    /** 每作业仅驻留当前页的引用，原始快照随每个短段处理完释放；不将页绑定为采集下限。 */
+    /** 每作业仅驻留当前页引用；采集按短段推进，原始快照在各段处理后释放。 */
     public void pagePart(long x, long y, long z, int offset, int total, RecordRef[] refs) throws IOException {
         if (page == null) {
             if (offset != 0) throw new IllegalStateException("页首段缺失");

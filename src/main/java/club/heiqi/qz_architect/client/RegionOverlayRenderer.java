@@ -48,7 +48,7 @@ final class RegionOverlayRenderer implements Runnable {
             GL11.glDisable(GL11.GL_CULL_FACE);GL11.glDisable(GL11.GL_POLYGON_OFFSET_FILL);GL11.glDisable(GL11.GL_POLYGON_OFFSET_LINE);
             GL11.glDepthFunc(GL11.GL_LEQUAL);GL11.glDisable(GL11.GL_LINE_STIPPLE);
             for(Geometry part:geometry){part.style.color(part.style.fillAlpha);part.fill.draw(GL11.GL_QUADS);}
-            // 仅实例样式启用遮挡填面；保留深度测试、不写深度，框选不产生额外着色。
+            // 遮挡填面归实例样式，绘制保留深度测试并关闭深度写入；框选沿用零遮挡面透明度。
             GL11.glDepthFunc(GL11.GL_GREATER);
             for(Geometry part:geometry)if(part.style.hiddenFillAlpha>0){part.style.color(part.style.hiddenFillAlpha);part.fill.draw(GL11.GL_QUADS);}
             for(Geometry part:geometry){
@@ -91,14 +91,14 @@ final class RegionOverlayRenderer implements Runnable {
             face(fill,2,0,0,0,sx,sy);face(fill,2,sz,0,0,sx,sy);
             finish(true);
         }
-        /** 六面格网按轴稀疏化，每面每方向最多 15 条内部线，不随面积或体积无界增长。 */
+        /** 六面格网按轴稀疏化，每面每方向最多 15 条内部线。 */
         void surfaceGrid(double sx,double sy,double sz){
             grid.clear();
             gridFaces(0,sx,sy,sz);gridFaces(1,sy,sx,sz);gridFaces(2,sz,sx,sy);
             grid.finish();
         }
         private void gridFaces(int axis,double extent,double a,double b){
-            // 最小四格、间距按二次幂放大；只在缓存失效时生成，不随相机移动分配或重建。
+            // 间距从四格起按二次幂放大；格网随变换或尺寸失效重建，相机移动复用缓存。
             double stepA=gridStep(a),stepB=gridStep(b);
             for(int side=0;side<2;side++){
                 double fixed=side==0?-.002:extent+.002;
@@ -122,7 +122,7 @@ final class RegionOverlayRenderer implements Runnable {
         void clear(boolean volumes){if(volumes){fill.clear();edges.clear();}grid.clear();}
         void finish(boolean volumes){if(volumes){fill.finish();edges.finish();}grid.finish();}
     }
-    /** 同一 CPU 存储反复填充；仅几何容量增长时分配，世界 render 不创建缓冲或顶点对象。 */
+    /** 准备阶段复用 CPU 存储，容量增长时扩容；世界 render 直接读取已完成缓冲。 */
     static final class Vertices {
         private DoubleBuffer data=BufferUtils.createDoubleBuffer(256);
         void clear(){data.clear();}

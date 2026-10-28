@@ -11,8 +11,8 @@ import net.minecraft.block.Block;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.nbt.NBTTagList;
 
-/** 仅解释 MalisisDoors read/writeToNBT 声明的空间字段，不递归改写任意同名 x/y/z。
- * descriptor 的数字 block 是门方块身份；BigDoor 同名字符串 block 则是框架材质，不能混用。
+/** 空间字段按 MalisisDoors read/writeToNBT 声明的结构解释；其余同名 x/y/z 作为来源保留。
+ * descriptor 的数字 block 表示门方块身份，BigDoor 的字符串 block 表示框架材质，各按所属结构解释。
  */
 final class MalisisDoorsNbtRestore {
     private static final int[][] SIDES={{0,-1,0},{0,1,0},{0,0,-1},{0,0,1},{-1,0,0},{1,0,0}};
@@ -28,7 +28,7 @@ final class MalisisDoorsNbtRestore {
         Definition definition=MalisisDoorsContracts.source(identity);
         if(definition==null){
             if(orientation.isTranslation())return true;
-            // 已知原版 TE 的方向仍交给原版空间适配；未知扩展不能猜方向字段。
+            // 原版空间适配解释已知 TE 方向，未知扩展字段原样保留。
             ForgeCreativeRestoreContent.Cell cell=ForgeSpatialNbtRestore.transform(new ForgeCreativeRestoreContent.Cell(identity,metadata,tag),metadata,orientation);
             if(cell==null)return false;
             if(cell.tag!=tag){for(Object key:cell.tag.func_150296_c())tag.setTag((String)key,cell.tag.getTag((String)key));}
@@ -80,7 +80,7 @@ final class MalisisDoorsNbtRestore {
         if(orientation.isTranslation())return true;
         MalisisDoorsRestore.Source main=context.restore.neighbor(context.reader,local[0],local[1],local[2],context.limit);
         if(main==null)return false;
-        // 保存的是主方块 metadata，不是 collision helper 自身的形状/方向编码。
+        // mainBlockMeta 保存主方块 metadata，按主方块身份解释；collision helper 使用自身形状与方向编码。
         int next=MalisisDoorsRestore.metadata(main.identity,integer(tag,"mainBlockMeta"),orientation);
         if(next<0)return false;tag.setInteger("mainBlockMeta",next);return true;
     }
@@ -159,7 +159,7 @@ final class MalisisDoorsNbtRestore {
             this.restore=restore;this.reader=reader;this.x=x;this.y=y;this.z=z;this.origin=origin;this.position=position;this.limit=limit;
         }
         long[] local(int worldX,int worldY,int worldZ)throws IOException{
-            // 来源根 xyz 是捕获时的世界格位，x/y/z 参数是正文局部格位；不能将绝对主坐标直接当 local。
+            // 来源根 xyz 表示捕获时的世界格位，x/y/z 参数表示正文局部格位；绝对链接先按根坐标差换算为 local。
             return new long[]{Math.addExact(x,Math.subtractExact((long)worldX,integer(origin,"x"))),
                 Math.addExact(y,Math.subtractExact((long)worldY,integer(origin,"y"))),Math.addExact(z,Math.subtractExact((long)worldZ,integer(origin,"z")))};
         }

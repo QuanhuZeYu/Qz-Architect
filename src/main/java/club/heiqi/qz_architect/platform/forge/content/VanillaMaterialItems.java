@@ -8,7 +8,7 @@ import net.minecraft.item.Item;
 import club.heiqi.qz_architect.content.vanilla.VanillaContracts;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 
-/** 宿主注册表的安装物品快照，材料总需求与施工共同复用；不调用掉落或读取世界。 */
+/** 宿主按注册关系冻结安装物品快照，材料需求与施工共同复用；取样范围为注册表。 */
 public final class VanillaMaterialItems {
     private VanillaMaterialItems() {}
     public static Map<String, MaterialDemand.Row> snapshot() {

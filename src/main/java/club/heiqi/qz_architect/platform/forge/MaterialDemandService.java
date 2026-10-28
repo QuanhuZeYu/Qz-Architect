@@ -22,7 +22,7 @@ import club.heiqi.qz_architect.platform.forge.content.MalisisDoorsMaterialItems;
 import club.heiqi.qz_architect.platform.forge.content.VanillaMaterialItems;
 import club.heiqi.qz_architect.storage.material.MaterialDemandCache;
 
-/** 宿主冻结授权后的内容身份和材料职责；材料 owner 独占查询、缓存失效与关闭。 */
+/** 宿主冻结授权后的内容身份和材料职责；材料工作者独占查询、缓存失效与关闭。 */
 final class MaterialDemandService implements AutoCloseable {
     private static final int MAX_PENDING = 4;
     private static final int MAX_INVALIDATIONS = 16;
@@ -43,7 +43,7 @@ final class MaterialDemandService implements AutoCloseable {
         VanillaMaterialDemand.register(resolver, VanillaMaterialItems.snapshot());
         MalisisDoorsMaterialDemand.register(resolver, MalisisDoorsMaterialItems.snapshot());
         InventoryMaterialDemand.register(resolver, club.heiqi.qz_architect.platform.forge.content.ForgeInventoryMaterialItems::resolve);
-        // 创造复原来源备份只是主体凭据，不重复解释为独立内容或材料。
+        // 创造复原来源附件承载主体凭据，材料需求由主体解释。
         resolver.register(club.heiqi.qz_architect.core.content.ContentRecord.ANNEX, "forge:creative_block_source", "qz:forge", null,
             unit -> MaterialDemandResolver.Resolution.empty());
         cache = newCache();
@@ -81,7 +81,7 @@ final class MaterialDemandService implements AutoCloseable {
             });
         }); } catch (RejectedExecutionException failure) { pending--; reply.accept(Outcome.failed(worker.busyMessage())); }
     }
-    /** 管理线程只发布版本和有界失效信号，不等待正在解算的整份材料；缓存仍只由材料 owner 操作。 */
+    /** 管理线程发布版本和有界失效信号后返回；材料工作者负责结束当前解算并更新缓存。 */
     void invalidate(UUID content) {
         synchronized (invalidations) {
             if (closed) return;

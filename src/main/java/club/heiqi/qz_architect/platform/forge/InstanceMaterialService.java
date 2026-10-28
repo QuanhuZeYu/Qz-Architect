@@ -11,7 +11,7 @@ import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.qz_architect.core.instance.ScanResults;
 import club.heiqi.qz_architect.platform.forge.instance.ForgeStoredItems;
 
-/** 仅服务器宿主线程调用；玩家槽位与实例容器在同一机会转移，版本与精确键拒绝过期意图。 */
+/** 服务器宿主线程负责材料转移；玩家槽位与实例容器在同一机会更新，版本与精确键校验过期意图。 */
 final class InstanceMaterialService {
     private final InstanceMaterialData data;
     InstanceMaterialService(InstanceMaterialData data){this.data=data;}
@@ -19,7 +19,7 @@ final class InstanceMaterialService {
         MaterialContainer container=data.container(facts.id);int offset=0;
         if(cursor!=null&&!cursor.isEmpty()){
             String[] parts=cursor.split(":",-1);
-            // 读取分页允许跨库存版本保留位置；实际转移仍由 current 严格核验版本与精确物品键。
+            // 分页位置可跨库存版本保留；转移时由 current 核验版本，并校验精确物品键。
             try{if(parts.length!=2||Long.parseLong(parts[0])<0)throw new IllegalArgumentException("实例库存游标无效");offset=Integer.parseInt(parts[1]);}
             catch(NumberFormatException error){throw new IllegalArgumentException("实例库存游标无效",error);}
             if(offset<0)throw new IllegalArgumentException("实例库存游标无效");
@@ -62,7 +62,7 @@ final class InstanceMaterialService {
         int requested=(int)Math.min(entry.count,Math.min(sample.getMaxStackSize(),player.inventory.getInventoryStackLimit()));
         if(requested<=0)throw new IllegalArgumentException("物品栈数量上限无效");
         ItemStack[] replacement=player.inventory.mainInventory.clone();int remaining=requested;
-        // 独立计划先填同类栈，再填空位；不调用创造模式满背包时会丢弃物品的原版便捷入口。
+        // 独立计划先填同类栈、再填空位，确认后统一转移；原版便捷入口在创造模式满背包时会丢弃物品。
         for(int phase=0;phase<2&&remaining>0;phase++)for(int slot=0;slot<replacement.length&&remaining>0;slot++){
             ItemStack stack=replacement[slot];if((phase==0)!=(stack!=null))continue;
             if(stack!=null){MaterialContainer.Key actual=ForgeStoredItems.key(stack);if(actual==null||!key.equals(actual.key)||!stack.isStackable())continue;}

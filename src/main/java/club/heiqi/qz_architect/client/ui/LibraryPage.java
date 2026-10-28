@@ -30,7 +30,7 @@ import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.world.World;
 
-/** 浏览与实例管理各有独立内容区；选择只更新详情，不重建输入、分页和整页节点。 */
+/** 浏览与实例管理各有独立内容区；选择更新详情，输入、分页与页面节点持续复用。 */
 final class LibraryPage {
     private LibraryPage() {}
     static void open(ClientRuntime client,long[] target,double[] look) {
@@ -127,7 +127,7 @@ final class LibraryPage {
                 return model.cards.get().isEmpty()?ToolText.trackedText("empty"):"";
             },true).bind(NodeBinding.value(()->!model.ready.get() || model.loading.get() || !model.queryProblem.get().isEmpty() || model.cards.get().isEmpty(),SceneNode::visible));
             SceneNode rows=PanelStyle.column();results.add(rows);
-            // 只按蓝图身份协调本页条目；选择、加载和状态变化不再用 revision 销毁整棵内容树。
+            // 本页条目按蓝图身份协调，选择、加载和状态更新复用既有内容树。
             rows.bind(NodeBinding.repeat(model.cards,card->card.identity.id,card->{
                 SceneNode content=PanelStyle.column();
                 ui.ellipsis(content,()->card.get().name,false);

@@ -8,8 +8,8 @@ import club.heiqi.qz_architect.core.content.ContentRegistry;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.platform.forge.ForgeCaptureSource;
 
-/** 独立实体捕获责任；原版 EntityList 的 Item 来源身份只在此映射到 minecraft:item 正式内容。
- * 首轮未声明骑乘关系能力，Riding 等来源字段原样保留，不标成已经解释的关系。 */
+/** 实体捕获经独立扩展入口接入；此适配器将 EntityList 的 Item 映射为 minecraft:item 内容。
+ * 骑乘关系留在 Riding 等来源字段中原样保存。 */
 public final class VanillaEntityCapture {
     public interface Capability { boolean interpret(ForgeCaptureSource.EntityCell entity, ContentAssembler assembler) throws IOException; }
     private final ContentRegistry<Capability> registry=new ContentRegistry<>("capture:entity");
@@ -20,7 +20,7 @@ public final class VanillaEntityCapture {
             if (!tag.hasKey("Item",10)) return false;
             SemanticValue item=InventoryCapture.item(tag.getCompoundTag("Item"));
             if (item==null) return false;
-            // Pos 使用 Entity 的 posY+ySize 编码，保留该原始字段，不把偏移来源误称为已解释的实际点。
+            // Pos 使用 Entity 的 posY+ySize 编码并原样保留；实际点采用宿主独立采集的位置。
             SemanticValue data=SemanticValue.properties(SemanticValue.property("item",item),
                 SemanticValue.property("source",source(entity,entity.nbt)));
             assembler.entity(entity.source,entity.sequence,entity.x,entity.y,entity.z,entity.yaw,entity.pitch,VanillaContracts.DROPPED_ITEM,data);
@@ -30,7 +30,7 @@ public final class VanillaEntityCapture {
     public ContentRegistry<Capability> registry() { return registry; }
     public void accept(ForgeCaptureSource.EntityBatch batch, ContentAssembler assembler) throws IOException {
         for (ForgeCaptureSource.EntityCell entity:batch.entities) {
-            // 最终以独立快照位置筛选，选区外记录不占用来源UUID集合。
+            // 按独立快照位置完成选区筛选，通过后登记来源 UUID 去重。
             if (!Double.isFinite(entity.x)||!Double.isFinite(entity.y)||!Double.isFinite(entity.z)
                 || entity.x<0||entity.y<0||entity.z<0||entity.x>=batch.sizeX||entity.y>=batch.sizeY||entity.z>=batch.sizeZ) continue;
             Capability capability=registry.find(entity.identity);

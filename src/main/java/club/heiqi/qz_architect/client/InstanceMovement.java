@@ -15,7 +15,7 @@ import net.minecraft.item.ItemStack;
 import net.minecraft.util.Vec3;
 import net.minecraft.world.World;
 
-/** 抓取只拥有本地预览覆盖；右键冻结坐标并单次提交，服务器事实始终保持独立。 */
+/** 抓取持有本地预览覆盖；右键冻结坐标并单次提交，实例事实由服务器裁决。 */
 final class InstanceMovement {
     private final ClientRuntime runtime;
     private Grab grab;
@@ -64,7 +64,7 @@ final class InstanceMovement {
         Vec3 eye=next.player.getPosition(1);double[] basis=basis(next.player);
         double[] point=runtime.grabPoint(id,eye,next.player.getLook(1));
         if(point==null)point=new double[]{item.transform.anchor(Axis.X),item.transform.anchor(Axis.Y),item.transform.anchor(Axis.Z)};
-        // 相机带动命中格，中心仅保留固定偏移；大实例转头时不再绕远处中心甩动。
+        // 相机带动命中格，锚点保留相对偏移，使大实例围绕抓取点跟随视角。
         next.offsetX=item.transform.anchor(Axis.X)-point[0];
         next.offsetY=item.transform.anchor(Axis.Y)-point[1];
         next.offsetZ=item.transform.anchor(Axis.Z)-point[2];

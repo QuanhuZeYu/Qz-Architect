@@ -21,8 +21,8 @@ import net.minecraft.world.chunk.storage.ExtendedBlockStorage;
 import club.heiqi.qz_architect.core.construction.CreativeRestoreJob;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 
-/** 原始快照的世界端口。直接写区块存储，避免 setBlock 的 onBlockAdded/breakBlock 在半成品上执行。
- * 逐格保持初始TE一致，全体方块完成后重新加载最终TE，再发布邻居更新并核验；不运行原版放置规则。 */
+/** 宿主直接写区块存储恢复原始快照；setBlock 的 onBlockAdded/breakBlock 回调归常规放置流程。
+ * 初始 TE 与格位一同安装，方块齐备后重装最终 TE，随后发布邻居更新并核验。 */
 final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess {
     private static final Method RELIGHT_COLUMN=ReflectionHelper.findMethod(Chunk.class,null,
         new String[]{"relightBlock","func_76615_h"},int.class,int.class,int.class);
@@ -30,7 +30,7 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
     private final WorldServer world;
     private final ForgeConstructionChunks chunks;
     private final ForgeConstructionChunks lightChunks;
-    // 工作集只属于当前 world-aligned 16³ 单元；预算退出保留游标和区块占用，完成刷新才释放。
+    // 当前世界对齐的 16³ 单元独占工作集；预算退出时保留游标和区块占用，刷新完成后释放。
     private final BitSet updates=new BitSet(4096),lights=new BitSet(4096);
     private final int[] columnTops=new int[256];
     private Chunk chunk;
@@ -57,8 +57,8 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
     void apply(int stage,int x,int y,int z,String identity,int metadata,NBTTagCompound tag)throws IOException {
         requireHost();if(stage==6){
             if(tag==null){
-                // Malisis Doors 等提供者对上半部返回 null；接口能力不等于每个 metadata 都有 TE。
-                // 仅确认工厂是否需要来源数据，不安装默认 TE；缺失资料仍须在任何写世界之前失败。
+                // MalisisDoors 等提供者的上半部工厂可返回 null，TE 需求由具体 metadata 的工厂结果确定。
+                // 工厂在预检阶段确认来源需求；所需资料缺失时在写入前失败，初始 TE 采用完整来源构造。
                 if(block(identity).createTileEntity(world,metadata)!=null)throw new IOException("原始TE资料缺失："+identity+" metadata="+metadata+" @ "+x+","+y+","+z);
             }else preflight(identity,metadata,tag);
             return;
@@ -69,7 +69,7 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
             if(stage==2){spawn(tag);return;}
             Block block=block(identity);
             if(stage==0){
-                // 初始TE与格位一起安装，取消不会留下已完成箱体无库存；最终TE仍在全部方块后重装。
+                // 初始 TE 与格位一同安装，取消时已完成箱体保有库存；全部方块完成后重装最终 TE。
                 TileEntity initial=tag==null?null:TileEntity.createAndLoadEntity(tag);
                 if(tag!=null&&initial==null)throw new IOException("原始TE无法构造："+tag.getString("id"));
                 queueUpdate(x,y,z,true);modified=true;
@@ -93,13 +93,13 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
         if(tile&&world.getTileEntity(x,y,z)==null)throw new IOException("恢复后TE缺失："+x+","+y+","+z);
     }
     private void spawn(NBTTagCompound tag)throws IOException {
-        // 捕获并未声明实体关系图能力；已存在的关系不能被忽略后报告完整成功。
+        // Riding/Leash 关系需要完整恢复能力；此入口遇到关系来源时报告失败。
         if(tag.hasKey("Riding")||tag.hasKey("Leash"))throw new IOException("实体关系来源尚无完整恢复能力");
         UUID id=UUID.randomUUID();tag.setLong("UUIDMost",id.getMostSignificantBits());tag.setLong("UUIDLeast",id.getLeastSignificantBits());
         tag.removeTag("PersistentIDMSB");tag.removeTag("PersistentIDLSB");
         Entity entity=EntityList.createEntityFromNBT(tag,world);
         if(entity==null)throw new IOException("实体类型不可用："+tag.getString("id"));
-        // readFromNBT 已按实际Pos构建位置；悬挂实体还会按Tile锚点专门重建包围盒，不能再次定位。
+        // readFromNBT 按 Pos 重建位置，悬挂实体按 Tile 锚点重建包围盒；生成时沿用该结果。
         if(!world.spawnEntityInWorld(entity)||entity.isDead)throw new IOException("平台未接受恢复实体："+tag.getString("id"));
     }
     private void acquireUnit(int x,int y,int z)throws IOException {
@@ -113,7 +113,7 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
     }
     private ExtendedBlockStorage createSection(){
         ExtendedBlockStorage created=new ExtendedBlockStorage(baseY,!world.provider.hasNoSky);
-        // null section 的 Sky 由高度图隐含；安装存储前保留每格原有值，避免未触及空气突然变暗。
+        // null section 的天光来自高度图；安装存储前复制每格既有天光，保持其余空气亮度。
         if(!world.provider.hasNoSky)for(int x=0;x<16;x++)for(int z=0;z<16;z++)for(int y=0;y<16;y++)
             created.setExtSkylightValue(x,y,z,chunk.getSavedLightValue(EnumSkyBlock.Sky,x,baseY+y,z));
         chunk.getBlockStorageArray()[baseY>>4]=created;return created;
@@ -128,13 +128,13 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
         lightChunks.retainChunks((baseX-18)>>4,(baseZ-18)>>4,(baseX+33)>>4,(baseZ+33)>>4);lightWindow=true;
     }
     private void updateLight(int x,int y,int z)throws IOException {
-        // func_147451_t 对两类结果做 OR，不能用于确认两种光照都处理成功。
+        // func_147451_t 合并两类结果为 OR；此处分别核验天光与方块光的处理结果。
         if(!world.doChunksNearChunkExist(x,y,z,17))throw new IOException("创造恢复光照邻区块不完整");
         if(!world.provider.hasNoSky&&!world.updateLightByType(EnumSkyBlock.Sky,x,y,z))throw new IOException("创造恢复天光更新未执行");
         if(!world.updateLightByType(EnumSkyBlock.Block,x,y,z))throw new IOException("创造恢复方块光更新未执行");
     }
-    /** relightBlock 从 max(旧高度,最高变动格+1) 下扫，维护高度图和旧新高度之间的直射天光。
-     * 不能用 generateSkylightMap 替代：它既不传播方块光，也不清除封顶下方原有的正天光。 */
+    /** relightBlock 从 max(变更前高度,最高变动格+1) 下扫，维护高度图及变更前后高度间的直射天光。
+     * generateSkylightMap 会留下封顶下方的原有正天光；此处配合分类传播处理残留天光与方块光。 */
     private void relightColumn(int index,int top)throws IOException {
         int x=index&15,z=index>>4,previous=chunk.heightMap[index];
         // 原版入口以 &255 读取旧高度；保留真实扫描起点，再将256归到255，顶格另行传播。
@@ -156,7 +156,7 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
         if(previous==null)return failure;previous.addSuppressed(failure);return previous;
     }
     private void flushAll()throws IOException {flush(Long.MAX_VALUE);}
-    /** 预算结束保留同一单元和区块占用；宿主在返回 true 前不能安装下一批 cell。 */
+    /** 预算结束时保留当前单元和区块占用；返回 true 后宿主才可安装下一批 cell。 */
     @Override public boolean flush(long deadline)throws IOException {
         requireHost();if(chunk==null)return true;
         if(!flushing){flushing=true;if(modified)chunk.setChunkModified();}
@@ -180,7 +180,7 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
                 if(cell<0){flushPhase=2;continue;}
                 if(attempted&&System.nanoTime()>=deadline)return false;
                 attempted=true;flushLight=cell+1;
-                // 每格保留原版删光再回填，处理旧光源删除与遮挡变化；phase4同样执行。
+                // 逐格按原版流程删光再回填，处理光源删除与遮挡变化；phase4 同样执行。
                 try{updateLight(baseX+(cell&15),baseY+(cell>>8),baseZ+((cell>>4)&15));}
                 catch(IOException|RuntimeException error){flushFailure=collect(flushFailure,error);}
             }else{
@@ -188,7 +188,7 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
                 if(cell<0){finishFlush();return true;}
                 if(attempted&&System.nanoTime()>=deadline)return false;
                 attempted=true;flushUpdate=cell+1;
-                // Forge按配置阈值发送section，并逐变动格发送TE；不可只上报前64格。
+                // Forge 按配置阈值发送 section，并逐变动格发送 TE；此处登记全部变动格。
                 try{world.markBlockForUpdate(baseX+(cell&15),baseY+(cell>>8),baseZ+((cell>>4)&15));}
                 catch(RuntimeException error){flushFailure=collect(flushFailure,error);}
             }

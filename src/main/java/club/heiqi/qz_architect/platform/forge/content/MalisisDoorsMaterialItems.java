@@ -10,7 +10,7 @@ import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsContracts;
 import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsContracts.Definition;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 
-/** 宿主线程冻结真实放置物品；独立 DoorItem 的 item. 前缀不是同名 ItemBlock。 */
+/** 宿主线程冻结实际放置物品；独立 DoorItem 使用带 item. 前缀的物品注册名。 */
 public final class MalisisDoorsMaterialItems {
     private MalisisDoorsMaterialItems() {}
     public static Map<String, MaterialDemand.Row> snapshot() {
@@ -30,7 +30,7 @@ public final class MalisisDoorsMaterialItems {
                     itemIdentity = definition.identity;
                     break;
                 default:
-                    // 配置物品和多方块主从事实不能从裸注册项推定。
+                    // 配置物品与多方块主从关系由专用内容能力提供。
                     continue;
             }
             Object item = Item.itemRegistry.getObject(itemIdentity);

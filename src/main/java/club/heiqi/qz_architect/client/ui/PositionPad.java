@@ -25,7 +25,7 @@ import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
 import club.heiqi.uilib.ui.scene.text.SceneTextMeasurer;
 
 /** 扇区复用 UILib 矢量动作的命中、主题与动效反馈。
- * 不把圆盘作为子树裁剪：r15 每帧会对每条文字/圆角命令求交，真实帧采样曾达 43 ms。 */
+ * 圆盘独立绘制；子树形状裁剪会逐条求交文字与圆角命令，增加帧开销。 */
 final class PositionPad {
     static SceneNode create(ScenePageContext page,PanelText text,HorizontalFacing forward,
             ReadableSignal<Long> step,ReadableSignal<Boolean> enabled,BiConsumer<Axis,Long> move){
@@ -89,7 +89,7 @@ final class PositionPad {
             .lineTo(50+22*Math.cos(end),50+22*Math.sin(end)).arc(50,50,22,end,-sweep).close().build();
         return path;
     }
-    /** 标签与按钮共用分配盒；位置只是局部排布，不读回布局，不回写节点。 */
+    /** 标签与按钮共用分配盒，局部位置由 arrange 返回的子布局表达。 */
     private static final class Slot implements SceneControl {
         private final double x,y;
         Slot(double x,double y){this.x=x;this.y=y;}

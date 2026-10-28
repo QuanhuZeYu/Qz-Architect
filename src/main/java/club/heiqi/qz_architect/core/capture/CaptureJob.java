@@ -20,7 +20,7 @@ import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.library.BlueprintLibrary;
 import club.heiqi.qz_architect.core.storage.ContentWriteSession;
 
-/** 每作业最多两个在途写批，共享字节额度与串行后台执行器。取消不打断 I/O，后台在安全边界关闭并清理。 */
+/** 每作业最多两个在途写批，共享字节额度并串行执行后台写入。取消后 I/O 推进至安全边界，由后台关闭并清理。 */
 public final class CaptureJob implements JobScheduler.Job {
     public interface Source extends java.io.Closeable {
         SnapshotBatch collect(long deadline, long availableBytes) throws IOException;
@@ -69,7 +69,7 @@ public final class CaptureJob implements JobScheduler.Job {
     private final AtomicBoolean cancelled = new AtomicBoolean();
     private ContentWriteSession writer;
     private volatile ContentAssembler assembler;
-    // 队列仅由宿主管理；写入与收尾全部提交到同一个串行 worker。
+    // 宿主管理队列，写入与收尾共用同一个串行 worker。
     private static final int MAX_PENDING_BATCHES = 2;
     private final ArrayDeque<Future<BlueprintIdentity>> pending = new ArrayDeque<>(MAX_PENDING_BATCHES);
     private Future<BlueprintIdentity> finalizing;
@@ -101,11 +101,11 @@ public final class CaptureJob implements JobScheduler.Job {
     public Waiting waiting() { return waiting; }
     private void sampleProgress() {
         if(sourceClosed)return;
-        // Source 属于宿主；后台阶段与客户端只读取这里缓存的事实。
+        // Source 由宿主访问，后台与客户端通过缓存读取进度事实。
         completedCells=source.completedCells(); totalCells=source.totalCells(); capturedEntities=source.capturedEntities();
         startedUnits=source.startedUnits(); sourceProgress=source.progress();
     }
-    /** 宿主每轮接续通知；WAIT 期间也能刷出节流窗口内尚未发布的最后进度。 */
+    /** 宿主每轮发布进度；WAIT 期间继续发布节流窗口内积累的变化。 */
     public void publishProgress() {
         boolean countsChanged=completedCells!=notifiedCells||totalCells!=notifiedTotal||capturedEntities!=notifiedEntities
             ||startedUnits!=notifiedStartedUnits||completedUnits!=notifiedCompletedUnits;
@@ -121,7 +121,7 @@ public final class CaptureJob implements JobScheduler.Job {
     public String failureMessage() { return failure == null ? "" : failure.toString(); }
     public boolean terminal() { return state == State.COMPLETE || state == State.CANCELLED || state == State.FAILED; }
     public void cancel() { cancelled.set(true); budget.forget(this); scheduler.wake(this); }
-    /** 文件收尾完成信号，包含普通 owner 拒绝后的唯一后台兜底责任。 */
+    /** 文件收尾完成信号，涵盖执行器拒绝后转交公共线程池的清理。 */
     public java.util.concurrent.CompletableFuture<Void> closedCompletion(){return closedCompletion;}
     public String status() {
         return state + "，批次=" + batches + "，采集=" + sourceProgress + "，等待=" + waiting.diagnostic
@@ -149,7 +149,7 @@ public final class CaptureJob implements JobScheduler.Job {
     }
     private Future<BlueprintIdentity> submit(Callable<BlueprintIdentity> action) {
         java.util.concurrent.FutureTask<BlueprintIdentity> task = new java.util.concurrent.FutureTask<BlueprintIdentity>(() -> {
-            // 失败必须在下一排队批启动前可见，不能等宿主回收 Future 才取消后续写入。
+            // 后台在下一排队批启动前发布失败并标记取消。
             long start=System.nanoTime();
             try { return action.call(); }
             catch (Exception | Error error) { recordCleanupFailure(error); cancelled.set(true); throw error; }
@@ -161,7 +161,7 @@ public final class CaptureJob implements JobScheduler.Job {
                 scheduler.wake(CaptureJob.this);
             }
         };
-        // 先登记再交出，worker 可以立即执行；拒绝不触发 done，额度仍归宿主释放。
+        // 交出任务前登记活动计数；执行器拒绝时由宿主回收计数与快照额度。
         activeTasks.incrementAndGet();
         try { executor.execute(task); }
         catch (RuntimeException error) { activeTasks.decrementAndGet(); throw error; }
@@ -195,13 +195,13 @@ public final class CaptureJob implements JobScheduler.Job {
     @Override public JobStep advance(long deadline) {
         try { return advanceStep(deadline); }
         finally {
-            // collect 即使没有返回批次，也可能已推进实体扫描。
+            // collect 返回 null 时也可能已推进实体扫描，进度统一在此采样。
             sampleProgress(); publishProgress();
         }
     }
     private JobStep advanceStep(long deadline) {
         if (terminal()) return JobStep.DONE;
-        // 按提交序回收，不因首批尚未完成而阻挡第二批采集。
+        // 按提交序回收已结束批次，首批处理期间仍可采集第二批。
         while (!pending.isEmpty()&&pending.peekFirst().isDone()) receive(pending.removeFirst());
         if (finishing) {
             if (rejectedCleanup) { cleanupRejected(); return terminal()?JobStep.DONE:JobStep.WAIT; }
@@ -216,7 +216,7 @@ public final class CaptureJob implements JobScheduler.Job {
         try {
             if (cancelled.get()||sourceClosed||source.finished()) {
                 budget.forget(this); closeSource();
-                // 普通结束先收尽写批；stop 可直接把同一收尾任务排在两批之后。
+                // 普通结束先回收全部写批，stop 通过同一串行队列衔接收尾。
                 if (!pending.isEmpty()) { waiting=Waiting.BACKGROUND; return JobStep.WAIT; }
                 finishing=true; waiting=Waiting.FINALIZING;
                 finalizing=submit(() -> finishBackground()); return JobStep.WAIT;
@@ -237,7 +237,7 @@ public final class CaptureJob implements JobScheduler.Job {
             catch (SnapshotSpaceException e) {
                 releaseSnapshot(reserved);
                 if (reserved >= budget.limit()) throw e;
-                // 单格不能塞入当前余量，等全部额度可用后再读；不持有半份 NBT，不忙回队。
+                // 单格快照需要更大额度时释放本次预留，登记等待完整额度后重读。
                 minimumBytes = budget.limit(); waiting = Waiting.CELL_SNAPSHOT;
                 long retry = budget.acquire(this, minimumBytes);
                 if (retry != 0) { reserveSnapshot(retry); releaseSnapshot(retry); return JobStep.CONTINUE; }
@@ -249,7 +249,7 @@ public final class CaptureJob implements JobScheduler.Job {
             catch(RuntimeException error){try{batch.release();}catch(RuntimeException cleanup){error.addSuppressed(cleanup);}finally{releaseSnapshot(reserved);}throw error;}
             java.util.List<SnapshotBatch> segments=new java.util.ArrayList<>();segments.add(batch);
             try{
-                // 页是存储单位；段数只限制单个后台任务，同一 tick 可以连续填满两个批位。
+                // 页组织存储，段数约束单个后台任务；同一宿主轮次可连续填满两个批位。
                 while(segments.size()<MAX_SEGMENTS&&!cancelled.get()&&!source.finished()&&occupied<reserved&&System.nanoTime()<deadline){
                     SnapshotBatch next;
                     try{next=collect(deadline,reserved-occupied);}catch(SnapshotSpaceException space){break;}
@@ -281,7 +281,7 @@ public final class CaptureJob implements JobScheduler.Job {
                     }
                     return null;
                 } catch (IOException | RuntimeException | Error error) {
-                    // 先失效再释放额度，避免释放唤醒宿主后又多采一批。
+                    // 先发布失败并取消，再释放额度，使唤醒后的宿主直接进入收尾。
                     recordCleanupFailure(error); cancelled.set(true); throw error;
                 } finally {
                     releaseBatch(segments,held);
@@ -316,9 +316,9 @@ public final class CaptureJob implements JobScheduler.Job {
         cleanupRejected();
     }
     private void cleanupRejected() {
-        // done 回调只看原子计数，绝不并发遍历宿主的 Future 队列。
+        // done 回调通过原子计数判断清理时机，Future 队列归宿主管理。
         if (activeTasks.get()!=0||!rejectionCleaned.compareAndSet(false,true)) return;
-        // worker 拒绝后且全部任务已退出，唯一清理者将资源所有权移交兜底后台，宿主不执行封口 I/O。
+        // 全部任务退出后，唯一清理者将封口 I/O 转交公共线程池。
         ForkJoinPool.commonPool().execute(() -> {
             try { finishBackground(); }
             catch (IOException | RuntimeException | Error error) { recordCleanupFailure(error); }
@@ -337,7 +337,7 @@ public final class CaptureJob implements JobScheduler.Job {
         }
     }
     private BlueprintIdentity finishBackground() throws IOException {
-        // 收尾自身失败也不重做；正式身份一旦发布，后续错误只补充诊断。
+        // 收尾执行一次；正式身份发布后保留成功结果，后续错误补充诊断。
         if (!backgroundFinished.compareAndSet(false,true)) return identity;
         BlueprintIdentity published = null;
         try {
@@ -345,10 +345,10 @@ public final class CaptureJob implements JobScheduler.Job {
                 if (writer == null) throw new IOException("捕获未产生空间页");
                 assembler.finish(); Path body = writer.finish();
                 if (!cancelled.get()) {
-                    // 发布边界一旦开始，不再以取消删除正式文件；成功优先接续为 COMPLETE。
+                    // 进入发布边界后正式文件归库管理，发布成功优先进入 COMPLETE。
                     stage(State.PUBLISHING);
                     published = library.publish(body, temporary.resolve("card.png"), request);
-                    identity = published; // 正式文件身份先接续，清理错误不能撤销成功。
+                    identity = published; // 先保存正式身份，后续清理错误作为诊断保留。
                 }
             }
             return published;
@@ -371,13 +371,13 @@ public final class CaptureJob implements JobScheduler.Job {
         }
         Files.delete(directory);
     }
-    /** 服务器退出时不再读取世界，后台在途结束后接续清理，避免宿主阻塞等待。 */
+    /** 服务器退出时由宿主关闭 Source，后台在途任务结束后接续清理。 */
     public void stop() throws IOException {
         cancel(); closeSource();
         if (!finishing&&!terminal()) {
             finishing=true; waiting=Waiting.FINALIZING;
             try {
-                // 与两个写批共用串行队列，尾任务天然等待它们，不在 worker 内阻塞 Future.get。
+                // 收尾排在两个写批之后，共用串行队列保证资源交接顺序。
                 finalizing=submit(() -> finishBackground());
             } catch (java.util.concurrent.RejectedExecutionException error) {
                 recordCleanupFailure(error); rejectCleanup();

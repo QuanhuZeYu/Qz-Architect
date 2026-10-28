@@ -2,7 +2,7 @@ package club.heiqi.qz_architect.client.appearance;
 
 import net.minecraft.util.IIcon;
 
-/** 特殊模型的纯数值几何操作；不持有资源、世界或图形状态。 */
+/** 特殊模型的数值几何操作，输入由调用方提供，输出写入独立网格。 */
 final class MalisisDoorsSpecialGeometry {
     private MalisisDoorsSpecialGeometry() { }
 

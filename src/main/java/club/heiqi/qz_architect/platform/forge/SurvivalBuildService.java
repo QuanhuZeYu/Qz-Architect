@@ -23,7 +23,7 @@ import club.heiqi.qz_architect.core.tool.SingleplayerSession;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession.RestoreStatus;
 import club.heiqi.qz_architect.platform.forge.construction.ForgeConstructionFactory;
 
-/** 服务端生存作业拥有者；世界与材料在宿主结算，后台仅解释正式内容并整理顺序。 */
+/** 服务端拥有生存作业；宿主结算世界与材料，后台解释内容并整理执行顺序。 */
 final class SurvivalBuildService {
     private final MinecraftServer server;private final SingleplayerSession session;private final Supplier<EntityPlayerMP> owner;
     private final ExecutorService worker;private final JobScheduler scheduler;private final SnapshotBudget budget;

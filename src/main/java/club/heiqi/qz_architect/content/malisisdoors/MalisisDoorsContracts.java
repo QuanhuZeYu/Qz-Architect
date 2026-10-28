@@ -6,7 +6,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** MalisisDoors 的正式内容身份与语义族；来源注册名和内容合同各自保留，替换原版也不改写来源。 */
+/** MalisisDoors 的内容身份与语义族；来源注册名独立保留，原版替换按实际实现映射契约。 */
 public final class MalisisDoorsContracts {
     public enum Family { DOOR, TRAPDOOR, FENCE_GATE, SENSOR, VANISHING, MIXED, MIXER, GARAGE, FACTORY, CUSTOM_DOOR, HATCH, LADDER, BIG_DOOR, FORCEFIELD, COLLISION }
     public static final class Definition {

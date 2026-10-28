@@ -2,7 +2,7 @@ package club.heiqi.qz_architect.client;
 
 import java.util.List;
 
-/** 仅合并已经由外观解释确认的占位格；不从 contract 或 halo 推断支持情况。 */
+/** 合并范围限于外观解释确认的占位格；内容支持情况由外观提供者判定。 */
 final class PreviewPlaceholderMesh {
     private static final int EDGE=PreviewPart.EDGE,PLANE=EDGE*EDGE,VOLUME=PLANE*EDGE;
     private final long ox,oy,oz;

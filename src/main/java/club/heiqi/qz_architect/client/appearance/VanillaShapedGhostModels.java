@@ -11,7 +11,6 @@ import net.minecraft.util.IIcon;
 @SideOnly(Side.CLIENT)
 final class VanillaShapedGhostModels {
 
-    // 全息不透明度由绘制阶段统一调制；几何缓存只保存模型自身的 alpha。
     private static final float GHOST_ALPHA = 1.0F;
     private static final int[] OFFSET_X = { 0, 0, 0, 0, -1, 1 };
     private static final int[] OFFSET_Y = { -1, 1, 0, 0, 0, 0 };

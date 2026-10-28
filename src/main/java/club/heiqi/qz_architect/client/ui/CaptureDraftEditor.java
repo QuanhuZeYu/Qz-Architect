@@ -12,7 +12,7 @@ import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
 import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
 
-/** 字段草稿留在编辑状态，接受范围归工具；关闭只解绑页面，不丢弃工具草稿。 */
+/** 字段草稿留在编辑状态，接受范围归工具；关闭解绑页面，工具继续持有草稿。 */
 final class CaptureDraftEditor {
     private final PanelStyle ui;
     private final ToolController controller;
@@ -38,7 +38,7 @@ final class CaptureDraftEditor {
             SceneNode title=ui.actions(group);ui.label(title,index==0?"corner_a":"corner_b",false);
             ui.button(title,()->ToolText.trackedText("reselect"),PanelStyle.ActionStyle.QUIET,
                 SceneCommand.of(this::canEdit,()->{controller.reselect(index);leave.run();}));
-            // 改变流向而不替换字段，既保留组字，也避免网格硬最小列宽裁掉窄窗输入。
+            // 窄窗通过换轴复用字段，保留组字状态和完整输入宽度。
             SceneNode row=PanelStyle.row(group);
             row.bind(NodeBinding.value(()->PanelStyle.panelWidth(page)<PanelStyle.em(page)*32?SceneNode.Axis.COLUMN:SceneNode.Axis.ROW,SceneNode::axis));
             for(int axis=0;axis<3;axis++){

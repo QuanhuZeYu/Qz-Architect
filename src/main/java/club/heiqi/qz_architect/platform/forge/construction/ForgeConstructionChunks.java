@@ -6,7 +6,7 @@ import net.minecraft.world.ChunkCoordIntPair;
 import net.minecraftforge.common.ForgeChunkManager;
 import net.minecraftforge.common.ForgeChunkManager.Ticket;
 
-/** 动作期间的实际占用，不持久恢复票据，也不设置 Architect 全局加载额度。 */
+/** 宿主线程管理动作期间的区块占用；票据按运行周期释放，加载配额由 Forge 服务器配置维护。 */
 public final class ForgeConstructionChunks implements AutoCloseable {
     private static Object mod;
     private final Thread host=Thread.currentThread();
@@ -22,7 +22,7 @@ public final class ForgeConstructionChunks implements AutoCloseable {
     public ForgeConstructionChunks(WorldServer world){this.world=world;}
     private void requireHost(){if(Thread.currentThread()!=host)throw new IllegalStateException("建造区块占用必须在服务器宿主线程");}
     public boolean holds(int x,int z){requireHost();return tickets.containsKey(new ChunkCoordIntPair(x>>4,z>>4));}
-    /** 已经实机确认的高频区块就绪缺口，由作业日志按类型汇总，避免逐动作重复堆栈。 */
+    /** 区块加载返回后仍可能尚未就绪；作业日志按类型汇总此类高频缺口。 */
     static final class ChunkNotReadyException extends IOException {
         private static final long serialVersionUID=1L;
         ChunkNotReadyException(ChunkCoordIntPair chunk){super("动作区块尚未就绪 chunk="+chunk.chunkXPos+","+chunk.chunkZPos);}
@@ -44,8 +44,8 @@ public final class ForgeConstructionChunks implements AutoCloseable {
             throw failure;
         }
     }
-    /** 保留有界区块矩形，交集继续复用原票据，仅归还离开窗口的占用并申请新增边缘。
-     * 参数是区块坐标；调用方按职责维护滑动窗口，不更改 Forge 的服务器配额。 */
+    /** 维护有界区块矩形：交集复用票据，离窗占用归还，新增边缘按需申请。
+     * 参数使用区块坐标；调用方维护滑动窗口，Forge 服务器配置维护加载配额。 */
     public void retainChunks(int minX,int minZ,int maxX,int maxZ)throws IOException {
         requireHost();
         long width=(long)maxX-minX+1,depth=(long)maxZ-minZ+1;

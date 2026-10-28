@@ -23,7 +23,7 @@ final class PreviewFrustum {
         for(int plane=0;plane<6;plane++){
             int i=plane*4;double a=planes[i],b=planes[i+1],c=planes[i+2],d=planes[i+3];
             double value=a*(a<0?minX:maxX)+b*(b<0?minY:maxY)+c*(c<0?minZ:maxZ)+d;
-            // 矩阵来自float；边界留出随平面系数缩放的误差，避免视锥边缘闪烁。
+            // 矩阵来自 float；边界容差随平面系数缩放，稳定视锥边缘裁决。
             double tolerance=(Math.abs(a)+Math.abs(b)+Math.abs(c)+Math.abs(d))*1e-6;
             if(value < -tolerance)return false;
         }

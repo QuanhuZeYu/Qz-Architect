@@ -16,9 +16,8 @@ import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.RecordRef;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 
-/** 写入会话私有的磁盘候选表；固定桶头也在磁盘，不随条目数增长 heap。
- * 摘要仅筛选候选，最终解码完整身份和带类型值确认相等，不复用来源实例资料。
- * 首个增量采用固定桶链，极端同桶会线性扫描；分批排序/合并索引留后续，正式本体格式不受影响。 */
+/** 写入会话私有的磁盘候选表，桶头与候选正文落盘。
+ * 摘要筛选候选，完整身份和带类型值确认相等；同桶候选线性扫描。 */
 final class SpillEntryLookup implements Closeable {
     private static final int BUCKETS = 65536;
     private final RandomAccessFile heads, candidates;
@@ -66,7 +65,7 @@ final class SpillEntryLookup implements Closeable {
         byte[] hash = digest(record.contract, record.value); long bucket = bucket(hash);
         heads.seek(bucket); heads.readFully(metadata.array(), 0, Long.BYTES); long previous = metadata.getLong(0);
         long offset = candidates.length();
-        // 候选正文沿既有编码一次打包，避免 DataOutput 数值字段拆成逐字节文件写入。
+        // 候选正文先打包，再整段写入文件，合并数值字段的系统调用。
         ByteArrayOutputStream bytes = new ByteArrayOutputStream(); DataOutputStream data = new DataOutputStream(bytes);
         data.writeLong(previous); data.write(hash); data.writeLong(record.ref.id);
         ValueCodec.writeText(data, record.contract); ValueCodec.write(data, record.value);

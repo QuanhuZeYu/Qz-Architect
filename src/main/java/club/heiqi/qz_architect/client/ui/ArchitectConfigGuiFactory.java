@@ -6,7 +6,7 @@ import cpw.mods.fml.client.IModGuiFactory;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiScreen;
 
-/** Forge 只负责进入正式 UILib 页面，主菜单与游戏内共用配置事实源。 */
+/** Forge 提供 UILib 配置页入口，主菜单与游戏内共用配置事实源。 */
 public final class ArchitectConfigGuiFactory implements IModGuiFactory {
     @Override public void initialize(Minecraft minecraftInstance) {}
     @Override public Class<? extends GuiScreen> mainConfigGuiClass(){return DiagnosticsPage.Screen.class;}

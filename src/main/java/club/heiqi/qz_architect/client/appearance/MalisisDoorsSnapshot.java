@@ -5,7 +5,7 @@ import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.platform.forge.content.NbtSnapshot;
 import net.minecraft.nbt.NBTTagCompound;
 
-/** MalisisDoors 持久外观字段；不保存库存、口令、声音或未持久化的动画时钟。 */
+/** 白名单保存 MalisisDoors 持久外观字段；库存、口令、声音与实时动画时钟由宿主管理。 */
 final class MalisisDoorsSnapshot {
     private static final String[] FIELDS = { "id", "x", "y", "z", "state", "centered", "movement", "openingTime",
         "frame", "topMaterial", "bottomMaterial", "frameMetadata", "topMaterialMetadata", "bottomMaterialMetadata",
@@ -13,7 +13,7 @@ final class MalisisDoorsSnapshot {
         "TransitionTimer", "VibratingTimer", "InTransition", "Vibrating", "copiedTileEntity", "type", "block", "metadata",
         "mainBlockX", "mainBlockY", "mainBlockZ", "mainBlockMeta", "mainBlockSet", "multiBlock", "direction",
         "minX", "minY", "minZ", "maxX", "maxY", "maxZ",
-        // 复制的原版方块沿已有模型解释必要的独立字段，不保留 Items 等状态树。
+        // 复制方块提取既有原版模型所需的独立字段，Items 等状态树归完整来源。
         "SkullType", "Rot", "note", "Record", "RecordItem", "Item", "Data", "OutputSignal", "facing", "progress",
         "blockId", "blockData", "extending" };
     private MalisisDoorsSnapshot() { }

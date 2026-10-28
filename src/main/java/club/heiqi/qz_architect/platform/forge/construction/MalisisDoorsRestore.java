@@ -17,8 +17,8 @@ import club.heiqi.qz_architect.storage.binary.BodyReader;
 import cpw.mods.fml.common.Loader;
 import net.minecraft.nbt.NBTTagCompound;
 
-/** MalisisDoors 的恢复能力；完整来源保留所有字段，只解释本模组声明的姿态与实体链接。
- * 不支持的轴姿态保留来源朝向；已解释的绝对链接仍随实际格位移动，不能指回原世界位置。
+/** MalisisDoors 的完整来源保留全部字段，此适配器解释本模组声明的姿态与实体链接。
+ * 轴姿态表达失败时沿用来源朝向；已解释的绝对链接随实际格位重定位，链接重定位失败时报告错误。
  */
 final class MalisisDoorsRestore implements ForgeSemanticRestore.Capability {
     private static final String IMPLEMENTATION_PREFIX="net.malisis.doors.";
@@ -35,7 +35,7 @@ final class MalisisDoorsRestore implements ForgeSemanticRestore.Capability {
             ForgeSemanticRestore.Capability previous=registry.find(definition.identity);
             String replaces=definition.identity.startsWith("minecraft:")?"qz:vanilla":null;
             registry.register(definition.identity,"malisisdoors:restore",replaces,(reader,x,y,z,outer,source,transform,limit)->{
-                // 配置关闭原版替换时恢复既有提供者，不把相同注册名当作模组实现证据。
+                // 按实际实现类裁决提供者；配置关闭原版替换时，解释责任交还原提供者。
                 if(!source.implementation.startsWith(IMPLEMENTATION_PREFIX))
                     return previous==null?source:previous.transform(reader,x,y,z,outer,source,transform,limit);
                 return restore.transform(reader,x,y,z,outer,source,transform,limit);
@@ -54,7 +54,7 @@ final class MalisisDoorsRestore implements ForgeSemanticRestore.Capability {
                 &&other.materialsSupported&&metadata(other.identity,other.metadata,transform)>=0;
             if(oriented&&definition.family==Family.CUSTOM_DOOR)oriented=MalisisDoorsNbtRestore.customMaterials(source.tag,transform);
         }
-        // 方向事务与坐标重定位分开；任一嵌套状态不能表达时，整格所有方向沿来源保留。
+        // 方向变换与坐标重定位各按职责执行；任一嵌套状态表达失败时，整格方向统一沿用来源。
         SpatialTransform orientation=oriented?transform:SpatialTransform.identity(1,1,1);
         MalisisDoorsNbtRestore.Context context=new MalisisDoorsNbtRestore.Context(this,reader,x,y,z,source.tag,transform,workspaceLimit);
         NBTTagCompound tag=MalisisDoorsNbtRestore.transform(source.identity,source.metadata,source.tag,orientation,context);
@@ -71,7 +71,7 @@ final class MalisisDoorsRestore implements ForgeSemanticRestore.Capability {
         SemanticValue state=MalisisDoorsStateCodec.decode(identity,metadata);
         return MalisisDoorsStateCodec.encode(definition.contract,MalisisDoorsState.transform(definition.contract,state,transform));
     }
-    /** 邻格只保留身份与原始 metadata，不持有其 NBT；完整 creative 来源优先于正式语义。 */
+    /** 邻格缓存保留身份、原始 metadata 与材质能力结论；NBT 在解码后释放，完整 creative 来源优先于语义重组。 */
     Source neighbor(BodyReader reader,long x,long y,long z,long limit)throws IOException{
         if(x<0||y<0||z<0||x>=reader.sizeX()||y>=reader.sizeY()||z>=reader.sizeZ())return null;
         Position key=new Position(x,y,z);if(neighbors.containsKey(key))return neighbors.get(key);
@@ -89,7 +89,7 @@ final class MalisisDoorsRestore implements ForgeSemanticRestore.Capability {
         if(!affordable[0])return null;
         BodyReader.AttachmentRegionCursor cursor=reader.attachments(x,y,z,x,y,z);
         cursor.advance(Long.MAX_VALUE,(cx,cy,cz,ordinal)->{
-            // 附件索引只给序号；限制独立快照额外持有量，定制门只临时解码材质以确认两半一致回退。
+            // 附件索引提供序号，此处限制独立快照的额外持有量；定制门临时解码材质以确认两半一致回退。
             ContentRecord annex=reader.attachment(ordinal);
             if(Math.multiplyExact(annex.value.memoryBytes(),16L)>limit){affordable[0]=false;return;}
             if(!"forge:creative_block_source".equals(annex.contract))return;

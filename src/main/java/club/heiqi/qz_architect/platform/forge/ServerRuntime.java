@@ -44,7 +44,7 @@ import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.storage.binary.BodyWriter;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 
-/** 单人宿主裁决；后台只处理不可变输入与文件，世界捕获和创造复原都由宿主调度。 */
+/** 单人宿主裁决业务并调度世界捕获与建造；后台处理不可变输入与文件。 */
 public final class ServerRuntime implements SingleplayerSession.Backend {
     public static final Logger LOG = LogManager.getLogger("QzArchitect");
     private final MinecraftServer server;
@@ -52,12 +52,12 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     private final BooleanSupplier privateSingleplayer;
     private final Path cards, temporary;
     private static final int MAX_MUTATIONS = 16, MAX_CAPTURE_JOBS = 8;
-    // 只读头与保存独立于目录扫描、管理、捕获封装和材料解算；各 owner 都不回退到宿主执行。
+    // 元信息与保存、目录管理、捕获封装、建造和材料解算分别由独立后台工作者执行；队满时报告拒绝。
     private final AtomicInteger temporaryWorkers = new AtomicInteger(5);
     private final SessionWorker metadataWorker = new SessionWorker("qz-architect-metadata", "实例元信息与保存", 16, this::workerClosed);
     private final SessionWorker libraryWorker = new SessionWorker("qz-architect-library", "蓝图库", 8, this::workerClosed);
-    // 每个捕获最多一个在途任务及一个停机收尾，另留当前 Future 已完成但执行壳尚未退出的交接余量。
-    // 建造独占 owner，不排在整图封装后面。
+    // 捕获队列容纳每个作业的一份在途任务与停机收尾，并为 Future 完成到执行壳退出保留交接余量。
+    // 建造由独立工作者执行，与整图封装并行推进。
     private final SessionWorker captureWorker = new SessionWorker("qz-architect-capture", "捕获", MAX_CAPTURE_JOBS * 2 + 1, this::workerClosed);
     private final SessionWorker constructionWorker = new SessionWorker("qz-architect-construction", "创造复原", 3, this::workerClosed);
     // 四个查询与失效交接共用六个在途位置；关闭尾任务另有预留位置。
@@ -144,7 +144,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     }
     private void pump(long deadline) {
         if (!available()) return;
-        // 配置也可从主菜单保存，开发延迟随统一开关清零，不依赖旧会话的保存回执。
+        // 配置可从主菜单保存；统一诊断开关关闭时，宿主立即清零开发延迟。
         if (!ArchitectDiagnostics.debugEnabled()) backgroundDelayMillis=0;
         Runnable message;
         while (System.nanoTime() < deadline && available() && (message = messages.poll()) != null) message.run();
@@ -160,7 +160,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         int index = 0;
         for (CaptureJob job : jobs.values()) {
             CaptureStatus previous = index < captureSnapshot.size() ? captureSnapshot.get(index) : null;
-            // 工具快照只携带用户可处理的失败原因；完整额度与批次诊断仍由开发入口读取。
+            // 工具快照携带用户可处理的失败原因；额度与批次诊断由开发入口提供。
             String detail = job.failureMessage();
             CaptureJob.State state = job.state();
             CaptureJob.Waiting waiting = job.waiting();
@@ -183,7 +183,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
                 && (previous == null || previous.state != state)) LOG.info("[capture-efficiency] " + job.request.id + " " + job.status());
             index++;
         }
-        // 完成后详情不变时保留快照身份，避免客户端每 tick 重建页面。
+        // 状态与详情一致时复用快照身份，客户端按变化更新页面。
         if (changed == null && index != captureSnapshot.size()) changed = new ArrayList<>(captureSnapshot.subList(0, index));
         if (changed != null) {
             captureSnapshot = Collections.unmodifiableList(changed);
@@ -305,8 +305,8 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         if(!facts.owner.equals(player.getUniqueID())||facts.dimension!=player.dimension)throw new IllegalArgumentException("请在实例所在维度操作自己的实例");
     }
 
-    // 每次变更持有队首直到保存结果回宿主；下一候选只能基于已成功发布的事实生成。
-    // 显式重命名/删除也保留该顺序；后台职责隔离不允许后续放置越过尚未完成的管理提交。
+    // 变更持有队首直到保存结果回到宿主；下一候选基于成功发布的事实生成。
+    // 重命名、删除与后续放置共用提交顺序。
     private void mutate(Runnable action) {
         if (mutations.size() + (changing ? 1 : 0) >= MAX_MUTATIONS)
             throw new IllegalArgumentException("实例变更队列已满，请稍后重试");
@@ -346,7 +346,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
                 Path file = library.file(content.id);
                 final long sx, sy, sz;
                 BasicFileAttributes before = stamp(file);
-                // 实例框只需要来源身份与尺寸；流式头读取不等待整卡、哈希或全部正文遍历。
+                // 实例框从流式头取得来源身份与尺寸，完整性校验随正文消费推进。
                 try (PngCardReader card = PngCardReader.openStreaming(file, () -> !closed);
                      BodyReader body = new BodyReader(card, 0, () -> !closed)) {
                     if (!content.equals(card.identity())) throw new IOException("蓝图 UUID 或本体身份已变化，请刷新列表");
@@ -435,7 +435,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     }
     @Override public void restore(UUID id, Consumer<Outcome<UUID>> reply) {
         requireReady();
-        // 未发布的删除候选不能与覆盖作业交错；保存回执之后再允许开始。
+        // 实例变更收到保存回执后，覆盖作业才可开始。
         if (changing) throw new IllegalArgumentException("实例正在保存，请稍后重试");
         if(survival!=null&&survival.busy())throw new IllegalArgumentException("请先停止生存建造并等待收尾");
         restores.restore(instance(id), library);
@@ -483,7 +483,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     public CaptureJob job(UUID id) { requireReady(); return jobs.get(id); }
     public CaptureJob capture(WorldServer world, CaptureRequest request) throws IOException {
         requireReady();
-        // 先公开前一轮终态，再移除旧作业；合并通知不能让新捕获抢先覆盖未发布的完成事实。
+        // 先发布前一轮终态，再移除已结束作业并接纳新捕获，保持完成事实的发布顺序。
         if(capturesDirty.getAndSet(false))publishCaptures();
         jobs.entrySet().removeIf(entry -> entry.getValue().terminal());
         if (jobs.size() >= MAX_CAPTURE_JOBS) throw new IllegalArgumentException("捕获作业队列已满，请完成或取消现有作业后重试");
@@ -498,7 +498,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
             return new BodyWriter(directory, request.sizeX(), request.sizeY(), request.sizeZ());
         }, library, directory, captureWorker, scheduler, snapshotBudget, (changed, failure) -> {
             if (failure != null) LOG.error("捕获回调失败：" + changed.request.id, failure);
-            // 普通状态通知合并标脏；创建和清理边界显式发布，不为每个通知重复扫描作业。
+            // 普通状态通知合并标脏，统一扫描发布；创建和清理边界立即发布。
             capturesDirty.set(true);
         });
         jobs.put(request.id, job); scheduler.add(job); publishCaptures();
@@ -541,17 +541,17 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
             try { job.stop(); } catch (IOException | RuntimeException e) { LOG.error("停机清理捕获失败：" + job.request.id, e); }
             capturesClosed.add(job.closedCompletion());
         }
-        // 先让每个作业在自己的 owner 后台排尾收尾，再关闭队列；宿主不等待文件工作者。
+        // 各作业由所属后台工作者排尾收尾并关闭队列，宿主投递后返回。
         metadataWorker.shutdown(); libraryWorker.shutdown();
-        // 拒绝后的清理可能移交兜底后台，仍须等待同一作业收尾后再删除 Runtime 目录。
+        // 入队被拒时，清理移交公共线程池；Runtime 目录在作业收尾后删除。
         java.util.concurrent.CompletableFuture.allOf(capturesClosed.toArray(new java.util.concurrent.CompletableFuture<?>[0]))
             .whenComplete((ignored,failure)->captureWorker.shutdown());
-        // 恢复作业可能在在途 Future 完成时才投递收尾；实际完成后才关闭其 owner。
+        // 复原与建造作业可在在途 Future 完成时投递收尾；收尾完成后关闭所属工作者。
         java.util.concurrent.CompletableFuture.allOf(restoresClosed,survivalClosed).whenComplete((ignored, failure) -> constructionWorker.shutdown());
     }
     private void workerClosed() {
         if (temporaryWorkers.decrementAndGet() != 0) return;
-        // 各 owner 的关闭尾任务都已运行完（含材料 cache.close），最后一个后台尾任务删除本 Runtime 的 UUID 目录。
+        // 全部工作者完成关闭尾任务（含材料 cache.close）后，最后一个后台尾任务删除本 Runtime 的 UUID 目录。
         try { CaptureJob.deleteTemporary(temporary); }
         catch (IOException | RuntimeException e) { LOG.error("停机清理捕获目录失败：" + temporary, e); }
     }

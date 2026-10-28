@@ -9,9 +9,8 @@ import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/** 单后台所有权的临时分层清单：正文仅追加，磁盘保存每层链头。
- * 层头缓存由固定容量约束，不随蓝图增大；正文每条只写一次、读一次，无全量内存排序或归并趟数。
- * 层内以追加链逆序消费。预先流式清零索引，避免依赖文件空洞内容或驻留全部层头。
+/** 单后台持有的临时分层清单：正文按追加链组织，磁盘保存每层链头，层头缓存受固定容量约束。
+ * 层内按追加链逆序消费，索引预先流式清零以确定空层并控制层头内存。
  * 编码正文的额度由调用方预留；本类另有固定缓冲和两个至多单片段的读写工作区。 */
 public final class ConstructionSliceSpool implements AutoCloseable {
     private final Path dataPath,indexPath;
@@ -32,12 +31,12 @@ public final class ConstructionSliceSpool implements AutoCloseable {
     public ConstructionSliceSpool(Path dataPath,Path indexPath,long slices,int maxRecord,Runnable check)throws IOException{
         this(dataPath,indexPath,slices,maxRecord,128,check);
     }
-    /** 单元格位头可固定缓存4096项，避免逐格目录小I/O；其它清单维持默认128项。 */
+    /** 单元格位头按较大额度缓存以合并目录 I/O，其它清单使用默认额度。 */
     public ConstructionSliceSpool(Path dataPath,Path indexPath,long slices,int maxRecord,int headLimit,Runnable check)throws IOException{
         if(slices<=0||slices>Long.MAX_VALUE/8||headLimit<=0||headLimit>4096)throw new IOException("分层索引尺寸非法");
         this.headLimit=headLimit;
         this.dataPath=dataPath;this.indexPath=indexPath;this.slices=slices;this.maxRecord=maxRecord;this.check=check;
-        // 构造失败也不遗留打开的句柄；文件删除由作业统一负责。
+        // 构造失败时关闭已打开句柄，文件删除由作业统一负责。
         try{
             try(DataOutputStream zeros=new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(indexPath)))){
                 byte[] buffer=new byte[8192];long remaining=Math.multiplyExact(slices,8);
@@ -67,14 +66,14 @@ public final class ConstructionSliceSpool implements AutoCloseable {
         index.seek(Math.multiplyExact(slice,8));index.write(headBytes);
     }
     public void seal()throws IOException{seal(false);}
-    /** 已按业务顺序追加的流可顺序消费，避免重排已经有序的后续阶段。 */
+    /** 已按业务顺序追加的流直接顺序消费。 */
     public void seal(boolean forward)throws IOException{
         if(sealed)return;
         for(Map.Entry<Long,Long> entry:heads.entrySet()){check.run();writeHead(entry.getKey(),entry.getValue());}
         heads.clear();output.close();output=null;index.close();index=null;sealed=true;
         this.forward=forward;if(forward){layer=slices;next=position==0?0:1;}
     }
-    /** 封口后的分组可按坐标直接选取；消费仅限该组，不落入后续组。单后台所有权不变。 */
+    /** 封口后由同一后台按坐标选取分组，消费范围限定为所选组。 */
     public void select(long slice)throws IOException{
         check.run();if(!sealed||forward||slice<0||slice>=slices)throw new IOException("分层选择参数非法");
         openInput();
@@ -86,7 +85,7 @@ public final class ConstructionSliceSpool implements AutoCloseable {
             if(input.length()!=position)throw new IOException("分层正文长度变化");
         }
     }
-    /** 仅看下一条长度，不消耗正文；调用方获得足够额度后才 read。-1 表示耗尽。 */
+    /** 预览下一条长度并保留正文游标，调用方取得足够额度后调用 read；-1 表示耗尽。 */
     public int nextLength()throws IOException{
         check.run();if(!sealed)throw new IOException("分层清单尚未封口");openInput();
         if(pendingLength!=0)return pendingLength;

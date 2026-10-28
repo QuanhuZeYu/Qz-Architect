@@ -7,7 +7,7 @@ import cpw.mods.fml.common.event.FMLInitializationEvent;
 import club.heiqi.qz_architect.client.ClientRuntime;
 import club.heiqi.qz_architect.client.PreviewDevCommand;
 
-/** 单人客户端只装配输入与展示，世界操作由公共侧的内置服务器会话负责。 */
+/** 客户端装配输入与展示，公共侧的内置服务器会话负责世界操作。 */
 public final class ClientProxy extends CommonProxy {
     private ClientRuntime client;
     public ClientRuntime clientRuntime(){

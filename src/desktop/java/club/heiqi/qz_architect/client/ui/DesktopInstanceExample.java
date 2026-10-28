@@ -22,7 +22,7 @@ import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 
-/** 只提供桌面样例事实与命令结果；页面树、确认和可用性规则仍使用正式实例交互模型。 */
+/** 提供桌面样例事实与命令结果，页面树、确认和可用性规则复用正式实例交互模型。 */
 final class DesktopInstanceExample implements InstancePort,SingleplayerSession.Backend,AutoCloseable {
     enum Scenario { CREATIVE, SURVIVAL, RUNNING, MISSING }
     final UUID id=UUID.fromString("42c82bca-606e-4f18-9213-e5ea18ea2201");
@@ -67,7 +67,7 @@ final class DesktopInstanceExample implements InstancePort,SingleplayerSession.B
             if(identity.contains(query.toLowerCase(Locale.ROOT)))rows.add(new MaterialDemand.Row(identity,0,64));
         reply.accept(SingleplayerSession.Outcome.ok(new MaterialDemand.Page(rows,false,null,0)));
     }
-    /** 只改变桌面样例事实，沿正式页面和会话观察装填、取回与分页。 */
+    /** 初始化样例库存与背包，供正式页面和会话呈现装填、取回与分页。 */
     private void seedMaterials(){
         String[] identities={"stone","cobblestone","dirt","sand","gravel","glass","chest","bed","oak_stairs","planks",
             "log","torch","brick","stonebrick","furnace","ladder","rail","redstone","iron_ingot","gold_ingot"};
@@ -147,7 +147,7 @@ final class DesktopInstanceExample implements InstancePort,SingleplayerSession.B
         session.publishRestores(Collections.singletonList(new SingleplayerSession.RestoreStatus(id,"CANCELLED","",status.completed,status.total)));
         reply.accept(SingleplayerSession.Outcome.ok(id));
     }
-    // 预览入口不暴露这些业务动作；不创建游戏、磁盘蓝图或伪造成功回执。
+    // 游戏与磁盘蓝图操作归正式宿主；桌面样例对这些动作抛出 UnsupportedOperationException。
     private UnsupportedOperationException unavailable(){return new UnsupportedOperationException("该动作不属于实例桌面预览");}
     @Override public void capture(int dimension,long[] first,long[] second,String name,Consumer<SingleplayerSession.Outcome<UUID>> reply){throw unavailable();}
     @Override public void library(String query,UUID cursor,Consumer<SingleplayerSession.Outcome<SingleplayerSession.LibraryPage>> reply){throw unavailable();}

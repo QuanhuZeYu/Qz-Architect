@@ -15,7 +15,7 @@ import java.util.Set;
 import java.util.function.BooleanSupplier;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 
-/** 只存排序键/行号/文件位置的临时顺序索引；128条独立小段归并，最多63个层级，不汇集目标或材料。 */
+/** 临时索引保存排序键、行号与文件位置；按固定小段归并，层级有界。 */
 final class ConstructionRows implements AutoCloseable {
     private static final int BATCH=128;
     private final Path root;private final List<Path> levels=new ArrayList<>();private final BooleanSupplier active;private DataInputStream input;private Path ordered;

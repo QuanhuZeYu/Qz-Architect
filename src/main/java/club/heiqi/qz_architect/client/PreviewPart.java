@@ -6,13 +6,13 @@ import java.util.Map;
 import java.util.Objects;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 
-/** 与存储页无关的局部只读资料；保存halo用于边界面判断，不扩大输出范围。 */
+/** 按渲染分区组织的局部只读资料；halo 供边界面判断，输出归当前分区。 */
 public final class PreviewPart {
     public static final int EDGE = 16;
     public final Key key;
     public final List<Cell> cells;
     public final Map<Key, ContentRecord> neighbors;
-    /** 仅保留模型所需的小型外观字段，不让共享缓存持有完整 TileEntity NBT。 */
+    /** 共享缓存保存模型所需的小型外观字段，完整 TileEntity NBT 归来源读取层。 */
     public final Map<Key, club.heiqi.qz_architect.core.content.SemanticValue> appearanceData;
     public final Map<Key,String> appearanceProblems;
     public static final int ENTITY_EDGE=4,MAX_ENTITIES=64;
@@ -28,8 +28,8 @@ public final class PreviewPart {
         this.appearanceProblems=Collections.unmodifiableMap(appearanceProblems);
         this.entities=Collections.unmodifiableList(new java.util.ArrayList<>(entities));this.entityReason=reason;
     }
-    /** 每个标记只保留固定数值及最多256字符的物品身份，不持有实体记录、raw或UUID字符串。
-     * 每局部实体数量和共享局部缓存分别有界，不持有完整实体资料。 */
+    /** 标记保存独立数值及最多 256 字符的物品身份，完整实体记录归读取层。
+     * 实体查询与共享局部缓存各有容量边界。 */
     public static final class EntityMark {
         public final long id;public final double x,y,z;public final float yaw,pitch;
         public final String item;public final boolean droppedItem;

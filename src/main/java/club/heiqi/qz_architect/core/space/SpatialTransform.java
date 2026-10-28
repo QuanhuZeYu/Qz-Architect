@@ -1,7 +1,7 @@
 package club.heiqi.qz_architect.core.space;
 
-/** 方块边界采用整数坐标。变换只保存带符号的轴置换与固定锚点，不修改本体。
- * 镜像后的方块格位取其八个边界的最小值，不能直接把格位当连续点镜像。
+/** 方块边界采用整数坐标，实例通过带符号轴置换与固定锚点引用本体。
+ * 镜像格位取八个边界的最小值，负向轴据此相对连续点减一格。
  */
 public final class SpatialTransform {
     public enum Axis { X, Y, Z }
@@ -17,7 +17,7 @@ public final class SpatialTransform {
         long[] anchor = { sx / 2, sy / 2, sz / 2 };
         return new SpatialTransform(anchor, anchor.clone(), new int[] {0, 1, 2}, new int[] {1, 1, 1});
     }
-    /** 当前事实的持久化表示：每个世界轴映射到 signed(局部轴序号 + 1)，不暴露可变内部数组。 */
+    /** 持久化表示以独立数组返回，每个世界轴映射为 signed(局部轴序号 + 1)。 */
     public int[] basis() { return new int[] { signs[0] * (axes[0] + 1), signs[1] * (axes[1] + 1), signs[2] * (axes[2] + 1) }; }
     public static SpatialTransform restore(long sx, long sy, long sz, long worldX, long worldY, long worldZ, int[] basis) {
         if (basis == null || basis.length != 3) throw new IllegalArgumentException("非法轴映射");
@@ -89,7 +89,7 @@ public final class SpatialTransform {
     public SpatialTransform rotate(Axis axis, int quarterTurns, Frame frame) {
         int turns = Math.floorMod(quarterTurns, 4);
         if (frame == Frame.LOCAL) {
-            // 反射后的局部基底可能为左手系。绕实际轴向按右手规则旋转，不能直接 M * R。
+            // 反射后的局部基底可能为左手系，局部旋转按实际轴向和符号换算为世界轴右手旋转。
             for (int world = 0; world < 3; world++)
                 if (axes[world] == axis.ordinal()) return rotate(Axis.values()[world], signs[world] * turns, Frame.WORLD);
         }

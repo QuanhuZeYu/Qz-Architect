@@ -6,7 +6,7 @@ import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.construction.ConstructionConfig;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
-/** 仅当前实例事实；内容不可变，实例身份与蓝图身份分开。临时交互和试调不属于保存记录。 */
+/** 当前实例的不可变事实快照，实例与蓝图分别标识；临时交互和试调由会话维护。 */
 public final class InstanceFacts {
     public enum Type { SURVIVAL, CREATIVE }
     public enum Phase { ADJUSTING, FIXED }

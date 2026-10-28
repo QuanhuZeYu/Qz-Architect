@@ -12,7 +12,7 @@ import club.heiqi.qz_architect.core.storage.ContentReader;
 import club.heiqi.qz_architect.platform.forge.content.NbtSnapshot;
 import club.heiqi.qz_architect.platform.forge.content.ForgeVanillaStateCodec;
 
-/** 新捕获优先完整来源；旧捕获仅重组明确解释过的原版字段，未知字段绝不猜默认值。 */
+/** 优先使用完整来源；缺少完整来源时按已解释的原版字段重组，所需字段或契约解释失败时结束该格位恢复。 */
 final class ForgeCreativeRestoreContent {
     static final class Cell {
         final String identity,implementation;final int metadata;final NBTTagCompound tag;
@@ -45,7 +45,7 @@ final class ForgeCreativeRestoreContent {
         SemanticValue data=optional(value,"data");return new Cell(text(value,"identity"),metadata,data==null?null:raw(data));
     }
     static final class Attachments {
-        // 每个位置只保留明确相关的三份引用，附加数量不导致无限队列。
+        // 每个位置保留完整来源、剩余来源和库存三类引用，附件工作集大小固定。
         private final SemanticValue[] annex=new SemanticValue[3];
         private String unknown;
         void accept(ContentRecord record)throws IOException {int slot;

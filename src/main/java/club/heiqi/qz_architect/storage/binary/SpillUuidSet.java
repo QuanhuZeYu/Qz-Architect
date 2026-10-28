@@ -6,7 +6,7 @@ import java.io.RandomAccessFile;
 import java.nio.file.Path;
 import java.util.UUID;
 
-/** 首次符合选区的来源 UUID 集合；同位置不同 UUID 仍独立，集合完全落盘。 */
+/** 按来源 UUID 保留首次进入选区的实体；同坐标实体按各自 UUID 独立保存，集合落盘。 */
 final class SpillUuidSet implements Closeable {
     private static final int BUCKETS=4096, ROW_SIZE=24;
     private final RandomAccessFile heads, rows;

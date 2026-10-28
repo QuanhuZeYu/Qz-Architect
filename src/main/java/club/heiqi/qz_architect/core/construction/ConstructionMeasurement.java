@@ -4,12 +4,12 @@ import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import java.util.function.Consumer;
 
-/** 单轮、常量空间的可选采集器。只允许从轮次起点采集；关闭或版本变化后永不在本轮重启。
- * nanoTime 衡量占用而非 CPU 时间。后台交接延迟含排队、执行与宿主接收等待，不能与后台耗时相加。
- * 各阶段计数只在 apply 正常返回后增加；世界动作含预检、光照、通知和核验，不等同于方块数量。
- * fullRound 表示采集覆盖本轮直到终态，不代表业务 COMPLETE；失败和取消仍只计算实际完成动作。
- * prepare 包含来源读取、校验和临时清单写出，read 包含批次读取与解码；均非纯磁盘 I/O 时间。
- * 停机排尾的 queue 包括等待原后台任务退出；world 只含 apply，世界端口关闭计入 host。 */
+/** 单轮、常量空间的可选采集器，从轮次起点采集，关闭或版本变化即结束本轮采集。
+ * nanoTime 记录包含等待的经过时间；后台交接延迟已包含排队、执行与宿主接收等待，后台耗时按独立口径报告。
+ * 各阶段成功计数在 apply 正常返回后增加，世界动作涵盖预检、光照、通知和核验。
+ * fullRound 表示采集覆盖至本轮终态，业务结果由终态给出；失败和取消按实际成功动作计数。
+ * prepare 包含来源读取、校验和临时清单写出，read 包含批次读取与解码。
+ * 停机排尾的 queue 包括等待原后台任务退出；world 统计 apply 占用，世界端口关闭计入 host。 */
 public final class ConstructionMeasurement {
     private final BooleanSupplier enabled;
     private final LongSupplier revision;
@@ -30,7 +30,7 @@ public final class ConstructionMeasurement {
     private boolean observe(){
         if(active&&(!enabled.getAsBoolean()||revision.getAsLong()!=initialRevision)){
             active=false;interrupted=true;stoppedAt=System.nanoTime();
-            // 丢弃未完整覆盖的当前调用，只报告已闭合区间，不发布全程吞吐。
+            // 中止采集时丢弃当前调用，按已闭合区间报告，全程吞吐保持 n/a。
             emit("SAMPLING_STOPPED",stoppedAt,false);
         }
         return active;

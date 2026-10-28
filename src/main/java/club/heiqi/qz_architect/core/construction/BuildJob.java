@@ -44,7 +44,7 @@ public final class BuildJob implements JobScheduler.Job {
         Segment unfinished(RoundProgress.Snapshot progress,int maximum)throws IOException;
         void close(boolean discard)throws IOException;
     }
-    /** 宿主权威容器端口；预扣前验证所有扣料/确定返还上限，已知未使用由settle退回。 */
+    /** 宿主权威容器端口，预扣前验证扣料与确定返还的上限，已知剩余由 settle 退回。 */
     public interface Materials {
         boolean available(ConstructionCapability.Action action);
         void debit(ConstructionCapability.Action action);
@@ -125,7 +125,7 @@ public final class BuildJob implements JobScheduler.Job {
         if(scanAppend){List<ScanJob.Actual> snapshot=new ArrayList<>(actual);actual.clear();scanAppend=false;long held=heldActual;heldActual=0;try{submit(()->backend.append(snapshot,held),value->segment((Segment)value));}catch(RuntimeException error){snapshot.clear();budget.release(held);throw error;}return JobStep.WAIT;}
         if(targetCursor>=targets.size()){
             submit(()->backend.nextScan(64),value->{@SuppressWarnings("unchecked") List<ScanJob.Target> next=(List<ScanJob.Target>)value;targets=next;targetCursor=0;scanExhausted=next.isEmpty();if(scanExhausted)reviewMore=true;});
-            // nextScan空表示EOF；下一所属轮次提交正式完成产物，期间不改读查询头。
+            // nextScan 返回空列表表示 EOF，后续调度提交正式完成产物，查询头保持当前发布版本。
             return JobStep.WAIT;
         }
         if(preparedTargets.isEmpty()){
@@ -157,28 +157,28 @@ public final class BuildJob implements JobScheduler.Job {
     private JobStep advanceReview(){
         RoundProgress.Snapshot completion=progress.snapshot();if(buildOn&&completion.completed==completion.rows){closeReason=CloseReason.COMPLETED;stop(false);return JobStep.CONTINUE;}
         if(survival()){
-            // 只顺序遍历一次；扫描满足事实也须在本轮执行时复核，冲突不触发后台热复查。
+            // 本轮按顺序遍历一次，执行时复核扫描满足事实；冲突留待后续显式建造轮次处理。
             if(buildOn&&(reviewMore||repeatable)){repeatable=false;submit(()->backend.unfinished(completion,256),value->segment((Segment)value));return JobStep.WAIT;}
             closeReason=CloseReason.PARTIAL;stop(false);return JobStep.CONTINUE;
         }
         if(buildOn&&(reviewMore||repeatable||cycleConflict)){if(!reviewMore){cycleConflict=false;repeatable=false;}submit(()->backend.unfinished(completion,256),value->segment((Segment)value));return JobStep.WAIT;}
-        // 缺料/不支持没有正常复查工作，释放文件缓存会话；建造意图和容器锁保留至显式关闭。
+        // 缺料或未适配时暂停后台读取并释放文件缓存会话，建造意图和容器锁保留至显式关闭。
         backendClosing=true;submit(()->{backend.close(false);return null;},value->{backendClosing=false;budget.releaseSession(this);opened=false;suspended=true;});return JobStep.WAIT;
     }
-    /** 正常停机后宿主tick停止：不再提交动作，宿主立即释放世界资源，后台尾排在既有步骤之后。 */
+    /** 正式停机时结束动作提交；宿主接续当前后台结果后释放世界资源，再排尾清理。 */
     public java.util.concurrent.CompletableFuture<Void> shutdown(){
         if(settled())return java.util.concurrent.CompletableFuture.completedFuture(null);
         java.util.concurrent.CompletableFuture<Void> tail=new java.util.concurrent.CompletableFuture<>();boolean keep=buildOn;boolean closingPending=backendClosing;
         // 先通知排序和读取循环停止，再等待同一后台步骤的安全收尾。
         backend.cancel();
-        // 仅正式停机允许宿主等当前独立后台结果；接续发布/完成在宿主，不能由后台读权威实例与容器。
+        // 正式停机边界由宿主等待当前后台结果并接续发布，权威实例与容器始终归宿主访问。
         if(pending!=null){try{Object value=pending.get();Consumer<Object> continuation=accept;pending=null;accept=null;continuation.accept(value);}catch(InterruptedException e){Thread.currentThread().interrupt();recordFailure(e);}catch(ExecutionException e){if(!(e.getCause() instanceof java.util.concurrent.CancellationException))recordFailure(e.getCause());}catch(RuntimeException e){if(!(e instanceof java.util.concurrent.CancellationException))recordFailure(e);}}
         if(closeReason==CloseReason.NONE)closeReason=CloseReason.STOPPED;state=State.STOPPING;backend.cancel();buildOn=keep&&scanComplete&&failure==null;
         try{source.release();source.close();sourceClosed=true;}catch(IOException|RuntimeException e){recordFailure(e);}
         clearWork();actual.clear();preparedTargets=Collections.emptyList();targets=Collections.emptyList();if(heldActual>0){budget.release(heldActual);heldActual=0;}budget.forget(this);
         try{worker.execute(()->{try{if(!closingPending)backend.close(!scanComplete);if(failure!=null)throw new IOException("建造停机存在未成功收尾",failure);if(!sourceClosed)throw new IOException("世界资源收尾未成功");tail.complete(null);}catch(IOException|RuntimeException e){recordFailure(e);tail.completeExceptionally(e);}finally{budget.releaseSession(this);resourcesClosed=sourceClosed;state=failure==null?State.CLOSED:State.FAILED;}});}catch(RuntimeException e){recordFailure(e);tail.completeExceptionally(e);}return tail;
     }
-    /** 后台资源关闭已尝试即结束调度责任；保留原异常，世界源失败不伪称已释放。 */
+    /** 后台关闭尝试结束后交还调度责任，保留原异常，资源释放状态以世界源关闭结果为准。 */
     private void finishCleanup(){clearWork();actual.clear();preparedTargets=Collections.emptyList();targets=Collections.emptyList();if(heldActual>0){budget.release(heldActual);heldActual=0;}budget.forget(this);budget.releaseSession(this);resourcesClosed=sourceClosed;state=failure==null?State.CLOSED:State.FAILED;listener.changed(this);}
     private void clearWork(){for(Work item:work)budget.release(item.bytes);work=Collections.emptyList();}
     private void recordFailure(Throwable error){closeReason=CloseReason.FAILED;if(failure==null)failure=error;else if(failure!=error)failure.addSuppressed(error);}

@@ -9,7 +9,7 @@ import club.heiqi.qz_architect.core.material.MaterialDemandResolver.Member;
 import club.heiqi.qz_architect.core.material.MaterialDemandResolver.Resolution;
 import club.heiqi.qz_architect.core.material.MaterialDemandResolver.Unit;
 
-/** 原版已声明语义的总材料需求；朝向和占用状态不引入现场或安装可行性判断。 */
+/** 依据原版正式语义计算整图总材料；现场满足性与安装可行性归施工能力判断。 */
 public final class VanillaMaterialDemand {
     private VanillaMaterialDemand() {}
     public static void register(MaterialDemandResolver resolver, Map<String, MaterialDemand.Row> items) {
@@ -24,7 +24,7 @@ public final class VanillaMaterialDemand {
                 unit -> block(unit, items.get(identity), 1, false));
         MaterialDemand.Row bed = items.get(VanillaContracts.BED);
         resolver.register(ContentRecord.COMPOSITE, VanillaContracts.BED, "qz:vanilla", null, unit -> bed(unit, bed));
-        // 库存由独立附加语义材料能力负责；残余来源和实体不猜成主体材料。
+        // 主体、组合与库存附件各由所属材料能力解算。
     }
     private static Resolution block(Unit unit, MaterialDemand.Row item, int fields, boolean air) {
         if (!unit.members.isEmpty() || unit.content.value.type != SemanticValue.Type.PROPERTIES) return Resolution.unresolved();

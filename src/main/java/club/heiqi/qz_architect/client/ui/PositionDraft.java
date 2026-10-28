@@ -6,7 +6,7 @@ import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.edit.SceneEditState;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 
-/** 实例工作面持有草稿与步长；切页只释放视图，服务端回执始终结算同一编辑代。 */
+/** 实例工作面持有草稿与步长；切页释放视图，当前页面的服务端回执按提交代结算。 */
 final class PositionDraft {
     private final InstanceInteraction model;
     private final PanelText text;
@@ -52,7 +52,7 @@ final class PositionDraft {
         long[] target=new long[3];SceneEditState.Submission[] submissions=new SceneEditState.Submission[3];
         for(Axis axis:Axis.values()){
             SceneEditState state=coordinates[axis.ordinal()];target[axis.ordinal()]=Long.parseLong(state.text().get().trim());
-            // 非活动的干净坐标由事实同步；编辑后即使改回原值也保持提交回执，否则 active 会挡住外部同步。
+            // 干净且非活动的坐标随事实同步；活动编辑即使回到原值也经提交回执结算，随后恢复外部同步。
             submissions[axis.ordinal()]=axis==submittedAxis?submitted:
                 !state.snapshot().get().active&&state.text().get().equals(coordinate(axis))?null:state.request(true);
         }

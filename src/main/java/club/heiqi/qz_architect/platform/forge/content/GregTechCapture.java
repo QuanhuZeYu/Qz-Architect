@@ -7,10 +7,10 @@ import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.tileentity.TileEntity;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 
-/** GT5 5.09.54.133 的 BaseMetaTileEntity、CommonMetaTileEntity 与 MTEBasicMachine 实际字节码已核实。
- * 可选接入只反射已知公开接口，不引入 GT 编译依赖。宿主线程只采集独立的种类/机器名；后台解释字节。
- * 不根据 mID/Inventory 等 NBT 字段猜测某个未识别来源是否为 GT 机器。
- * Inventory 的 IntSlot INT 与普通箱子的 Slot BYTE 不同，且机器含电池/容器/电路等特殊槽；首轮保留原始资料。
+/** 按 GT5 5.09.54.133 的 BaseMetaTileEntity、CommonMetaTileEntity 与 MTEBasicMachine 语义解释。
+ * GT 通过运行时公开接口反射接入；宿主线程确认机器种类与名称，后台解释独立字节。
+ * mID/Inventory 等 NBT 字段作为来源保留，机器身份由公开接口确认。
+ * Inventory 使用 IntSlot INT，普通箱子使用 Slot BYTE；电池、容器、电路等特殊槽连同原始资料完整保留。
  */
 public final class GregTechCapture {
     private static final String BASE = "gregtech.api.metatileentity.BaseMetaTileEntity";
@@ -18,7 +18,7 @@ public final class GregTechCapture {
     private static final String[] DIRECTIONS = { "down", "up", "north", "south", "west", "east" };
     private GregTechCapture() {}
 
-    /** 必须在宿主线程调用；返回 null 是未支持的具体机器种类。 */
+    /** 宿主线程采集机器身份；具体种类暂缺支持时返回 null。 */
     public static String basicMachineName(TileEntity tile) throws IOException {
         if (tile == null || !inherits(tile.getClass(), BASE)) return null;
         try {
@@ -28,7 +28,7 @@ public final class GregTechCapture {
             if (name == null || name.isEmpty()) return null;
             return name;
         } catch (NoSuchMethodException | IllegalAccessException unavailable) {
-            // 可选版本没有已核实的公开身份能力，交由来源记录保留，绝不从 mID 猜稳定身份。
+            // 公开身份接口缺失时，完整资料交由来源记录保留，mID 按来源字段处理。
             return null;
         } catch (InvocationTargetException e) {
             throw new IOException("读取GT专用快照身份失败", e.getCause());
@@ -48,7 +48,7 @@ public final class GregTechCapture {
         properties.add(SemanticValue.property("machine", SemanticValue.text(machineName)));
         direction(properties, tag, "mFacing", 2, "facing");
         direction(properties, tag, "mMainFacing", 3, "main_facing");
-        // BaseMetaTileEntity 保存 !mWorks，读取后还原 mWorks；来源字段不是允许工作的正值。
+        // BaseMetaTileEntity 将 mWorks 取反后写入；解释为 work_allowed 时再次取反。
         bool(properties, tag, "mWorks", "work_allowed", true);
         // MTEBasicMachine.doesAutoOutput()/doesAutoOutputFluids() 分别直接返回这两个字段。
         bool(properties, tag, "mItemTransfer", "auto_output_items", false);

@@ -13,7 +13,7 @@ import club.heiqi.qz_architect.core.tool.SingleplayerSession;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 
-/** 页面只持有交互状态；建造作业归服务器，关闭页面不发送停止命令。 */
+/** 页面持有交互状态；关闭释放页面，建造作业由服务器继续管理，停止通过显式命令执行。 */
 final class InstanceInteraction implements AutoCloseable {
     final UUID id;
     final HorizontalFacing forward;
@@ -123,7 +123,7 @@ final class InstanceInteraction implements AutoCloseable {
     }
     void configure(Axis axis,boolean reverse){
         poll();if(!canConfigure()||direction(axis,reverse))return;
-        // 方向使用世界轴；其余配置始终从最新服务器事实保留，不以页面默认值覆盖。
+        // 方向使用世界轴，其余配置沿用最新服务器事实。
         ConstructionConfig previous=facts.get().construction;
         ConstructionConfig next=new ConstructionConfig(axis,reverse,previous.chunkSlices,previous.force,previous.retainConnections);
         submit("order_saving","order_saved",reply->session.configureConstruction(id,next,reply));
@@ -136,7 +136,7 @@ final class InstanceInteraction implements AutoCloseable {
         cancelConfirm();operating.set(true);problem.set("");notice.set(pending);
         Consumer<SingleplayerSession.Outcome<UUID>> reply=result->port.post(()->{
             if(!current())return;
-            // 只以服务端快照刷新事实，失败不保留乐观选择；页面或世界失效后丢弃回执。
+            // 事实以服务端快照为准，失败时展示原因；页面或世界失效后丢弃回执。
             operating.set(false);poll();notice.set(result.success()?success:"");
             if(!result.success())problem.set(result.error);
             completed.accept(result);

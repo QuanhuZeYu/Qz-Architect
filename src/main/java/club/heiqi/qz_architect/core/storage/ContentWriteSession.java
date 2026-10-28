@@ -7,7 +7,7 @@ import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.RecordRef;
 
 public interface ContentWriteSession extends Closeable {
-    /** 有界缓存失效后查询本会话磁盘候选，完整身份、属性名、类型和值相等才复用。 */
+    /** 磁盘候选供有界缓存补查，复用以完整身份、属性名、类型和值相等为准。 */
     RecordRef findEntry(String identity, club.heiqi.qz_architect.core.content.SemanticValue properties) throws IOException;
     void append(ContentRecord record) throws IOException;
     RecordRef findComposite(String contract, String key) throws IOException;

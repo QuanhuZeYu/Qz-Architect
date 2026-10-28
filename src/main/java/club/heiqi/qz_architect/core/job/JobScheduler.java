@@ -6,9 +6,9 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
-/** 宿主维护公平就绪队列，在同一截止时间内连续推进；后台只合并投递唤醒，不忙等结果。 */
+/** 宿主维护公平就绪队列，在同一截止时间内连续推进；后台通过合并唤醒通知交回执行权。 */
 public final class JobScheduler {
-    /** advance只在宿主执行；截止时间为协作软预算，单次世界/第三方调用不能被抢占。 */
+    /** advance 由宿主执行；截止时间为协作软预算，单次世界或第三方调用执行至返回。 */
     public interface Job { JobStep advance(long deadline); }
     private final ArrayDeque<Job> ready = new ArrayDeque<>();
     private final Set<Job> queued = new HashSet<>();
@@ -29,7 +29,7 @@ public final class JobScheduler {
     }
     private void advanceReady(long deadline) {
         while (System.nanoTime() < deadline) {
-            // 每轮最多接收一个通知，唤醒流量不能挤占全部已就绪工作。
+            // 每轮最多接收一个通知，给已就绪工作保留推进机会。
             Job wake = wakes.poll();
             if (wake != null) { signalled.remove(wake); enqueue(wake); }
             Job job = ready.pollFirst();

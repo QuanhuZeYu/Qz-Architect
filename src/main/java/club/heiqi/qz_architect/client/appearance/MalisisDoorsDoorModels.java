@@ -20,7 +20,7 @@ import net.minecraft.init.Blocks;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.util.IIcon;
 
-/** 仅消费局部快照和资源缓存；模型与终态取自 MalisisDoors 1.19.11-GTNH。 */
+/** 消费局部快照与资源缓存，模型与终态取自 MalisisDoors 1.19.11-GTNH。 */
 final class MalisisDoorsDoorModels {
     private static final int[][][] CORNERS = {
         { { 1, 0, 0 }, { 1, 0, 1 }, { 0, 0, 1 }, { 0, 0, 0 } },
@@ -66,7 +66,7 @@ final class MalisisDoorsDoorModels {
         double[] setup = orientation(metadata & 3);
         if (data.getBoolean("centered")) setup = multiply(setup, translate(0, 0, .5 - WIDTH / 2));
         if (name.equals("saloon")) {
-            // 原模组只有底部实体渲染整个 OBJ；摆动各段累计角度为零，端态不依赖 backward。
+            // 底部实体绘制整扇 OBJ；摆动段累计角度归零，端态沿用固定 setup。
             if (top) return true;
             IIcon icon = c.icon(c.block, metadata, 2);
             if (icon == null) return false;
@@ -100,7 +100,7 @@ final class MalisisDoorsDoorModels {
 
     private static AppearanceMesh panel(MalisisDoorsModelContext c, int metadata) {
         AppearanceMesh.Builder mesh = AppearanceMesh.builder();
-        // 门 renderer 禁用 UV 插值：侧面 clipped icon 已经表示整个薄边，不能再按厚度裁一次。
+        // 门 renderer 按整图取样：侧面 clipped icon 已覆盖完整薄边，几何缩薄时保留该 UV 范围。
         for (int side = 0; side < 6; side++) {
             IIcon icon = c.icon(c.block, metadata, side);
             if (icon == null) return null;
@@ -124,7 +124,7 @@ final class MalisisDoorsDoorModels {
         int frameColor = color(c, frame), fillColor = color(c, fill);
         boxFaces(c, mesh, frameIcon, frameColor, 63, 0, 0, minZ, .125, 1, maxZ);
         boxFaces(c, mesh, frameIcon, frameColor, 63, .875, 0, minZ, 1, 1, maxZ);
-        // 横框没有东西两个端面，内嵌材料只有南、北和上面；保留源码实际面集合。
+        // 横框保留上下与南北面，内嵌材料保留上与南北面，沿用源码面集合。
         boxFaces(c, mesh, frameIcon, frameColor, 15, .125, top ? .875 : 0, minZ, .875, top ? 1 : .125, maxZ);
         if (fillIcon != null) boxFaces(c, mesh, fillIcon, fillColor, 14, .125, top ? 0 : .125, WIDTH * .2,
             .875, top ? .875 : 1, WIDTH * .8);
@@ -170,7 +170,7 @@ final class MalisisDoorsDoorModels {
         AppearanceMesh.Builder result = AppearanceMesh.builder();
         for (int v = 0; v < source.getVertexCount(); v++) {
             double x = source.get(v, 0), y = source.get(v, 1);
-            // 顶半只移动下方铰边，底半整条铰边；帘顶仍保持悬挂位置，UV 不随收拢重新裁切。
+            // 顶半移动下方铰边，底半移动整条铰边；帘顶保持悬挂位置，收拢时沿用原 UV。
             if ((reversed ? x > .5 : x < .5) && (!top || y < .5)) x += reversed ? WIDTH - 1 : 1 - WIDTH;
             result.vertex((float) x, (float) y, source.get(v, 2), source.get(v, 3), source.get(v, 4),
                 source.get(v, 5), source.get(v, 6), source.get(v, 7), source.get(v, 8));
@@ -257,7 +257,7 @@ final class MalisisDoorsDoorModels {
     private static boolean garage(MalisisDoorsModelContext c, AppearanceMesh.Builder out) {
         int x = x(c), y = y(c), z = z(c), dir = c.metadata & 3;
         int top = y, bottom = y;
-        // 邻接只读蓝图快照；预览格数给出扫描上界，不递归访问宿主世界。
+        // 邻接来自蓝图快照，扫描上界取已准备邻格数。
         int limit = c.access.part.neighbors.size();
         for (int i = 0; i < limit && top < Integer.MAX_VALUE && garageMatches(c, x, top + 1, z); i++) top++;
         for (int i = 0; i < limit && bottom > Integer.MIN_VALUE && garageMatches(c, x, bottom - 1, z); i++) bottom--;
@@ -288,7 +288,7 @@ final class MalisisDoorsDoorModels {
     private static int y(MalisisDoorsModelContext c) { return Math.toIntExact(c.context.getLocalY()); }
     private static int z(MalisisDoorsModelContext c) { return Math.toIntExact(c.context.getLocalZ()); }
 
-    /** 宿主 getIcon 会修改共享 MalisisIcon 的 flip；立即冻结 UV，避免下一面改变已经获取的纹理。 */
+    /** 宿主 getIcon 会修改共享 MalisisIcon 的 flip；每面立即冻结 UV，保持纹理独立。 */
     private static final class SnapshotIcon implements IIcon {
         private final float minU, maxU, minV, maxV;
         private final int width, height;

@@ -4,7 +4,7 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 
-/** 本体帧声明的唯一布局；解码与额度预检共用校验，避免字段顺序漂移。 */
+/** 本体帧的字段布局与校验由解码和额度预检共用。 */
 final class BodyFrameHeader {
     static final int BYTES = Integer.BYTES * 2 + Byte.BYTES;
     final int rawLength, storedLength, encoding;

@@ -33,7 +33,7 @@ public final class VanillaBlockState {
         SemanticValue value=state.propertyValues().get(key);return value!=null&&value.type==SemanticValue.Type.TEXT?value.text():null;
     }
     public static String text(ContentRecord record,String key){return record==null?null:text(record.value,key);}
-    /** 未声明字段和不完整类型保持缺能力；occupied=true仍是有效来源事实。 */
+    /** 按完整字段及类型校验状态；occupied=true 是有效来源事实。 */
     public static boolean valid(String identity,SemanticValue state){
         Kind kind=kind(identity);if(kind==null||state==null||state.type!=SemanticValue.Type.PROPERTIES)return false;
         Map<String,SemanticValue> fields=state.propertyValues();
@@ -49,7 +49,7 @@ public final class VanillaBlockState {
         if(record==null||!ContentRecord.ENTRY.equals(record.ref.partition))return null;
         return transform(record.contract,record.value,transform);
     }
-    /** null表示共同契约不能表达该姿态，调用者保留unsupported，不回退到来源编码猜方向。 */
+    /** 姿态表达失败时返回 null，调用者据此保留 unsupported 结果。 */
     public static SemanticValue transform(String identity,SemanticValue state,SpatialTransform transform){
         if(!valid(identity,state))return null;Kind kind=kind(identity);
         if(kind==Kind.FULL)return state;

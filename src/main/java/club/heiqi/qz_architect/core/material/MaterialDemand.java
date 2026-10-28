@@ -5,7 +5,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
-/** 整份蓝图的材料总需求；不读取世界，不扣库存，不表达建造进度。 */
+/** 按整份蓝图语义汇总材料总需求，世界核对、库存结算与执行进度分别归建造职责维护。 */
 public final class MaterialDemand {
     public static final int MAX_ROWS = 64;
     public static final int MAX_DATA_BYTES = 16 * 1024 * 1024;
@@ -13,7 +13,7 @@ public final class MaterialDemand {
     public static final int MAX_IDENTITY_LENGTH = 4096;
     private MaterialDemand() {}
 
-    /** 平台运行时提供规范化的不透明物品资料；核心仅保留和比较，完整来源仍归蓝图。 */
+    /** 平台运行时提供规范化的不透明物品资料，核心负责保存和精确比较，完整来源归蓝图保存。 */
     public static final class Row {
         public final String identity;
         public final int damage;
@@ -48,7 +48,7 @@ public final class MaterialDemand {
             }
             return Integer.compare(data.length, other.data.length);
         }
-        /** UI 的稳定键；归并使用完整资料比较，摘要只用于绑定。 */
+        /** 摘要提供 UI 稳定绑定键，物品归并以完整资料比较为准。 */
         public String key() { return bindingKey; }
         private String itemKey() {
             try {
@@ -59,10 +59,10 @@ public final class MaterialDemand {
         }
     }
 
-    /** identity 字典序、damage 和平台规范资料升序。unresolved 是全内容未解算单元数，不随 query 改变。
+    /** 按 identity 字典序、damage 和平台规范资料升序排列；unresolved 统计全内容未解算单元数。
      * 单格主体按实际格位计数，组合按实际语义组计一次，实体和附加记录各自独立。
-     * query 按注册 identity 不区分大小写包含筛选；空游标为首页，nextCursor 为 null 表示结束。
-     * 游标只对同一内容、材料注册版本及 query 的缓存快照有效；失效通过 Outcome.failed 报告。 */
+     * query 按注册 identity 忽略大小写做包含筛选；空游标为首页，nextCursor 为 null 表示结束。
+     * 游标绑定同一内容、材料注册版本及 query 的缓存快照，失效通过 Outcome.failed 报告。 */
     public static final class Page {
         public final List<Row> rows;
         public final boolean more;

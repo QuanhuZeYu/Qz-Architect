@@ -48,7 +48,7 @@ final class BlueprintCatalog {
             } catch (IOException | RuntimeException e) { throw new IOException("卡片读取失败：" + id, e); }
             if (!query.isEmpty() && !summary.name.toLowerCase(Locale.ROOT).contains(query)
                 && !id.toString().contains(query)) continue;
-            // 必须先搜索完整余下目录，不能只筛选未搜索时的第一页。
+            // 按查询命中项分页，游标停在本页最后一个匹配项。
             if (selected.size() == 32) return new LibraryPage(selected, selected.get(31).identity.id);
             selected.add(summary);
         }

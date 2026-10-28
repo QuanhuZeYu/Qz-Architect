@@ -32,7 +32,7 @@ final class ForgeDirectionalStateCodec {
             case PLANT:
                 f.upright().text("role",(meta&8)==0?"lower":"upper");
                 if((meta&8)==0)return f.number("variant",meta&7).value();
-                // 上半低位虽由放置者 yaw 写入，1.7.10 实际渲染并不消费；保留来源低位，不伪造朝向合同。
+                // 上半低位由放置者 yaw 写入，在 1.7.10 中属于渲染忽略的来源位，按 variant 保留。
                 return f.number("variant",meta&7).value();
             case TORCH:
                 if(meta<1||meta>5)return null;
@@ -41,11 +41,11 @@ final class ForgeDirectionalStateCodec {
                 if(direction<1||direction>4)return null;
                 return f.text("attachment",new String[]{"","west","east","north","south"}[direction]).upright().flag("powered",(meta&8)!=0).value();
             case LEVER:
-                // 拉杆需同时匹配安装面与柄轴；只变安装面会错误接受无法编码的倾斜姿态。
+                // 拉杆的可编码姿态由安装面与柄轴共同确定，二者随空间变换一同匹配。
                 String[] attachment={"up","west","east","north","south","down","down","up"};
                 String[] axis={"x","y","y","y","y","z","x","z"};
                 String[] tangent={"east","up","up","up","up","south","east","south"};
-                // 柄偏转有符号；反向柄只能靠改变 powered 表达时，保留来源，不能为外观改红石状态。
+                // 柄偏转有符号；反向柄若需改动 powered 才能表达，则整体保留来源及红石状态。
                 return f.text("attachment",attachment[direction]).text("lever_axis",axis[direction]).text("tangent",tangent[direction]).flag("powered",(meta&8)!=0).value();
             case SIGN:
                 return f.upright().number("heading_half_degrees",meta*45).value();

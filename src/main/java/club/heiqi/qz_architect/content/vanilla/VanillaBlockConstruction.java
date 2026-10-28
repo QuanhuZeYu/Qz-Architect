@@ -11,7 +11,7 @@ import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
-/** 主体满足性和动作只依赖正式状态；生存仅安装空气格，已有箱体也必须保留现场。 */
+/** 按正式状态判断主体满足性并生成动作；生存建造安装空气格，保留已有箱体。 */
 final class VanillaBlockConstruction implements ConstructionCapability {
     private final String identity;private final Material material;private final VanillaBlockState.Kind kind;private final SpatialTransform transform;
     VanillaBlockConstruction(String identity,Material material,VanillaBlockState.Kind kind,SpatialTransform transform){this.identity=identity;this.material=material;this.kind=kind;this.transform=transform;}

@@ -112,7 +112,7 @@ final class MaterialSupplyView {
         container.add(SceneScrollArea.create(page,body,new SceneScrollArea.Options().axes(SceneScrollArea.Axes.BOTH)).node());
         ui.text(body,()->model.snapshot.get()!=null&&model.sources.get().isEmpty()?text.text("supply_backpack_empty"):"",true);
         SceneNode grid=PanelStyle.column().bind(NodeBinding.value(()->slotGap(page),SceneNode::gap));body.add(grid);
-        // 九列身份固定，极窄窗口沿标准双轴视口滚动；数量叠在格内，不参与槽位高度。
+        // 九列身份固定，极窄窗口沿标准双轴视口滚动；数量在固定格内叠加。
         for(int start=9;start<Materials.MAX_SOURCES;start+=9)slotRow(page,ui,text,model,port,grid,slots,start);
         ui.heading(body,"supply_hotbar");slotRow(page,ui,text,model,port,body,slots,0);
         return workspace(page,ui,container);
@@ -161,7 +161,7 @@ final class MaterialSupplyView {
     private static SceneNode icon(ScenePageContext page,InstancePort port,ReadableSignal<MaterialDemand.Row> display){
         return port.materialIcon(page,display).bind(NodeBinding.value(()->PanelStyle.em(page)*2,(node,size)->node.size(Size.fixed(size),Size.fixed(size))));
     }
-    // 仅为轻量名称和基础图标提供注册身份；标签参与转移的精确比较仍归服务端，不在页面重建完整 NBT。
+    // 页面以注册身份生成轻量名称与基础图标；完整 NBT 与转移标签的精确比较归服务端。
     private static MaterialDemand.Row display(String identity,int damage){return new MaterialDemand.Row(identity,damage,1);}
     private static String details(PanelText text,int damage,boolean hasTag,String key){
         return text.text(hasTag?"supply_tagged":"supply_plain",damage)+(hasTag?" · #"+key.substring(Math.max(0,key.length()-8)):"");

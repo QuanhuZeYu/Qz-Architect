@@ -19,7 +19,7 @@ import net.minecraft.util.ResourceLocation;
 import net.minecraftforge.client.event.TextureStitchEvent;
 import net.minecraftforge.common.MinecraftForge;
 
-/** 固定资源集合在图集重载时解析；模型编译只消费 CPU 顶点与当轮 sprite，绘制不读磁盘。
+/** 图集重载时解析固定资源集合；模型编译与绘制复用 CPU 顶点及当轮 sprite。
  * Forge 在独立类加载器中生成事件调用类，监听器所属类和订阅方法都必须公开。 */
 public final class MalisisDoorsResources {
     private static final MalisisDoorsResources EVENTS = new MalisisDoorsResources();

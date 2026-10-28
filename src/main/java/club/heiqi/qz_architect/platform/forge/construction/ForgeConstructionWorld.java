@@ -18,7 +18,7 @@ import club.heiqi.qz_architect.core.construction.ScanJob.Target;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.platform.forge.content.ForgeVanillaStateCodec;
 
-/** 宿主端口仅翻译明确动作；完整组在一次有界宿主机会执行，未知结果不回滚、不补账。 */
+/** 宿主端口执行已声明动作；完整安装组在一次有界宿主机会执行，结果未知时保留现场与已扣材料。 */
 public final class ForgeConstructionWorld implements ConstructionCapability.Source {
     private final Thread host=Thread.currentThread();
     private final ForgeMetadataStorage metadataStorage = new ForgeMetadataStorage();
@@ -80,7 +80,7 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             if(target.hasTileEntity(encoded)!=member.tileEntity)throw new IOException("目标状态与平台能力不符");
             if(member.tileEntity&&!member.identity.equals("minecraft:chest")&&!member.identity.equals("minecraft:trapped_chest"))throw new IOException("该方块实体尚无主体安装能力");
             if(survival&&member.tileEntity){
-                // 箱体安装回调会调整相邻旧箱的朝向；先保留现场，不能写后恢复来掩盖修改。
+                // 箱体安装回调会调整相邻箱体朝向；生存安装遇到邻箱时保留整组现场。
                 int[][] neighbors={{p[0]-1,p[2]},{p[0]+1,p[2]},{p[0],p[2]-1},{p[0],p[2]+1}};
                 for(int[] neighbor:neighbors){chunks.acquire(neighbor[0],neighbor[1]);
                     if(world.getBlock(neighbor[0],p[1],neighbor[1])==target)return unchanged("相邻箱体会受安装回调影响，保留现场");}
@@ -91,7 +91,7 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             if(member.identity.equals("minecraft:bed")&&!before.solidSupport)return unchanged("床下方缺少支撑，未发起写入");
             blocks.add(target);
         }
-        // 平台统一保护整个动作，扩展能力也不能借已匹配成员补建半组或调整已有箱体。
+        // 平台统一校验扩展动作：生存安装以整组空气为前提，满足目标或包含既有方块时保留整组现场。
         if(survival){if(allSatisfied)return unchanged("安装组已经满足，未发起写入");if(!allAir)return unchanged("生存安装组包含非空气格，保留整组现场");}
         boolean mutated=false,accepted=false;
         for(int i=0;i<action.placements.size();i++){
@@ -99,7 +99,7 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             // 前一个成员的宿主回调也可能改变后续格位；生存写入前再次确认空气与观测凭证。
             if(survival&&(!air(before)||!same(before,member.expected)))return accepted||mutated?new Outcome(Disposition.UNKNOWN,false,Collections.emptyList(),Collections.emptyList(),"安装期间成员被改变，保留现场，已扣材料不退"):unchanged("写入前现场已变化，未发起写入");
             if(matches(before,member))continue;
-            // 创造配置保留当前TE及库存。组合先安装所有成员再通知，避免半床被邻居更新拆掉。
+            // 创造配置保留当前 TE 与库存；组合安装完全部成员后统一通知，保护床的完整组成。
             boolean written;
             if(!survival&&member.tileEntity&&before.identity.equals(member.identity)&&before.tileEntity)written=world.setBlockMetadataWithNotify(p[0],p[1],p[2],metadata[i],0);
             else written=world.setBlock(p[0],p[1],p[2],blocks.get(i),metadata[i],0);

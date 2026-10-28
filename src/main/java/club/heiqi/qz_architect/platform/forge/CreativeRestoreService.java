@@ -19,7 +19,7 @@ import club.heiqi.qz_architect.core.tool.SingleplayerSession;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession.RestoreStatus;
 import club.heiqi.qz_architect.platform.forge.construction.ForgeCreativeRestoreFactory;
 
-/** 宿主决定创造权限与作业归属；生存材料仍由实例 MaterialContainer 与原版解释能力提供。 */
+/** 宿主裁决创造权限与作业归属，并发布复原状态；生存材料由实例 MaterialContainer 与内容扩展负责。 */
 final class CreativeRestoreService {
     private final MinecraftServer server;
     private final SingleplayerSession session;
@@ -58,7 +58,7 @@ final class CreativeRestoreService {
                 if(changed.state()==CreativeRestoreJob.State.FAILED)
                     ServerRuntime.LOG.error("创造复原失败 instance="+facts.id,changed.failure());
             });
-        // 同一世界只运行一个覆盖作业，避免重叠实例互相破坏；终态只保留各实例最近一轮。
+        // 同一世界串行运行覆盖作业，保护重叠实例；各实例保留最近一轮终态。
         jobs.put(facts.id,job); active=facts.id; scheduler.add(job); dirty=true; publish();
     }
     void stop(InstanceFacts facts) {
@@ -74,7 +74,7 @@ final class CreativeRestoreService {
             EntityPlayerMP player;
             try { player=owner.get(); }
             catch(IllegalArgumentException absent) { jobs.get(active).stop(); if(dirty)publish(); return; }
-            // 切换模式或维度后不得继续写世界，已完成部分保持现场，不声称回滚。
+            // 权限、模式或维度变化时停止作业，已完成部分保留在现场。
             InstanceFacts facts=null;
             for(InstanceFacts candidate:session.instances())if(candidate.id.equals(active)){facts=candidate;break;}
             if(facts==null || !player.capabilities.isCreativeMode || player.dimension!=facts.dimension

@@ -15,7 +15,7 @@ import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.storage.binary.ValueCodec;
 
-/** 只读取定位头；访问本体时按段校验边界与 CRC，不解码封面。 */
+/** 根据定位头按需读取本体，逐段校验边界与 CRC。 */
 public final class PngCardReader implements BodyByteSource {
     private final RandomAccessFile file;
     private final java.util.function.BooleanSupplier active;
@@ -38,9 +38,8 @@ public final class PngCardReader implements BodyByteSource {
         try { scan(); } catch (IOException | RuntimeException | Error e) { try { file.close(); } catch (IOException close) { e.addSuppressed(close); } throw e; }
     }
     /**
-     * 只校验 PNG 头部布局、IHDR 与 qzHd，定位本体后立即返回，不遍历 qzBd。
-     * 后续读取校验所访问段的边界、类型与 CRC；不承诺完整尾部或本体哈希有效。
-     * 局部损坏以 IOException 交由调用方记录和跳过，不将损坏内容作为有效字节返回。
+     * 打开时校验 PNG 头部布局、IHDR 与 qzHd；本体按访问段校验边界、类型与 CRC。
+     * 校验范围为定位头及已访问段；局部损坏以 IOException 交由调用方处理。
      */
     public static PngCardReader openStreaming(Path path, java.util.function.BooleanSupplier active) throws IOException {
         return new PngCardReader(path, active);
@@ -177,7 +176,7 @@ public final class PngCardReader implements BodyByteSource {
         try {
             readSegment(segment, cached);
         } catch (IOException e) {
-            // 取消不是资料损坏；损坏段缓存错误，避免每个格位重复读取整段。
+            // 先处理取消；活动读取中的损坏段缓存错误，后续访问复用同一结果。
             checkActive();
             cached.failure = e; segments.put(segment, cached);
             throw e;

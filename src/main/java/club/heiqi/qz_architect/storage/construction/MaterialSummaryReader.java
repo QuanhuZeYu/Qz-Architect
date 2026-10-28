@@ -14,7 +14,7 @@ import club.heiqi.qz_architect.core.instance.MaterialContainer;
 import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.qz_architect.core.construction.ScanJob;
 
-/** 两遍完整CRC验证，仅保留本页候选及计数，不建立整份需求索引。 */
+/** 两遍扫描完成 CRC 校验，内存保留本页候选与计数。 */
 public final class MaterialSummaryReader {
     public static final class Summary {
         public final List<Materials.Row> rows;public final boolean more;public final String cursor;
@@ -35,7 +35,7 @@ public final class MaterialSummaryReader {
         if(path!=null)try(ScanLedger.Reader reader=new ScanLedger.Reader(path,boundary,publishedRows,cells,counts)){checkReader(reader,facts);ScanLedger.Row row;long ordinal=0;while((row=reader.next())!=null){checkActive(active);boolean done=progress!=null&&progress.done(ordinal++);if(!done&&row.result.material!=null&&(row.result.status==ScanJob.Status.NEEDED||row.result.status==ScanJob.Status.CONFLICT)){String key=identities.apply(row.result.material).key;if(needs.containsKey(key))needs.put(key,Math.addExact(needs.get(key),row.result.material.count));}}}
         List<Materials.Row> rows=new ArrayList<>();String next=cursor;for(MaterialContainer.Key item:selected.values()){MaterialContainer.Entry entry=stock.get(item.key);rows.add(new Materials.Row(item.key,item.identity,item.damage,item.tag()!=null,needs.get(item.key),entry==null?0:entry.count));next=item.key;}return new Summary(rows,more,next);
     }
-    /** 只累计调用方冻结的背包候选键；完整验证账本，未出现的候选明确返回零需求。 */
+    /** 完整校验账本并累计冻结的背包候选需求；候选缺省值为零。 */
     public static Map<String,Long> needs(Path path,InstanceFacts facts,java.util.Set<String> wanted,Function<ScanJob.Material,MaterialContainer.Key> identities,BooleanSupplier active,club.heiqi.qz_architect.core.construction.RoundProgress.Snapshot progress,long boundary,long publishedRows,long cells,long[] counts)throws IOException{
         if(wanted.size()>Materials.MAX_SOURCES)throw new IllegalArgumentException("材料需求候选超过背包来源限额");
         Map<String,Long> needs=new LinkedHashMap<>();for(String key:wanted){checkActive(active);needs.put(key,0L);}

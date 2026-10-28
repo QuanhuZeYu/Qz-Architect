@@ -57,7 +57,7 @@ public final class SharedContentAccess implements Closeable {
             }
         }
     }
-    /** 只由有界后台工作队列调用。发布方不覆盖活跃卡片；外部修改通过 stamp 与文件事件使租约失效。 */
+    /** 由有界后台工作队列调用。发布方保持活跃卡片只读，外部修改通过 stamp 与文件事件使租约失效。 */
     public synchronized Lease acquire(Path source) throws IOException {
         if (closed) throw new IOException("内容服务已关闭");
         source = source.toAbsolutePath().normalize();
@@ -73,7 +73,7 @@ public final class SharedContentAccess implements Closeable {
                     if (!entry.invalid && !entry.disposed) { entry.users++; return new Lease(entry); }
                 }
             }
-            // 首批局部不等待整卡哈希、所有内容和页遍历；沿用 PNG 的有界段缓存与访问时 CRC。
+            // 首批局部按需读取，沿用 PNG 的有界段缓存和访问时 CRC；整卡哈希及全量遍历由完整校验负责。
             PngCardReader png = PngCardReader.openStreaming(source, () -> !closed);
             try {
                 BlueprintIdentity identity = png.identity();
@@ -81,7 +81,7 @@ public final class SharedContentAccess implements Closeable {
                 if (!version.equals(stamp(source))) throw new IOException("打开期间蓝图已变化");
                 Entry current = entries.get(identity);
                 Entry entry = new Entry(identity, source, version, reader);
-                // 替换后旧租约不再参与事件枚举，必须先失效，不能留下脱离跟踪的读者。
+                // 替换前先使旧租约失效，事件枚举随后跟踪新租约。
                 if (current != null) { synchronized (current) { current.invalid=true; disposeIfUnused(current); } }
                 entries.put(identity, entry);
                 return new Lease(entry);
@@ -92,7 +92,7 @@ public final class SharedContentAccess implements Closeable {
     }
     /** 后台观察文件事件；stamp 用于平台变化检测，正式卡片发布后只读。 */
     public void pollChanges() { pollChanges(System.nanoTime() + 1_000_000, 32); }
-    /** 每次只消费有限事件；尚未处理的批次保留游标，不丢掉deadline之后的失效通知。 */
+    /** 按事件数和截止时间消费通知，批次游标保留后续失效事件。 */
     public void pollChanges(long deadlineNanos, int maxEvents) {
         int processed = 0;
         while (processed < maxEvents && System.nanoTime() < deadlineNanos) {
@@ -118,7 +118,7 @@ public final class SharedContentAccess implements Closeable {
                 if (!pendingKey.reset()) {
                     boolean removed;
                     synchronized (watched) { removed = watched.remove(parent, pendingKey); }
-                    // 被旧需求取消的key不能失效同路径重新注册之后取得的新用途。
+                    // 失效范围归属当前注册的 key，同路径重新注册后由新 key 维护。
                     if (removed) for (Entry entry : entries.values()) {
                         if (entry.path.getParent().equals(parent)) entry.invalid = true;
                     }
@@ -133,7 +133,7 @@ public final class SharedContentAccess implements Closeable {
         private volatile boolean released;
         private Lease(Entry entry) { this.entry = entry; }
         public BlueprintIdentity identity() { return entry.identity; }
-        /** 同一活跃来源代次共享；失效或关闭后重新打开不复用旧的局部解码缓存。 */
+        /** 同一活跃来源代次共享缓存身份，失效或关闭后重新打开取得新代次。 */
         public Object cacheVersion() { return entry.cacheVersion; }
         public boolean valid() { return !released && !entry.invalid && !closed; }
         public <T> T read(ReadOperation<T> operation) throws IOException {
@@ -164,7 +164,7 @@ public final class SharedContentAccess implements Closeable {
     }
     @Override public void close() throws IOException {
         closed = true; watcher.close();
-        // 用途先close；在途读的finally持有最后一次清理责任，不能强关其句柄。
+        // 需求方先关闭租约，在途读取的 finally 负责最后清理并关闭句柄。
         for (Entry entry : entries.values()) { entry.invalid = true; synchronized (entry) { disposeIfUnused(entry); } }
     }
     private static Stamp stamp(Path path) throws IOException {

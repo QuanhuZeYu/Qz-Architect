@@ -9,11 +9,11 @@ import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.nbt.NBTTagList;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 
-/** 专用适配明确指定列表及槽范围，普通库存能力不猜测任意 TileEntity 的字段。
- * 箱子的 Items/Slot 来自 1.7.10 TileEntityChest；ItemStack 的 id SHORT、Count BYTE、Damage SHORT
- * 按该版本实际读取语义解释，不创建 ItemStack，不执行物品能力。独有 tag 与扩展字段仍为来源资料。
- * 返回 null 表示未取得或不能完整解释；只有实际存在的空列表才表达明确空库存。
- * 调用者必须把结果写成格位/组成位置的独立附加记录，不能放入可复用主体条目。 */
+/** 专用适配器指定库存列表和槽范围，此处按 1.7.10 读取语义解释独立 NBT。
+ * 箱子使用 TileEntityChest 的 Items/Slot；物品使用 id SHORT、Count BYTE、Damage SHORT。
+ * 解释直接读取字段，ItemStack 实例与物品能力归平台运行时管理；独有 tag 与扩展字段作为来源保留。
+ * 资料缺失或完整解释失败时返回 null；实际存在的空列表表示明确空库存。
+ * 调用者将结果写入格位或组成位置的独立附件，可复用主体承载共有内容。 */
 public final class InventoryCapture {
     private InventoryCapture() {}
 
@@ -45,7 +45,7 @@ public final class InventoryCapture {
             SemanticValue.property("items", SemanticValue.list(items)));
     }
 
-    /** 语义只声明 has_nbt；完整 tag 与扩展字段保存在 source，平台运行时解释等同性。
+    /** has_nbt 声明标签存在性；完整 tag 与扩展字段保存在 source，平台运行时解释等同性。
      * 数字注册 ID 在此边界转为命名身份，source 与显式字段共同保持完整重组依据。
      * damage 和内嵌数字引用保留来源表示，跨版本解释由所属内容适配器提供。 */
     public static SemanticValue item(NBTTagCompound stack) throws IOException {

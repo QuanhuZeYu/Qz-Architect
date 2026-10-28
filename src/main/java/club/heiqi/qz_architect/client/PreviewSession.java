@@ -7,7 +7,7 @@ import java.util.Set;
 import club.heiqi.qz_architect.core.library.SharedContentAccess;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
-/** 每个用途独立持有展示条件；服务端完成事实可经completed接口接入，不做世界扫描。 */
+/** 每个用途持有独立展示条件，完成过滤接收服务端事实或 completed 接口输入。 */
 public final class PreviewSession {
     public enum Mode { TERRAIN, BLOCKS }
     public final int id,dimension;
@@ -30,7 +30,7 @@ public final class PreviewSession {
     final Set<PreviewPart.Key> completionReady=new HashSet<>(),completionFailed=new HashSet<>();
     final Map<PreviewPart.Key,java.util.List<club.heiqi.qz_architect.core.instance.PreviewCompletions.Row>> completionRows=new LinkedHashMap<>();
     java.util.UUID instance,round;long resultRevision=-1;
-    // 全图按层顺序准备；相机移动不改变需求，也不淘汰已经生成的结构。
+    // 全图按层顺序准备；局部需求与已生成结构随会话保留，相机负责可见性。
     private long nextX,nextY,nextZ;
     PreviewPart.Key nextPart(){
         syncOrientation();

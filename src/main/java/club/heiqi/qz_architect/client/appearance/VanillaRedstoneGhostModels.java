@@ -14,7 +14,7 @@ import net.minecraft.util.Direction;
 import net.minecraft.util.IIcon;
 import net.minecraftforge.common.util.ForgeDirection;
 
-/** 原版红石部件的纯网格贡献者；连接查询只读取蓝图，不改变原版方块的共享边界。 */
+/** 原版红石部件的纯网格贡献者；连接来自蓝图快照，部件形状由局部数值几何表达。 */
 @SideOnly(Side.CLIENT)
 final class VanillaRedstoneGhostModels {
 
@@ -152,7 +152,7 @@ final class VanillaRedstoneGhostModels {
     private static void appendWireLayers(ModelContext ctx, AppearanceMesh.Builder out, IIcon base,
         IIcon overlay, double[][] points, double[][] uv, int rgb) {
         VanillaGhostGeometry.quad(ctx, out, base, points, uv, rgb, true);
-        // 叠加纹理与着色层之间留极小距离，避免透明网格的深度比较产生争抢。
+        // 叠加纹理与着色层留出微小间距，分离透明网格的深度层。
         double[] normal = normal(points);
         double length = Math.sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
         double[][] upper = new double[4][3];
@@ -166,8 +166,7 @@ final class VanillaRedstoneGhostModels {
 
     private static void appendDiode(ModelContext ctx, AppearanceMesh.Builder out,
         BlockAccess access, Block block, int metadata) {
-        // 基类 type36 没有独立原版注册对象；中继器与比较器共享这块薄底板。
-        // side0 是供火把使用的图标入口，不能拿它给底板底面贴红石火把。
+        // 中继器与比较器共用 type36 薄底板；side0 提供火把图标，底板侧面与底面使用石材纹理。
         IIcon stone = Blocks.double_stone_slab.getIcon(1, 0);
         for (int side = 0; side < 6; side++) {
             VanillaGhostGeometry.face(ctx, out, side == 1 ? block.getIcon(1, metadata) : stone,

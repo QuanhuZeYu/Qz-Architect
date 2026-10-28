@@ -3,13 +3,13 @@ package club.heiqi.qz_architect.core.content;
 import java.util.HashMap;
 import java.util.Map;
 
-/** 每个职责和精确处理身份只有一个入口，替换须点明被替换能力。 */
+/** 每个职责下的精确身份对应一个能力入口，替换时声明原提供者。 */
 public final class ContentRegistry<T> {
     public final String responsibility;
     private final Map<String, Registration<T>> registrations = new HashMap<>();
     private volatile long revision;
     public ContentRegistry() { this("content"); }
-    /** 一个入口只维护一种明确职责；解释、外观、放置各自注册，替换不会覆盖其他职责。 */
+    /** 每个注册表维护一种职责，解释、外观和放置分别注册与替换。 */
     public ContentRegistry(String responsibility) {
         this.responsibility=java.util.Objects.requireNonNull(responsibility);
         if (responsibility.isEmpty()) throw new IllegalArgumentException("注册责任不能为空");
@@ -23,7 +23,7 @@ public final class ContentRegistry<T> {
         registrations.put(identity, new Registration<>(provider, capability));
         revision = next;
     }
-    /** 后台职责使用同一注册版本的独立快照；替换使依赖该职责的缓存失效。 */
+    /** 后台使用同一注册版本的独立快照，依赖方按版本变化使缓存失效。 */
     public synchronized ContentRegistry<T> snapshot() {
         ContentRegistry<T> copy = new ContentRegistry<>(responsibility);
         copy.registrations.putAll(registrations); copy.revision = revision;

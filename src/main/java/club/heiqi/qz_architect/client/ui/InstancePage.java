@@ -64,7 +64,7 @@ final class InstancePage {
         }
         @Override public void close(){panel.close();}
     }
-    /** 只捕获本次点选身份；返回原世界也不能把旧页面回执交给新会话。 */
+    /** 固定本次点选的世界、玩家、维度与会话身份，旧页面回执在身份失效后丢弃。 */
     private static final class GamePort implements InstancePort {
         private final ClientRuntime client;
         private final SingleplayerSession session;

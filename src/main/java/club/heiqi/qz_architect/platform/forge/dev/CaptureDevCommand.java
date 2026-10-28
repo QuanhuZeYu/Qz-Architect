@@ -15,7 +15,7 @@ import club.heiqi.qz_architect.core.capture.CaptureRequest;
 import club.heiqi.qz_architect.core.capture.CaptureJob;
 import club.heiqi.qz_architect.platform.forge.ServerRuntime;
 
-/** 显式 dev 配置才注册；正式选区入口覆盖此链路时删除本包，服务保留。 */
+/** 开发捕获与预算诊断命令；执行需操作员权限并开启 debug 探针。 */
 public final class CaptureDevCommand extends CommandBase {
     private final ServerRuntime runtime;
     public CaptureDevCommand(ServerRuntime runtime) { this.runtime=runtime; }

@@ -3,8 +3,8 @@ package club.heiqi.qz_architect.core.content;
 import java.io.IOException;
 import java.util.Map;
 
-/** 声明引用的内容契约共用此结构，不增加通用值类型。
- * 存储透传未知契约的属性；只有明确声明引用的契约在读取边界解析它。 */
+/** 内容契约通过通用属性结构表达引用，由明确声明引用的契约在读取边界解析。
+ * 存储负责透传未知契约的属性。 */
 public final class RecordRefs {
     private RecordRefs() {}
     public static SemanticValue value(RecordRef ref) {
