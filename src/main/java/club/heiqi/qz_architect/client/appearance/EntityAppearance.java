@@ -3,7 +3,7 @@ package club.heiqi.qz_architect.client.appearance;
 import club.heiqi.qz_architect.client.PreviewPart;
 
 /** 实体纯外观：位置点附近小盒和朝向条。只消费独立数值，不进入ItemRenderer或实体生命周期。
- * yaw=0朝南，正yaw朝西，正pitch朝下；实例镜像/旋转由公共空间变换作用到这些连续顶点。 */
+ * yaw=0朝南，正yaw朝西，正pitch朝下；backend 按实际恢复边界只变换位置，保留来源朝向。 */
 public final class EntityAppearance {
     private EntityAppearance(){}
     public static double[] direction(float yaw,float pitch){

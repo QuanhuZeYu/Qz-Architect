@@ -29,10 +29,11 @@ public final class PreviewBackend {
     public PreviewBackend(){
         club.heiqi.qz_architect.client.appearance.MalisisDoorsAppearance.install(appearance);
     }
-    public Builder begin(PreviewPart part,PreviewSession session){return new Builder(part,session);}
+    Builder begin(PreviewOrientation part,PreviewSession session){return new Builder(part,session);}
     /** 客户端每 cell、占位格或合并矩形让出；单 cell 材质解析不可抢占，预算是协作式截止。 */
     public final class Builder {
         private final PreviewPart part;
+        private final PreviewOrientation orientation;
         private final PreviewSession session;
         private final boolean terrain;
         private final List<Face> faces=new ArrayList<>();
@@ -46,8 +47,8 @@ public final class PreviewBackend {
         private int cursor,entityCursor;
         private PreviewSection section;
         private boolean ready;
-        private Builder(PreviewPart part,PreviewSession session){
-            this.part=part;this.session=session;terrain=session.mode==PreviewSession.Mode.TERRAIN;
+        private Builder(PreviewOrientation part,PreviewSession session){
+            this.orientation=part;this.part=part.source;this.session=session;terrain=session.mode==PreviewSession.Mode.TERRAIN;
         }
         public boolean advance(long deadlineNanos){
             if(ready)return true;
@@ -90,21 +91,26 @@ public final class PreviewBackend {
             String key=entity.droppedItem?(entity.item==null?"item-unknown":"minecraft:item"):"entity-unknown";
             reasons.put(key,club.heiqi.qz_architect.client.appearance.EntityAppearance.reason(entity));
             // 小盒为有理由的纯外观标记，避免以不存在的图集材质冒充原版物品模型。
-            for(int side=0;side<12;side++)faces.add(new Face(club.heiqi.qz_architect.client.appearance.EntityAppearance.face(entity,side),null,true,null,entity.id));
+            for(int side=0;side<12;side++){
+                double[] vertices=club.heiqi.qz_architect.client.appearance.EntityAppearance.face(entity,side);
+                orientation.sourceEntityVertex(vertices,entity.x,entity.y,entity.z);
+                faces.add(new Face(vertices,null,true,null,entity.id));
+            }
         }
         private club.heiqi.qz_architect.client.appearance.AppearanceMesh model(PreviewPart.Cell cell){
             PreviewPart.Key key=new PreviewPart.Key(cell.x,cell.y,cell.z);
-            String problem=part.appearanceProblems.get(key);
+            PreviewPart.Cell target=orientation.cell(cell);
+            String problem=orientation.target.appearanceProblems.get(new PreviewPart.Key(target.x,target.y,target.z));
             club.heiqi.qz_architect.client.appearance.AppearanceMesh model=null;
             if(problem==null)try{
-                model=appearance.compile(part,cell,terrain);
+                model=appearance.compile(orientation.target,target,terrain);
             }catch(RuntimeException|LinkageError error){
                 // 外观提供者失败必须暴露上下文，同时隔离单格，不能停止整个蓝图。
                 org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").error(
                     "预览单格外观失败 session="+session.id+" cell="+key+" contract="+cell.record.contract,error);
                 problem="单格外观解释失败，详情见日志";
             }
-            opaque.put(key,model==null||appearance.opaque(cell.record));
+            opaque.put(key,model==null||appearance.opaque(target.record));
             if(model==null)reasons.put(cell.record.contract,problem==null?"尚无该内容状态的外观解释":problem);
             return model;
         }
@@ -133,11 +139,10 @@ public final class PreviewBackend {
             for(int first=0;first<model.getVertexCount();first+=4){
                 double[] vertices=new double[12];float[] uv=new float[8],colors=new float[16];
                 for(int i=0;i<4;i++){
-                    vertices[i*3]=cell.x+model.get(first+i,0);
-                    vertices[i*3+1]=cell.y+model.get(first+i,1);
-                    vertices[i*3+2]=cell.z+model.get(first+i,2);
-                    uv[i*2]=model.get(first+i,3);uv[i*2+1]=model.get(first+i,4);
-                    for(int c=0;c<4;c++)colors[i*4+c]=model.get(first+i,5+c);
+                    int vertex=first+(orientation.reflected?3-i:i);
+                    orientation.sourceVertex(vertices,i,cell.x,cell.y,cell.z,model.get(vertex,0),model.get(vertex,1),model.get(vertex,2));
+                    uv[i*2]=model.get(vertex,3);uv[i*2+1]=model.get(vertex,4);
+                    for(int c=0;c<4;c++)colors[i*4+c]=model.get(vertex,5+c);
                 }
                 faces.add(new Face(vertices,uv,colors,key,null));
             }
@@ -160,6 +165,7 @@ public final class PreviewBackend {
             double scanPhase=((start-scanEpoch)%4_000_000_000L)/4_000_000_000.0;
             frustum.capture();
             for(PreviewSession s:sessions)if(s.active&&s.transform!=null&&s.opacity>0){
+                s.syncOrientation();
                 s.bounds.update(s.transform,s.sx,s.sy,s.sz);
                 s.scanPosition=s.bounds.scanPosition(s.construction.axis.ordinal(),s.construction.reverse,scanPhase);
                 for(Mesh mesh:s.meshes.values()){

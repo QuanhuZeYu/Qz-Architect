@@ -45,7 +45,9 @@ public final class InventoryCapture {
             SemanticValue.property("items", SemanticValue.list(items)));
     }
 
-    /** identity/count/damage 是明确的物品目标；source 保留未解释属性，不把 NBT 当正式属性树。 */
+    /** identity/count/damage 是明确的物品目标；plain BOOLEAN 只在没有 tag 或扩展字段时为 true。
+     * plain 缺省表示物品精度未知；false 表示还有额外数据，不能降级为无标签材料。
+     * source 原样保留未解释属性，材料解算不解析该来源资料。 */
     public static SemanticValue item(NBTTagCompound stack) throws IOException {
         if (!stack.hasKey("id", 2) || !stack.hasKey("Count", 1) || !stack.hasKey("Damage", 2)) return null;
         Item item = Item.getItemById(stack.getShort("id"));
@@ -56,6 +58,7 @@ public final class InventoryCapture {
             SemanticValue.property("identity", SemanticValue.text(identity)),
             SemanticValue.property("count", SemanticValue.intValue(count)),
             SemanticValue.property("damage", SemanticValue.intValue(damage)),
+            SemanticValue.property("plain", SemanticValue.bool(stack.func_150296_c().size() == 3)),
             SemanticValue.property("source", NbtSnapshot.raw(NbtSnapshot.remaining(NbtSnapshot.encode(stack), "id", "Count", "Damage"))));
     }
 }

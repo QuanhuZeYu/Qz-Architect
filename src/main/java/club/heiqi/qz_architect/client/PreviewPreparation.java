@@ -67,7 +67,7 @@ final class PreviewPreparation {
         if (ticket.cancelled || !ticket.lease.valid()) { post.accept(() -> retire(ticket)); return; }
         long start = System.nanoTime();
         try {
-            PreviewPart part = planner.prepare(ticket.lease, ticket.key);
+            PreviewOrientation part = new PreviewOrientation(planner.prepare(ticket.lease, ticket.key), ticket.transform);
             long elapsed = System.nanoTime() - start;
             post.accept(() -> {
                 decodeNanos += elapsed;
@@ -128,13 +128,16 @@ final class PreviewPreparation {
         final PreviewSession session;
         final PreviewPart.Key key;
         final long generation;
+        final club.heiqi.qz_architect.core.space.SpatialTransform transform;
         final SharedContentAccess.Lease lease;
         volatile boolean cancelled;
         PreviewBackend.Builder builder;
         Ticket(PreviewSession session, PreviewPart.Key key) {
-            this.session = session; this.key = key; this.generation = session.generation; this.lease = session.lease;
+            session.syncOrientation();
+            this.session = session; this.key = key; this.generation = session.generation; this.lease = session.lease; this.transform = session.transform;
         }
         boolean current() {
+            session.syncOrientation();
             return !cancelled && !session.closed && session.active && !session.failed
                 && generation == session.generation && lease == session.lease && lease.valid();
         }

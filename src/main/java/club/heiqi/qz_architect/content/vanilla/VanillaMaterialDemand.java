@@ -24,7 +24,7 @@ public final class VanillaMaterialDemand {
                 unit -> block(unit, items.get(identity), 1, false));
         MaterialDemand.Row bed = items.get(VanillaContracts.BED);
         resolver.register(ContentRecord.COMPOSITE, VanillaContracts.BED, "qz:vanilla", null, unit -> bed(unit, bed));
-        // 库存、残余来源和实体未声明材料，不把其中 Item 或 NBT 猜成主体材料。
+        // 库存由独立附加语义材料能力负责；残余来源和实体不猜成主体材料。
     }
     private static Resolution block(Unit unit, MaterialDemand.Row item, int fields, boolean air) {
         if (!unit.members.isEmpty() || unit.content.value.type != SemanticValue.Type.PROPERTIES) return Resolution.unresolved();

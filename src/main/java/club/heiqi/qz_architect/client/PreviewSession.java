@@ -33,6 +33,7 @@ public final class PreviewSession {
     // 全图按层顺序准备；相机移动不改变需求，也不淘汰已经生成的结构。
     private long nextX,nextY,nextZ;
     PreviewPart.Key nextPart(){
+        syncOrientation();
         return nextY<partCount(sy)?new PreviewPart.Key(nextX,nextY,nextZ):null;
     }
     void partRequested(){
@@ -52,7 +53,18 @@ public final class PreviewSession {
     long generation;
     boolean closed,active,failed;
     long transformRevision;
-    void transformChanged(){transformRevision++;}
+    private int[] modelBasis;
+    private SpatialTransform observedTransform;
+    /** 平移只更新绘制矩阵；姿态改变立即释放旧模型并淘汰全部在途构建。 */
+    void syncOrientation(){
+        if(transform==null||observedTransform==transform)return;
+        observedTransform=transform;
+        int[] next=transform.basis();
+        if(java.util.Arrays.equals(modelBasis,next))return;
+        boolean prepared=modelBasis!=null;modelBasis=next;transformRevision++;
+        if(prepared)invalidate();
+    }
+    void transformChanged(){syncOrientation();}
     PreviewSession(int id,int dimension){this.id=id;this.dimension=dimension;}
     void opened(SharedContentAccess.Lease lease,long[] size,long x,long y,long z){
         this.lease=lease;sx=size[0];sy=size[1];sz=size[2];
