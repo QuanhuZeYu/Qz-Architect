@@ -44,7 +44,8 @@ public final class AppearanceTransforms {
                 else data=replace(data,"Rot",SemanticValue.byteValue((byte)(next.propertyValues().get("heading_half_degrees").bits()/45)));
             }
         }
-        if(malisis&&data!=null){
+        // 原版活板门静态外观只依赖 metadata，保存的模组实体字段不构成其模型缺口。
+        if(malisis&&data!=null&&!"minecraft:trapdoor".equals(identity)){
             NBTTagCompound fields=MalisisDoorsSnapshot.data(data);
             if(fields.hasKey("BlockID")&&fields.getInteger("BlockID")!=0)
                 return new Result(record,data,"复制方块的嵌套状态尚不能确定目标外观");

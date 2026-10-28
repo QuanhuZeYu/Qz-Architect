@@ -55,7 +55,7 @@ public final class VanillaBlockAppearance {
         Renderer renderer=registry.find(identity);
         return renderer==null?null:renderer.compile(part,cell,terrain);
     }
-    private AppearanceMesh vanilla(PreviewPart part,PreviewPart.Cell cell,boolean terrain){
+    AppearanceMesh vanilla(PreviewPart part,PreviewPart.Cell cell,boolean terrain){
         BlockAccess access=new BlockAccess(part,terrain);
         BlockAccess.State state=access.resolve(cell.record);
         if(state==null)return null;
@@ -109,6 +109,9 @@ public final class VanillaBlockAppearance {
     }
 
     boolean appendModel(ModelContext context, AppearanceMesh.Builder output, BlockAccess access, Block block, int metadata) {
+        // 原版活板门的静态能力按注册身份保留；替换 renderId 和现场实体不能使其退化为占位。
+        if ("minecraft:trapdoor".equals(Block.blockRegistry.getNameForObject(block)))
+            return VanillaTrapdoorGhostModel.append(context, output, access, block);
         VanillaTileGhostModels.Model tile = VanillaTileGhostModels.select(block);
         if (tile != null) return tile.append(context, output, access, block, metadata, new CarriedGhostModel(this, access));
         VanillaNaturalGhostModels.Model natural = VanillaNaturalGhostModels.select(block);

@@ -34,6 +34,9 @@ public final class MalisisDoorsAppearance {
                 String identity = Block.blockRegistry.getNameForObject(state.block);
                 Definition definition = MalisisDoorsContracts.source(identity);
                 if (definition == null) return null;
+                // 保留原版活板门的 metadata 静态模型，完整来源和目标姿态视图均不要求现场 TileEntity。
+                if ("minecraft:trapdoor".equals(identity))
+                    return models.vanilla(part, cell, terrain);
                 if (!state.block.getClass().getName().startsWith("net.malisis.doors."))
                     return previous == null ? null : previous.compile(part, cell, terrain);
                 return compile(models, definition.identity, state, part, cell, terrain);
