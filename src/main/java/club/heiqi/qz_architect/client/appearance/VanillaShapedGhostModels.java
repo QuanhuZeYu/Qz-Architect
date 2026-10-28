@@ -5,6 +5,7 @@ import cpw.mods.fml.relauncher.SideOnly;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockStairs;
 import net.minecraft.client.Minecraft;
+import net.minecraft.init.Blocks;
 import net.minecraft.util.IIcon;
 
 /** 原版门与楼梯模型，读取公开方块状态并输出自有四边形。 */
@@ -21,10 +22,11 @@ final class VanillaShapedGhostModels {
     private VanillaShapedGhostModels() {}
 
     enum Model {
-        DOOR, STAIRS;
+        DOOR, STAIRS, TRAPDOOR;
 
         boolean append(ModelContext context, AppearanceMesh.Builder output, BlockAccess access, Block block) {
             switch (this) {
+                case TRAPDOOR: return VanillaTrapdoorGhostModel.append(context, output, access, block);
                 case DOOR: return appendDoor(context, output, access, block);
                 case STAIRS: return appendStairs(context, output, access, (BlockStairs) block);
                 default: throw new IllegalStateException("Unknown shaped ghost model");
@@ -33,6 +35,8 @@ final class VanillaShapedGhostModels {
     }
 
     static Model select(Block block) {
+        // 原版身份可被模组替换为自定义渲染器；其已知状态不以动态 renderType 判成未知内容。
+        if (block == Blocks.trapdoor) return Model.TRAPDOOR;
         switch (block.getRenderType()) {
             case 7: return Model.DOOR;
             case 10: return block instanceof BlockStairs ? Model.STAIRS : null;
