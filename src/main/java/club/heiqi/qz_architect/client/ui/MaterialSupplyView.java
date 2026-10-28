@@ -45,6 +45,9 @@ final class MaterialSupplyView {
             (node,width)->node.size(width>0?Size.fixed(width):Size.fill(1),Size.fill(1))));
         container.add(PanelStyle.full(PanelStyle.row(0)).add(inventory).add(backpack)
             .bind(NodeBinding.value(()->spacing(page),SceneNode::gap)));
+        return container;
+    }
+    static SceneNode status(ScenePageContext page,PanelStyle ui,PanelText text,MaterialSupplyModel model){
         SceneNode status=PanelStyle.column().gap(2);
         ui.text(status,()->model.moving.get()?text.text("supply_transferring"):model.loading.get()?text.text("supply_loading"):!model.available()?text.text("unavailable"):"",true);
         ui.text(status,()->model.locked()?text.text("supply_locked"):"",true);
@@ -59,8 +62,7 @@ final class MaterialSupplyView {
         ui.text(status,()->{Materials.Page data=model.snapshot.get();return data==null?"":data.persistenceProblem;},false);
         SceneNode feedback=SceneScrollArea.create(page,status).node();
         feedback.bind(NodeBinding.value(()->PanelStyle.em(page)*4,(node,height)->node.size(Size.fill(1),Size.natural().bounds(0,height))));
-        container.add(feedback);
-        return container;
+        return feedback;
     }
     private static void choose(PanelStyle ui,PanelText text,MaterialSupplyModel model,SceneNode parent,boolean backpack){
         SceneNode label=PanelStyle.column().size(Size.natural(),Size.natural());ui.label(label,backpack?"supply_backpack":"supply_inventory",false);
@@ -97,7 +99,7 @@ final class MaterialSupplyView {
         SceneNode action=ui.retainedAction(card,()->text.text("supply_stored_card",name.get(),row.get().stored),content,()->row.get().stored>0,
             SceneCommand.of(()->model.canTransfer()&&row.get().stored>0,()->model.withdraw(row.get()))).size(Size.fill(1),Size.natural());
         SceneTooltip.attach(page,action,()->SceneTooltip.Content.text(name.get()+"\n"+row.get().identity+"\n"
-            +details(text,row.get().damage,row.get().hasTag,row.get().key)+"\n"+text.text("supply_withdraw_hint")));
+            +details(text,row.get().damage,row.get().hasTag,row.get().key)));
         return holder;
     }
     private static SceneNode backpack(ScenePageContext page,PanelStyle ui,PanelText text,MaterialSupplyModel model,InstancePort port,Owner owner){
@@ -154,7 +156,7 @@ final class MaterialSupplyView {
         SceneTooltip.attach(page,action,()->{
             Materials.Source item=source.get();
             return SceneTooltip.Content.text(item==null?text.text("supply_empty_slot",index+1):name.get()+"\n"+item.identity+"\n"
-                +details(text,item.damage,item.hasTag,item.key)+"\n"+text.text("supply_fill_hint"));
+                +details(text,item.damage,item.hasTag,item.key));
         });
         return holder;
     }

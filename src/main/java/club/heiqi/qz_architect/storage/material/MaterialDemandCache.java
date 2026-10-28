@@ -68,6 +68,23 @@ public final class MaterialDemandCache implements AutoCloseable {
         if (!stamp.equals(Stamp.read(card))) { entries.remove(identity); Files.deleteIfExists(entry.rows); throw stale(); }
         return result;
     }
+    /** 只保留背包候选的精确需求；扫描复用分页缓存，内存随候选数量有界。 */
+    public MaterialDemand.Page matching(Path card, BlueprintIdentity identity, MaterialDemandResolver.Snapshot resolver,
+        List<MaterialDemand.Row> candidates) throws IOException {
+        if (candidates.size() > club.heiqi.qz_architect.core.instance.Materials.MAX_SOURCES)
+            throw new IllegalArgumentException("补充材料候选超限");
+        java.util.TreeSet<MaterialDemand.Row> wanted = new java.util.TreeSet<>(MaterialDemand.Row::compareItem);
+        wanted.addAll(candidates);
+        List<MaterialDemand.Row> matched = new ArrayList<>();
+        String cursor = null;
+        MaterialDemand.Page page;
+        do {
+            page = page(card, identity, resolver, "", cursor);
+            for (MaterialDemand.Row row : page.rows) if (wanted.contains(row)) matched.add(row);
+            cursor = page.nextCursor;
+        } while (page.more);
+        return new MaterialDemand.Page(matched, false, null, page.unresolved);
+    }
     private MaterialDemand.Page read(Entry entry, String query, long offset) throws IOException {
         List<MaterialDemand.Row> rows = new ArrayList<>(MaterialDemand.MAX_ROWS);
         long bytes = 0;

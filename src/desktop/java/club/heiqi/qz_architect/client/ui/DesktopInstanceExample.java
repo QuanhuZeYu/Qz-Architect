@@ -64,7 +64,7 @@ final class DesktopInstanceExample implements InstancePort,SingleplayerSession.B
         if(!facts.contentAvailable()){reply.accept(SingleplayerSession.Outcome.failed(facts.contentProblem));return;}
         List<MaterialDemand.Row> rows=new ArrayList<>();
         for(String identity:new String[]{"minecraft:stone","minecraft:oak_stairs","minecraft:chest","minecraft:bed"})
-            if(identity.contains(query.toLowerCase(Locale.ROOT)))rows.add(new MaterialDemand.Row(identity,0,64));
+            if(identity.contains(query.toLowerCase(Locale.ROOT)))rows.add(new MaterialDemand.Row(identity,0,256));
         reply.accept(SingleplayerSession.Outcome.ok(new MaterialDemand.Page(rows,false,null,0)));
     }
     /** 初始化样例库存与背包，供正式页面和会话呈现装填、取回与分页。 */
@@ -100,6 +100,28 @@ final class DesktopInstanceExample implements InstancePort,SingleplayerSession.B
         inventory.add(new MaterialContainer.Key(source.key,source.identity,source.damage,source.hasTag?new byte[]{1}:null),source.available);
         backpack[slot]=null;reply.accept(SingleplayerSession.Outcome.ok(new Materials.Result(id,Materials.Code.OK,
             source.available,source.available,inventory.revision(),"")));
+    }
+    @Override public void replenishMaterials(UUID instance,long revision,Consumer<SingleplayerSession.Outcome<Materials.Result>> reply){
+        require(instance);
+        if(revision!=inventory.revision()){reply.accept(SingleplayerSession.Outcome.failed(text.text("supply_changed")));return;}
+        materialDemand(instance,"",null,outcome->{
+            if(!outcome.success()){reply.accept(SingleplayerSession.Outcome.failed(outcome.error));return;}
+            long requested=0,moved=0;
+            for(MaterialDemand.Row row:outcome.value.rows){
+                MaterialContainer.Entry stored=inventory.entry(row.identity);
+                long need=Math.max(0,row.count-(stored==null?0:stored.count));requested+=need;
+                for(int slot=0;slot<backpack.length&&need>0;slot++){
+                    Materials.Source source=backpack[slot];
+                    if(source==null||source.hasTag||source.damage!=row.damage||!source.identity.equals(row.identity))continue;
+                    int amount=(int)Math.min(need,source.available);
+                    inventory.add(new MaterialContainer.Key(source.key,source.identity,source.damage,null),amount);
+                    backpack[slot]=amount==source.available?null:new Materials.Source(slot,source.key,source.identity,source.damage,false,source.name,source.available-amount);
+                    need-=amount;moved+=amount;
+                }
+            }
+            reply.accept(SingleplayerSession.Outcome.ok(new Materials.Result(id,moved==requested?Materials.Code.OK:Materials.Code.PARTIAL,
+                moved,requested,inventory.revision(),"")));
+        });
     }
     @Override public void withdrawMaterial(UUID instance,String key,long revision,Consumer<SingleplayerSession.Outcome<Materials.Result>> reply){
         require(instance);MaterialContainer.Entry entry=inventory.entry(key);

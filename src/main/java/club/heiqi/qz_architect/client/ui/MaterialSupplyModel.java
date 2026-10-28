@@ -73,6 +73,11 @@ final class MaterialSupplyModel implements AutoCloseable {
         Materials.Page page=snapshot.get();
         transfer(true,reply->session.fillMaterial(instance.id,source.slot,source.key,page.containerRevision,reply));
     }
+    void replenish(){
+        instance.poll();if(!canTransfer())return;
+        long revision=snapshot.get().containerRevision;
+        transfer(true,reply->session.replenishMaterials(instance.id,revision,reply));
+    }
     void withdraw(Materials.Row row){
         instance.poll();if(!canTransfer()||row.stored<=0)return;
         Materials.Page page=snapshot.get();

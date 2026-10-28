@@ -31,6 +31,7 @@ public final class SingleplayerSession {
         void materials(UUID instance, String cursor, Consumer<Outcome<Materials.Page>> reply);
         void fillMaterial(UUID instance, int slot, String key, long revision, Consumer<Outcome<Materials.Result>> reply);
         void withdrawMaterial(UUID instance, String key, long revision, Consumer<Outcome<Materials.Result>> reply);
+        void replenishMaterials(UUID instance, long revision, Consumer<Outcome<Materials.Result>> reply);
         void stopRestore(UUID instance, Consumer<Outcome<UUID>> reply);
     }
     public static final class Outcome<T> {
@@ -141,5 +142,6 @@ public final class SingleplayerSession {
     public void materials(UUID instance,String cursor,Consumer<Outcome<Materials.Page>> reply) { submit(done->backend.materials(instance,cursor,done),reply); }
     public void fillMaterial(UUID instance,int slot,String key,long revision,Consumer<Outcome<Materials.Result>> reply) { submit(done->backend.fillMaterial(instance,slot,key,revision,done),reply); }
     public void withdrawMaterial(UUID instance,String key,long revision,Consumer<Outcome<Materials.Result>> reply) { submit(done->backend.withdrawMaterial(instance,key,revision,done),reply); }
+    public void replenishMaterials(UUID instance,long revision,Consumer<Outcome<Materials.Result>> reply) { submit(done->backend.replenishMaterials(instance,revision,done),reply); }
     public void stopRestore(UUID instance, Consumer<Outcome<UUID>> reply) { submit(done->backend.stopRestore(instance,done),reply); }
 }

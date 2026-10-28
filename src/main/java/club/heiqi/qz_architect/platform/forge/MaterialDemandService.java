@@ -54,9 +54,16 @@ final class MaterialDemandService implements AutoCloseable {
     }
     MaterialDemandResolver resolver() { return resolver; }
     void page(Path card, BlueprintIdentity identity, String query, String cursor, Consumer<Outcome<MaterialDemand.Page>> reply) {
-        if (closed) throw new IllegalArgumentException("材料查询会话已关闭");
         if (query != null && query.length() > 4096 || cursor != null && cursor.length() > 256)
             throw new IllegalArgumentException("材料查询或游标过长");
+        read(identity, fixed -> cache.page(card, identity, fixed, query, cursor), reply);
+    }
+    void matching(Path card, BlueprintIdentity identity, List<MaterialDemand.Row> candidates, Consumer<Outcome<MaterialDemand.Page>> reply) {
+        read(identity, fixed -> cache.matching(card, identity, fixed, candidates), reply);
+    }
+    private interface Query { MaterialDemand.Page read(MaterialDemandResolver.Snapshot fixed) throws IOException; }
+    private void read(BlueprintIdentity identity, Query query, Consumer<Outcome<MaterialDemand.Page>> reply) {
+        if (closed) throw new IllegalArgumentException("材料查询会话已关闭");
         if (pending >= MAX_PENDING) { reply.accept(Outcome.failed("材料查询正在处理，请稍后重试")); return; }
         MaterialDemandResolver.Snapshot fixed = resolver.snapshot();
         long version = contentRevision.get(); pending++;
@@ -66,7 +73,7 @@ final class MaterialDemandService implements AutoCloseable {
                 applyInvalidations();
                 if (version != contentRevision.get()) throw new IOException("蓝图内容已变化，请刷新材料需求");
                 readingRevision = version;
-                result = Outcome.ok(cache.page(card, identity, fixed, query, cursor));
+                result = Outcome.ok(query.read(fixed));
             }
             catch (IOException | RuntimeException failure) {
                 if (!closed && active.getAsBoolean()) ServerRuntime.LOG.error("蓝图材料需求读取失败 content=" + identity.id, failure);

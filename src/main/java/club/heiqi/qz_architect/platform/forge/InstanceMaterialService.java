@@ -3,6 +3,10 @@ package club.heiqi.qz_architect.platform.forge;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import club.heiqi.qz_architect.core.material.MaterialDemand;
+import club.heiqi.qz_architect.platform.forge.instance.ForgeMaterialItems;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.item.ItemStack;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
@@ -74,6 +78,47 @@ final class InstanceMaterialService {
         int moved=requested-remaining;
         if(moved>0){container.remove(key,moved);System.arraycopy(replacement,0,player.inventory.mainInventory,0,replacement.length);changed(player);}
         return result(facts,container,moved,requested);
+    }
+    List<MaterialDemand.Row> candidates(EntityPlayerMP player)throws IOException {
+        List<MaterialDemand.Row> rows=new ArrayList<>();
+        for(ItemStack stack:player.inventory.mainInventory){
+            MaterialContainer.Key item=ForgeStoredItems.key(stack);
+            if(item!=null)rows.add(new MaterialDemand.Row(item.identity,item.damage,1,item.tag()));
+        }
+        return rows;
+    }
+    /** 整份蓝图需求减精确库存；先完成所有可失败的计划，再统一更新容器和玩家背包。 */
+    Materials.Result replenish(InstanceFacts facts,EntityPlayerMP player,long revision,boolean locked,MaterialDemand.Page demand)throws IOException {
+        MaterialContainer container=current(facts,revision,locked);
+        Map<String,Long> missing=new LinkedHashMap<>();long requested=0;
+        for(MaterialDemand.Row row:demand.rows){
+            String key=ForgeMaterialItems.key(row.identity,row.damage,row.data());
+            MaterialContainer.Entry stored=container.entry(key);
+            long need=Math.max(0,row.count-(stored==null?0:stored.count));
+            if(need>0){missing.put(key,need);requested=Math.addExact(requested,need);}
+        }
+        ItemStack[] replacement=player.inventory.mainInventory.clone();
+        Map<String,MaterialContainer.Entry> additions=new LinkedHashMap<>();long moved=0;
+        for(int slot=0;slot<replacement.length;slot++){
+            ItemStack stack=replacement[slot];MaterialContainer.Key item=ForgeStoredItems.key(stack);
+            if(item==null)continue;
+            long need=missing.getOrDefault(item.key,0L);if(need==0)continue;
+            if(ForgeStoredItems.restore(item,1)==null)throw new IllegalArgumentException("物品资料暂缺精确重建能力，保留背包物品");
+            int amount=(int)Math.min(need,stack.stackSize);
+            MaterialContainer.Entry previous=additions.get(item.key);
+            additions.put(item.key,new MaterialContainer.Entry(item,Math.addExact(previous==null?0:previous.count,amount)));
+            missing.put(item.key,need-amount);moved=Math.addExact(moved,amount);
+            if(amount==stack.stackSize)replacement[slot]=null;
+            else {replacement[slot]=stack.copy();replacement[slot].stackSize-=amount;}
+        }
+        Math.addExact(container.revision(),additions.size());
+        for(MaterialContainer.Entry entry:additions.values())container.checkAdd(entry.item,entry.count);
+        if(moved>0){
+            for(MaterialContainer.Entry entry:additions.values())container.add(entry.item,entry.count);
+            System.arraycopy(replacement,0,player.inventory.mainInventory,0,replacement.length);changed(player);
+        }
+        String message=demand.unresolved>0?"已按确认需求补充，仍有 "+demand.unresolved+" 项内容尚未解算":"";
+        return new Materials.Result(facts.id,moved==requested?Materials.Code.OK:Materials.Code.PARTIAL,moved,requested,container.revision(),message);
     }
     private void changed(EntityPlayerMP player){data.markDirty();player.inventory.markDirty();player.inventoryContainer.detectAndSendChanges();}
     private static Materials.Result result(InstanceFacts facts,MaterialContainer container,long moved,long requested){

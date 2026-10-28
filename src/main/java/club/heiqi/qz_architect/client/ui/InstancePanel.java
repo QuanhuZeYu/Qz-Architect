@@ -64,14 +64,21 @@ final class InstancePanel implements AutoCloseable {
         });
     }
     private SceneNode materials(InstancePort port){
-        return ui.pages(()->Arrays.asList(
+        SceneNode container=PanelStyle.full(PanelStyle.column());
+        SceneNode actions=ui.actions(container);
+        ui.button(actions,()->text.text(supply.moving.get()?"supply_transferring":"supply_replenish"),PanelStyle.ActionStyle.PRIMARY,
+            SceneCommand.of(supply::canTransfer,supply::replenish));
+        ui.label(container,"supply_replenish_hint",true);
+        container.add(ui.pages(()->Arrays.asList(
             new SceneTabs.Tab<>(true,()->text.text("supply_workspace"),()->MaterialSupplyView.create(page,ui,text,supply,port)),
             new SceneTabs.Tab<>(false,()->text.text("materials_scope"),()->MaterialDemandView.create(page,ui,text,materials,port))),
-            supplySelected,next->{supplySelected.set(next);pollMaterials();});
+            supplySelected,next->{supplySelected.set(next);pollMaterials();}));
+        container.add(MaterialSupplyView.status(page,ui,text,supply));
+        return container;
     }
     private void pollMaterials(){
         boolean active=selected.get()==Section.MATERIALS;
-        materials.poll(active&&!supplySelected.get());supply.poll(active&&supplySelected.get());
+        materials.poll(active&&!supplySelected.get());supply.poll(active);
     }
     private SceneNode build(){
         SceneNode container=PanelStyle.full(PanelStyle.column()),body=ui.scroll(container);

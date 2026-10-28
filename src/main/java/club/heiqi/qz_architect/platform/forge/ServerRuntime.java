@@ -473,6 +473,24 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         try { reply.accept(Outcome.ok(materialSupply.fill(facts,owner(),slot,key,revision,changing||constructionBusy(id)))); }
         catch(IOException failure){LOG.error("实例装填失败 instance="+id,failure);reply.accept(Outcome.failed("实例装填失败："+failure.getMessage()));}
     }
+    @Override public void replenishMaterials(UUID id,long revision,Consumer<Outcome<club.heiqi.qz_architect.core.instance.Materials.Result>> reply) {
+        requireReady();InstanceFacts fixed=instance(id);authorize(fixed);ensureMaterials();
+        if(changing||constructionBusy(id))throw new IllegalArgumentException("请先停止实例建造并等待收尾再存取材料");
+        if(!fixed.contentAvailable())throw new IllegalArgumentException("实例内容不可用："+fixed.contentProblem);
+        try {
+            java.util.List<MaterialDemand.Row> candidates=materialSupply.candidates(owner());
+            materialDemands.matching(library.file(fixed.content.id),fixed.content,candidates,outcome->{
+                if(!outcome.success()){reply.accept(Outcome.failed(outcome.error));return;}
+                try {
+                    requireReady();InstanceFacts current=instance(id);authorize(current);
+                    if(current.revision!=fixed.revision||!current.content.equals(fixed.content)||!current.contentAvailable())
+                        throw new IllegalArgumentException("实例已变化，请刷新后补充材料");
+                    reply.accept(Outcome.ok(materialSupply.replenish(current,owner(),revision,changing||constructionBusy(id),outcome.value)));
+                } catch(IOException failure){LOG.error("实例自动补充失败 instance="+id,failure);reply.accept(Outcome.failed("实例自动补充失败："+failure.getMessage()));}
+                catch(IllegalArgumentException failure){reply.accept(Outcome.failed(failure.getMessage()));}
+            });
+        } catch(IOException failure){LOG.error("背包材料读取失败 instance="+id,failure);reply.accept(Outcome.failed("背包材料读取失败："+failure.getMessage()));}
+    }
     @Override public void withdrawMaterial(UUID id,String key,long revision,Consumer<Outcome<club.heiqi.qz_architect.core.instance.Materials.Result>> reply) {
         requireReady();InstanceFacts facts=instance(id);authorize(facts);ensureMaterials();
         try { reply.accept(Outcome.ok(materialSupply.withdraw(facts,owner(),key,revision,changing||constructionBusy(id)))); }
