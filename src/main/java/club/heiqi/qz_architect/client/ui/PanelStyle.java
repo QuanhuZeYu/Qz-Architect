@@ -1,10 +1,13 @@
 package club.heiqi.qz_architect.client.ui;
 
+import java.util.List;
 import java.util.UUID;
 import java.util.function.Consumer;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.scene.control.SceneAppearance;
 import club.heiqi.uilib.ui.scene.control.SceneCommand;
+import club.heiqi.uilib.ui.scene.control.SceneControlMetrics;
+import club.heiqi.uilib.ui.scene.control.SceneTabs;
 import club.heiqi.uilib.ui.scene.control.SceneDensity;
 import club.heiqi.uilib.ui.scene.control.SceneIconButton;
 import club.heiqi.uilib.ui.scene.control.SceneLabel;
@@ -46,10 +49,12 @@ final class PanelStyle {
     private static int panelHeight(ScenePageContext page){
         int height=page.viewportHeight().get();return Math.max(1,height-2*inset(page,height,3));
     }
-    private static int translucent(int color,int alpha){return (color&0x00FFFFFF)|(alpha<<24);}
-    /** 半透明面只声明一次背景；现代 card 的实心边框底层会把透明填充重新合成为不透明。 */
-    private static SceneNode pane(SceneNode content,ReadableSignal<Integer> color){
-        return column().gap(0).add(content).bind(NodeBinding.value(color,SceneNode::background));
+    private SceneNode pane(SceneNode content){
+        return PanelSurface.create(page,content,appearance.colors,SceneControlMetrics.Kind.CARD,0x80);
+    }
+    SceneNode workspace(SceneNode content){return full(pane(content));}
+    <K> SceneNode pages(ReadableSignal<List<SceneTabs.Tab<K>>> tabs,ReadableSignal<K> selected,Consumer<K> change){
+        return SceneTabs.create(page,tabs,selected,change,new SceneTabs.Options().variant(SceneTabs.Variant.SEGMENTED)).node();
     }
 
     /** 正常窗口固定操作栏；极短窗口保留可工作的正文高度，整页滚动保证所有操作可达。 */
@@ -58,7 +63,7 @@ final class PanelStyle {
             (node,height)->node.size(Size.fill(1),Size.fixed(height))));
         SceneAppearance appearance=new SceneAppearance(page,page.theme());
         // 只降低表面颜色的 alpha，文字、图标和控件反馈保持各自完整的绘制语义。
-        SceneNode surface=pane(content,()->translucent(appearance.colors.get().background,0xB8))
+        SceneNode surface=PanelSurface.create(page,content,appearance.colors,SceneControlMetrics.Kind.PANEL,0xB8)
             .padding(1).own(appearance.scope);
         SceneNode viewport=SceneScrollArea.create(page,surface).node();
         viewport.bind(NodeBinding.value(()->panelWidth(page),(node,width)->node.size(Size.fixed(width),node.height())));
@@ -79,7 +84,7 @@ final class PanelStyle {
     SceneNode heading(SceneNode parent,String key){return attach(parent,appearance.label(()->text.text(key),1.1f,false));}
     SceneNode card(SceneNode parent){
         SceneNode content=column().bind(NodeBinding.value(()->Math.max(4,em(page)/2),SceneNode::padding));
-        attach(parent,pane(content,()->translucent(appearance.colors.get().surface,0x80)));return content;
+        attach(parent,pane(content));return content;
     }
     SceneNode button(SceneNode parent,ReadableSignal<String> text,ActionStyle style,SceneCommand command){
         SceneNode node;
@@ -92,12 +97,15 @@ final class PanelStyle {
     SceneNode entry(SceneNode parent,ReadableSignal<String> name,SceneNode content,ReadableSignal<Boolean> selected,SceneCommand command){return attach(parent,appearance.action(name,content,command,SceneAppearance.Role.ENTRY,selected));}
     /** 连续操作保持条目焦点；临时忙碌只影响命令资格，条目消失才结束节点交互资格。 */
     SceneNode retainedAction(SceneNode parent,ReadableSignal<String> name,SceneNode content,ReadableSignal<Boolean> present,SceneCommand command){
-        return attach(parent,appearance.action(name,content,command::tryExecute,SceneAppearance.Role.ENTRY,()->false)
+        return retainedAction(parent,name,content,present,command,SceneAppearance.Role.ENTRY);
+    }
+    SceneNode retainedAction(SceneNode parent,ReadableSignal<String> name,SceneNode content,ReadableSignal<Boolean> present,SceneCommand command,SceneAppearance.Role role){
+        return attach(parent,appearance.action(name,content,command::tryExecute,role,()->false)
             .bind(NodeBinding.value(present,SceneNode::enabled)));
     }
     SceneNode tabs(SceneNode parent){
         SceneNode tabs=SceneLayouts.wrap(4).size(Size.natural(),Size.natural()).padding(4);
-        attach(parent,pane(tabs,()->translucent(appearance.colors.get().surface,0x80)).size(Size.natural(),Size.natural()));return tabs;
+        attach(parent,pane(tabs).size(Size.natural(),Size.natural()));return tabs;
     }
     /** 操作按实际文字宽度换行，兼顾翻译、字号与可用空间，不挤压主动作。 */
     SceneNode actions(SceneNode parent){return attach(parent,SceneLayouts.wrap(8));}

@@ -48,13 +48,12 @@ final class InstancePanel implements AutoCloseable {
         SceneNode identity=PanelStyle.column().padding(12);panel.add(identity);
         ui.text(identity,()->{InstanceFacts f=model.facts.get();return f==null?"":text.text("instance_summary",
             f.transform.anchor(Axis.X),f.transform.anchor(Axis.Y),f.transform.anchor(Axis.Z),f.sizeX,f.sizeY,f.sizeZ);},true);
-        panel.add(SceneTabs.create(page,()->Arrays.asList(
+        panel.add(ui.pages(()->Arrays.asList(
             new SceneTabs.Tab<>(Section.BUILD,()->text.text("tab_build"),this::build),
             new SceneTabs.Tab<>(Section.MATERIALS,()->text.text("tab_materials"),()->materials(port)),
             new SceneTabs.Tab<>(Section.POSITION,()->text.text("tab_position"),this::position),
             new SceneTabs.Tab<>(Section.MANAGE,()->text.text("tab_manage"),this::manage)),selected,
-            next->{if(!closed&&!closing&&!model.confirming()){selected.set(next);pollMaterials();}},
-            new SceneTabs.Options().variant(SceneTabs.Variant.SEGMENTED)).node().padding(12));
+            next->{if(!closed&&!closing&&!model.confirming()){selected.set(next);pollMaterials();}}).padding(12));
         footer(panel);
         root=SceneLayouts.overlay().add(PanelStyle.frame(page,panel));
         root.add(confirmation(false));root.add(confirmation(true));
@@ -65,10 +64,10 @@ final class InstancePanel implements AutoCloseable {
         });
     }
     private SceneNode materials(InstancePort port){
-        return SceneTabs.create(page,()->Arrays.asList(
+        return ui.pages(()->Arrays.asList(
             new SceneTabs.Tab<>(true,()->text.text("supply_workspace"),()->MaterialSupplyView.create(page,ui,text,supply,port)),
             new SceneTabs.Tab<>(false,()->text.text("materials_scope"),()->MaterialDemandView.create(page,ui,text,materials,port))),
-            supplySelected,next->{supplySelected.set(next);pollMaterials();}).node();
+            supplySelected,next->{supplySelected.set(next);pollMaterials();});
     }
     private void pollMaterials(){
         boolean active=selected.get()==Section.MATERIALS;
