@@ -33,11 +33,11 @@ final class OrientationEditor {
         List<SceneRadioGroup.Option<Frame>> frames=Arrays.asList(
             new SceneRadioGroup.Option<>(Frame.WORLD,()->text.text("transform_frame_world"),model::canMove),
             new SceneRadioGroup.Option<>(Frame.LOCAL,()->text.text("transform_frame_local"),model::canMove));
-        // 选择组保留单一 Tab 入口和方向键导航；外表面只负责紧凑排版。
         SceneNode choices=SceneRadioGroup.create(page,()->frames,model.transformFrame,
-            next->{if(model.canMove())model.transformFrame.set(next);}).node()
+            next->{if(model.canMove())model.transformFrame.set(next);},
+            new SceneRadioGroup.Options().variant(SceneRadioGroup.Variant.SEGMENTED)).node()
             .axis(SceneNode.Axis.ROW).size(Size.natural(),Size.natural());
-        ui.tabs(body).add(choices);
+        body.add(choices);
         ui.text(body,()->text.text("transform_frame_"+model.transformFrame.get().name().toLowerCase(Locale.ROOT)+"_hint"),true);
 
         SceneNode rotation=PanelStyle.column();body.add(rotation);ui.heading(rotation,"transform_rotation");
