@@ -19,8 +19,9 @@ import net.minecraft.util.ResourceLocation;
 import net.minecraftforge.client.event.TextureStitchEvent;
 import net.minecraftforge.common.MinecraftForge;
 
-/** 固定资源集合在图集重载时解析；模型编译只消费 CPU 顶点与当轮 sprite，绘制不读磁盘。 */
-final class MalisisDoorsResources {
+/** 固定资源集合在图集重载时解析；模型编译只消费 CPU 顶点与当轮 sprite，绘制不读磁盘。
+ * Forge 在独立类加载器中生成事件调用类，监听器所属类和订阅方法都必须公开。 */
+public final class MalisisDoorsResources {
     private static final MalisisDoorsResources EVENTS = new MalisisDoorsResources();
     private static final Map<String, IIcon> ICONS = new HashMap<>();
     private static final Map<String, Map<String, float[]>> MODELS = new HashMap<>();
