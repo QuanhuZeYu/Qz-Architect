@@ -40,11 +40,13 @@ public final class ConstructionMeasurement {
         if(start==0||!observe())return;
         long elapsed=System.nanoTime()-start;hostNanos+=elapsed;maxHostNanos=Math.max(maxHostNanos,elapsed);
     }
-    public synchronized void operation(long start,int phase,boolean success){
+    public void operation(long start,int phase,boolean success){operation(start,phase,success,1);}
+    /** 整组安装共享一次计时，成功数量按实际放置成员计入，与逐格复原口径一致。 */
+    public synchronized void operation(long start,int phase,boolean success,long count){
         if(start==0||!observe())return;
         long now=System.nanoTime(),elapsed=now-start;worldNanos+=elapsed;maxOperationNanos=Math.max(maxOperationNanos,elapsed);
         if(phase==0&&success&&firstBlockNanos==0)firstBlockNanos=now-started;
-        if(phase>=0&&phase<successful.length){phaseNanos[phase]+=elapsed;if(success)successful[phase]++;}
+        if(phase>=0&&phase<successful.length){phaseNanos[phase]+=elapsed;if(success)successful[phase]=Math.addExact(successful[phase],count);}
     }
     public synchronized void background(long queued,long start,long end,int kind){
         if(queued==0||start==0||!observe())return;

@@ -1,6 +1,5 @@
 package club.heiqi.qz_architect.platform.forge;
 
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -9,7 +8,6 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
-import java.util.function.Consumer;
 import java.util.function.Supplier;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.server.MinecraftServer;
@@ -27,13 +25,13 @@ import club.heiqi.qz_architect.platform.forge.construction.ForgeConstructionFact
 final class SurvivalBuildService {
     private final MinecraftServer server;private final SingleplayerSession session;private final Supplier<EntityPlayerMP> owner;
     private final ExecutorService worker;private final JobScheduler scheduler;private final SnapshotBudget budget;
-    private final Consumer<Runnable> mailbox;private final InstanceMaterialData data;private final Path root;
+    private final InstanceMaterialData data;
     private final Map<UUID,BuildJob> jobs=new LinkedHashMap<>();
     private List<RestoreStatus> snapshot=Collections.emptyList();private UUID active;private boolean dirty;
     SurvivalBuildService(MinecraftServer server,SingleplayerSession session,Supplier<EntityPlayerMP> owner,ExecutorService worker,
-        JobScheduler scheduler,SnapshotBudget budget,Consumer<Runnable> mailbox,InstanceMaterialData data,Path root){
+        JobScheduler scheduler,SnapshotBudget budget,InstanceMaterialData data){
         this.server=server;this.session=session;this.owner=owner;this.worker=worker;this.scheduler=scheduler;
-        this.budget=budget;this.mailbox=mailbox;this.data=data;this.root=root;
+        this.budget=budget;this.data=data;
     }
     boolean running(UUID id){BuildJob job=jobs.get(id);return job!=null&&!job.settled();}
     boolean busy(){return active!=null&&running(active);}
@@ -45,9 +43,9 @@ final class SurvivalBuildService {
             facts.revision,InstanceFacts.Type.SURVIVAL,facts.phase,facts.scan,facts.transform,facts.display,facts.opacity,facts.contentProblem,
             facts.construction,false,false,false,null,0,0,0,"");
         BuildJob job=ForgeConstructionFactory.start(survival,server.worldServerForDimension(facts.dimension),library,
-            root.resolve(UUID.randomUUID().toString()),data.container(facts.id),new RoundProgress(UUID.randomUUID()),null,worker,scheduler,budget,mailbox,
+            data.container(facts.id),new RoundProgress(UUID.randomUUID()),worker,scheduler,budget,
             changed->{dirty=true;data.markDirty();if(changed.state()==BuildJob.State.FAILED)ServerRuntime.LOG.error("生存建造失败 instance="+facts.id,changed.failure());});
-        jobs.put(facts.id,job);active=facts.id;job.build(true,false);scheduler.add(job);dirty=true;publish();
+        jobs.put(facts.id,job);active=facts.id;job.build();scheduler.add(job);dirty=true;publish();
     }
     private void authorize(InstanceFacts facts){
         EntityPlayerMP player=owner.get();
@@ -58,15 +56,15 @@ final class SurvivalBuildService {
         EntityPlayerMP player=owner.get();
         if(!player.getUniqueID().equals(facts.owner)||player.dimension!=facts.dimension)throw new IllegalArgumentException("请由实例所有者在同一维度操作");
         BuildJob job=jobs.get(facts.id);if(job==null||!running(facts.id))throw new IllegalArgumentException("实例没有运行中的生存建造");
-        job.stop(false);dirty=true;publish();
+        job.stop();dirty=true;publish();
     }
     void removed(UUID id){jobs.remove(id);dirty=true;publish();}
     void pump(){
         if(busy()){
-            BuildJob job=jobs.get(active);InstanceFacts facts=null;
+            BuildJob job=jobs.get(active);job.refreshMeasurement();InstanceFacts facts=null;
             for(InstanceFacts value:session.instances())if(value.id.equals(active)){facts=value;break;}
-            try{if(facts==null)job.stop(false);else authorize(facts);}
-            catch(IllegalArgumentException absent){job.stop(false);}
+            try{if(facts==null)job.stop();else authorize(facts);}
+            catch(IllegalArgumentException absent){job.stop();}
         }
         if(dirty)publish();
     }

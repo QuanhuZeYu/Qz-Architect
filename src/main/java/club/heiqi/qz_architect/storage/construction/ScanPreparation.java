@@ -10,7 +10,7 @@ import club.heiqi.qz_architect.core.content.RecordRefs;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
 
-/** 在调用者已持有的额度内后台解码；返回的语义与现场声明共同持有到append结束。 */
+/** 在调用者已持有的额度内后台解码；语义与现场声明共同持有至扫描追加结束或施工批末。 */
 final class ScanPreparation {
     private ScanPreparation(){}
     static ScanJob.Prepared prepare(BodyReader reader,List<ScanJob.Target> candidates,long available,long cellBytes)throws IOException {

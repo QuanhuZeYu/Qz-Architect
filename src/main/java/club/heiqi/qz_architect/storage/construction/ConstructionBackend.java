@@ -1,14 +1,16 @@
 package club.heiqi.qz_architect.storage.construction;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 import club.heiqi.qz_architect.core.construction.BuildJob;
-import club.heiqi.qz_architect.core.capture.SnapshotBudget;
-import club.heiqi.qz_architect.core.job.JobScheduler;
 import club.heiqi.qz_architect.core.construction.ConstructionCapability;
-import club.heiqi.qz_architect.core.construction.RoundProgress;
+import club.heiqi.qz_architect.core.construction.ConstructionOrder;
 import club.heiqi.qz_architect.core.construction.ScanJob;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.ContentRegistry;
@@ -17,71 +19,70 @@ import club.heiqi.qz_architect.core.library.BlueprintLibrary;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 
-/** 共享后台顺序读取账本，内存保留当前有界段。 */
+/** 后台按施工顺序直接准备正式主体，省去全图现场扫描、逐格磁盘索引与二次排序。
+ * 不参与安装的附件和实体只发布缺口数量，保留原蓝图正文；现场只在宿主实际执行时读取。 */
 public final class ConstructionBackend implements BuildJob.Backend {
-    private final InstanceFacts facts;private final BlueprintLibrary library;private final ContentRegistry<ScanJob.Capability> registry;private final ScanLedger ledger;
-    private SnapshotBudget budget;private JobScheduler.Job owner;private volatile boolean cancelled;
-    public long[] counts(){return counts==null?new long[4]:counts.clone();}public long cells(){return cells;}public Path path(){return artifact==null?ledger.partial():artifact;}
-    @Override public void resources(SnapshotBudget budget,JobScheduler.Job owner){this.budget=budget;this.owner=owner;}
-    @Override public void cancel(){cancelled=true;}
+    private static final int MAXIMUM_ROWS=4096;
+    private final InstanceFacts facts;
+    private final BlueprintLibrary library;
+    private final ContentRegistry<ScanJob.Capability> registry;
+    private final ConstructionOrder order;
+    private final long cellBytes;
+    private BodyReader body;
+    private Path card;
+    private BasicFileAttributes version;
+    private List<ScanJob.Target> candidates=Collections.emptyList();
+    private int cursor;
+    private long ordinal,rows,unsupportedRows;
+    private boolean exhausted;
+    private volatile boolean cancelled;
+    public ConstructionBackend(InstanceFacts facts,BlueprintLibrary library,ContentRegistry<ScanJob.Capability> registry,long cellBytes){
+        this.facts=facts;this.library=library;this.registry=registry;this.cellBytes=cellBytes;order=new ConstructionOrder(facts);
+    }
     private void active(){if(cancelled)throw new java.util.concurrent.CancellationException("实例后台已停止");}
-    private BodyReader body;private ScanLedger.Reader remaining;private ConstructionRows ordered;private long[] deferred;private Path artifact;private long boundary,rows,cells,remainingOrdinal,publishedOrdinal;private long[] counts;private long publishedOffset,publishedCells;private final long[] publishedCounts=new long[4];
-    public ConstructionBackend(InstanceFacts facts,BlueprintLibrary library,Path root,ContentRegistry<ScanJob.Capability> registry,Path restoredArtifact){this.facts=facts;this.library=library;this.registry=registry;this.ledger=restoredArtifact==null?new ScanLedger(facts,library,root,registry):null;this.artifact=restoredArtifact;}
+    @Override public void cancel(){cancelled=true;}
+    @Override public long rows(){return rows;}
+    @Override public long unsupportedRows(){return unsupportedRows;}
     @Override public void open()throws IOException{
-        Path card=library.file(facts.content.id);body=PngCardReader.openBody(card,facts.content,()->{active();return true;},256);
+        active();card=library.file(facts.content.id);version=Files.readAttributes(card,BasicFileAttributes.class);
+        body=PngCardReader.openBody(card,facts.content,()->{active();return true;},256);
         if(body.sizeX()!=facts.sizeX||body.sizeY()!=facts.sizeY||body.sizeZ()!=facts.sizeZ)throw new IOException("建造蓝图尺寸不匹配");
-        if(artifact==null){ledger.open();boundary=ledger.boundary();rows=ledger.rows();cells=ledger.bodyCells();counts=ledger.counts();publishedOffset=boundary;}
-        else try(ScanLedger.Reader reader=new ScanLedger.Reader(artifact)){if(!reader.complete||!reader.matchesFixedFacts(facts)||facts.scan==InstanceFacts.Scan.COMPLETE&&reader.rows!=facts.discoveredRows)throw new IOException("恢复账本不匹配");ScanLedger.Row row;while((row=reader.next())!=null){}rows=reader.rows;cells=reader.bodyCells;counts=reader.counts.clone();boundary=java.nio.file.Files.size(artifact);}
+        unsupportedRows=Math.addExact(body.attachmentCount(),body.entityCount());
+        rows=Math.addExact(Math.multiplyExact(Math.multiplyExact(facts.sizeX,facts.sizeY),facts.sizeZ),unsupportedRows);unchanged();
     }
-    @Override public List<ScanJob.Target> nextScan(int maximum)throws IOException{return ledger.next(maximum);}
-    @Override public ScanJob.Prepared prepareScan(List<ScanJob.Target> targets,long available,long cellBytes)throws IOException{active();return ScanPreparation.prepare(body,targets,available,cellBytes);}
-    @Override public BuildJob.Segment append(List<ScanJob.Actual> actual,long heldBytes)throws IOException{
-        try{ledger.append(actual);}finally{actual.clear();budget.release(heldBytes);}return published();
+    private void unchanged()throws IOException{
+        active();BasicFileAttributes now=Files.readAttributes(card,BasicFileAttributes.class);
+        if(!now.isRegularFile()||now.size()!=version.size()||!now.lastModifiedTime().equals(version.lastModifiedTime())||!Objects.equals(now.fileKey(),version.fileKey()))throw new IOException("建造期间蓝图来源已变化");
     }
-    @Override public BuildJob.Segment published()throws IOException{
-        boundary=ledger.boundary();rows=ledger.rows();cells=ledger.bodyCells();counts=ledger.counts();List<BuildJob.Work> published=new ArrayList<>();
-        try(ScanLedger.Reader reader=new ScanLedger.Reader(ledger.partial(),boundary,rows,cells,counts)){reader.resume(publishedOffset,publishedOrdinal,publishedCells,publishedCounts);ScanLedger.Row row;while(published.size()<256&&(row=reader.next())!=null){active();BuildJob.Work item=work(publishedOrdinal,row);if(item==null)break;published.add(item);publishedOrdinal++;if(row.part.equals("body"))publishedCells++;publishedCounts[row.result.status.ordinal()]++;publishedOffset=reader.position();}
-        }catch(IOException|RuntimeException error){for(BuildJob.Work item:published)budget.release(item.bytes);throw error;}
-        return new BuildJob.Segment(published,rows,boundary,publishedOrdinal==rows,cells,counts);
+    private boolean candidates()throws IOException{
+        if(cursor<candidates.size())return true;
+        ConstructionOrder.Box box=order.nextOrdered(MAXIMUM_ROWS);
+        if(box==null){exhausted=true;return false;}
+        List<ScanJob.Target> next=new ArrayList<>();
+        body.readCellRefs(box.low[0],box.low[1],box.low[2],box.high[0],box.high[1],box.high[2],(x,y,z,ref)->next.add(new ScanJob.Target(x,y,z,ref)));
+        // 行中只有一个局部轴变化；页枚举沿局部正向，镜像后反转即为世界次轴正向。
+        if(next.size()>1){ScanJob.Target a=next.get(0),b=next.get(next.size()-1);int third=(facts.construction.axis.ordinal()+2)%3;
+            if(facts.transform.cell(a.x,a.y,a.z)[third]>facts.transform.cell(b.x,b.y,b.z)[third])Collections.reverse(next);}
+        candidates=next;cursor=0;return true;
     }
-    private BuildJob.Work work(long ordinal,ScanLedger.Row row)throws IOException{
-        long minimum=row.part.equals("body")?body.recordMemoryBytes(row.target.ref):512;
-        long reserved=budget.acquire(owner,minimum);if(reserved==0)return null;
-        try{
-            ContentRecord outer=null;
-            if(row.part.equals("body")){
-                outer=body.record(row.target.ref);
-                if(outer.ref.partition.equals(ContentRecord.COMPOSITE)){
-                    club.heiqi.qz_architect.core.content.SemanticValue parts=outer.value.propertyValues().get("parts");
-                    if(parts!=null&&parts.type==club.heiqi.qz_architect.core.content.SemanticValue.Type.LIST&&parts.list().size()<=club.heiqi.qz_architect.core.construction.ConstructionTargets.MAX_MEMBERS){
-                        for(club.heiqi.qz_architect.core.content.SemanticValue part:parts.list())minimum=Math.addExact(minimum,body.recordMemoryBytes(club.heiqi.qz_architect.core.content.RecordRefs.read(part.propertyValues().get("content"))));
-                    }
-                }
-                if(minimum>reserved){
-                    // 先释放当前额度，再申请整组额度，使各作业独立等待完整工作集。
-                    budget.release(reserved);reserved=0;reserved=budget.acquire(owner,minimum);if(reserved==0)return null;
-                }
-            }
-            ScanJob.Target position=row.part.equals("body")?club.heiqi.qz_architect.core.construction.ConstructionTargets.resolve(body,row.target,outer):row.target;
-            ContentRecord target=row.part.equals("body")?(position.content==null?outer:position.content):null;ScanJob.Capability capability=target!=null&&target.ref.partition.equals(ContentRecord.ENTRY)?registry.find(target.contract):null;
-            budget.release(reserved-minimum);return new BuildJob.Work(ordinal,position,target,row.part,row.result,capability instanceof ConstructionCapability?(ConstructionCapability)capability:null,minimum);
-        }catch(IOException|RuntimeException e){budget.release(reserved);throw e;}
+    @Override public BuildJob.Segment next(long available,long workNanos)throws IOException{
+        unchanged();long deadline=System.nanoTime()+workNanos,bytes=0,minimum=512;
+        List<BuildJob.Work> selected=new ArrayList<>();
+        while(selected.size()<MAXIMUM_ROWS){
+            active();if(!candidates())break;
+            ScanJob.Target candidate=candidates.get(cursor);
+            ScanJob.Prepared prepared=ScanPreparation.prepare(body,Collections.singletonList(candidate),available-bytes,cellBytes);
+            minimum=prepared.minimum;if(prepared.targets.isEmpty())break;
+            ScanJob.Target target=prepared.targets.get(0);ContentRecord content=target.content;
+            ScanJob.Capability capability=content.ref.partition.equals(ContentRecord.ENTRY)?registry.find(content.contract):null;
+            selected.add(new BuildJob.Work(ordinal,target,content,capability instanceof ConstructionCapability?(ConstructionCapability)capability:null,prepared.bytes));ordinal=Math.incrementExact(ordinal);
+            bytes=Math.addExact(bytes,prepared.bytes);cursor++;
+            if(System.nanoTime()>=deadline)break;
+        }
+        if(exhausted&&ordinal!=rows-unsupportedRows)throw new IOException("生存建造格位没有覆盖完整蓝图");
+        unchanged();return new BuildJob.Segment(selected,bytes,minimum,exhausted);
     }
-    @Override public Path finishScan()throws IOException{artifact=ledger.finish();return artifact;}
-    @Override public BuildJob.Segment unfinished(RoundProgress.Snapshot progress,int maximum)throws IOException{
-        if(maximum<1||maximum>256)throw new IllegalArgumentException("建造剩余段上限无效");
-        if(ordered==null)ordered=new ConstructionRows(artifact,facts,()->!cancelled);
-        if(remaining==null)remaining=new ScanLedger.Reader(artifact);
-        List<BuildJob.Work> selected=new ArrayList<>();boolean exhausted=false;
-        try{while(selected.size()<maximum){active();long[] position=deferred==null?ordered.next():deferred;if(position==null){exhausted=true;ordered.rewind();break;}long ordinal=position[0];if(!progress.done(ordinal)){ScanLedger.Row row=remaining.at(position[1]);BuildJob.Work item=work(ordinal,row);if(item==null){deferred=position;return new BuildJob.Segment(selected,rows,boundary,false,cells,counts);}selected.add(item);}deferred=null;}}
-        catch(IOException|RuntimeException error){for(BuildJob.Work item:selected)budget.release(item.bytes);throw error;}
-        return new BuildJob.Segment(selected,rows,boundary,exhausted,cells,counts);
-    }
-    @Override public void close(boolean discard)throws IOException{
-        IOException failed=null;try{if(ordered!=null)ordered.close();}catch(IOException e){failed=e;}finally{ordered=null;}try{if(remaining!=null)remaining.close();}catch(IOException e){if(failed==null)failed=e;else failed.addSuppressed(e);}finally{remaining=null;deferred=null;}
-        try{if(body!=null)body.close();}catch(IOException e){if(failed==null)failed=e;else failed.addSuppressed(e);}finally{body=null;}
-        if(ledger!=null&&artifact==null)try{ledger.abort();}catch(IOException e){if(failed==null)failed=e;else failed.addSuppressed(e);}
-        if(discard&&artifact!=null)try{try{PreviewCompletionIndex.delete(artifact);}finally{java.nio.file.Files.deleteIfExists(artifact);}artifact=null;}catch(IOException e){if(failed==null)failed=e;else failed.addSuppressed(e);}
-        if(failed!=null)throw failed;
+    @Override public void close()throws IOException{
+        candidates=Collections.emptyList();cursor=0;if(body!=null)try{body.close();}finally{body=null;}
     }
 }

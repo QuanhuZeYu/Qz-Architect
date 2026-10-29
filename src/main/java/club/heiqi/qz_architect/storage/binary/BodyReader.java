@@ -380,8 +380,9 @@ public final class BodyReader implements ContentReader {
     private RecordRef[] cells(Page page) throws IOException {return cells(page,true);}
     private RecordRef[] cells(Page page,boolean resolve) throws IOException {
         if (!active.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new IOException("内容读取用途已结束");
-        String key = page.x + ":" + page.y + ":" + page.z + ":" + page.offset + ":" + page.length;
-        RecordRef[] found = resolve ? decodedPages.get(key) : null;
+        String key = page.x + ":" + page.y + ":" + page.z + ":" + page.offset + ":" + page.length + ":" + resolve;
+        // 候选与完整校验页共用同一有界缓存，键区分校验等级，完整读取仍执行组合归属校验。
+        RecordRef[] found = decodedPages.get(key);
         if (found != null) return found;
         final int count;
         try { count = BodyWriter.cellCount(page.x, page.y, page.z, sx, sy, sz); }
@@ -418,7 +419,7 @@ public final class BodyReader implements ContentReader {
             if (resolve && actual[local] != null && !actual[local][i]) throw new IOException("格位引用组合但不是其实际组成");
         }
         if (data.available() != 0) throw new IOException("页正文有多余字节");
-        if (resolve) decodedPages.put(key, cells);
+        decodedPages.put(key, cells);
         return cells;
     }
     private Page find(long x, long y, long z) throws IOException {
@@ -431,11 +432,14 @@ public final class BodyReader implements ContentReader {
     public void readCellRefs(long minX,long minY,long minZ,long maxX,long maxY,long maxZ,CellRefConsumer receiver)throws IOException {
         if(minX<0||minY<0||minZ<0||maxX>=sx||maxY>=sy||maxZ>=sz||maxX<minX||maxY<minY||maxZ<minZ)throw new IllegalArgumentException("查询范围越界");
         for(long px=minX/BodyWriter.PAGE_SIZE;px<=maxX/BodyWriter.PAGE_SIZE;px++)for(long py=minY/BodyWriter.PAGE_SIZE;py<=maxY/BodyWriter.PAGE_SIZE;py++)for(long pz=minZ/BodyWriter.PAGE_SIZE;pz<=maxZ/BodyWriter.PAGE_SIZE;pz++){
-            Page page=find(px,py,pz);RecordRef[] refs=cells(page,false);int index=0;
+            Page page=find(px,py,pz);RecordRef[] refs=cells(page,false);
             long bx=px*BodyWriter.PAGE_SIZE,by=py*BodyWriter.PAGE_SIZE,bz=pz*BodyWriter.PAGE_SIZE;
-            for(long x=bx;x<bx+Math.min(BodyWriter.PAGE_SIZE,sx-bx);x++)for(long y=by;y<by+Math.min(BodyWriter.PAGE_SIZE,sy-by);y++)for(long z=bz;z<bz+Math.min(BodyWriter.PAGE_SIZE,sz-bz);z++){
-                RecordRef ref=refs[index++];if(x>=minX&&x<=maxX&&y>=minY&&y<=maxY&&z>=minZ&&z<=maxZ)receiver.accept(x,y,z,ref);
-            }
+            int ny=(int)Math.min(BodyWriter.PAGE_SIZE,sy-by),nz=(int)Math.min(BodyWriter.PAGE_SIZE,sz-bz);
+            for(long x=Math.max(minX,bx);x<=Math.min(maxX,bx+BodyWriter.PAGE_SIZE-1);x++)
+                for(long y=Math.max(minY,by);y<=Math.min(maxY,by+ny-1);y++)
+                    for(long z=Math.max(minZ,bz);z<=Math.min(maxZ,bz+nz-1);z++){
+                        int index=(int)(((x-bx)*ny+y-by)*nz+z-bz);receiver.accept(x,y,z,refs[index]);
+                    }
         }
     }
     @Override public void readCells(long minX, long minY, long minZ, long maxX, long maxY, long maxZ, CellConsumer receiver) throws IOException {

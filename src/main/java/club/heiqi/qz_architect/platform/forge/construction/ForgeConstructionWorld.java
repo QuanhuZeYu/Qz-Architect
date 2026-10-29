@@ -38,8 +38,10 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
     }
     @Override public boolean prepare(Target target)throws IOException{
         requireHost();if(world.captureBlockSnapshots)throw new IOException("世界正在捕获其他动作快照，不能发起建造");
-        int[] p=position(target);chunks.acquire(p[0],p[2]);
-        for(Target member:target.members){p=position(member);chunks.acquire(p[0],p[2]);}return true;
+        int[] p=position(target);int minX=p[0]>>4,maxX=minX,minZ=p[2]>>4,maxZ=minZ;
+        for(Target member:target.members){p=position(member);minX=Math.min(minX,p[0]>>4);maxX=Math.max(maxX,p[0]>>4);minZ=Math.min(minZ,p[2]>>4);maxZ=Math.max(maxZ,p[2]>>4);}
+        // 相邻格共用有界窗口与已有票据；宿主让出时由作业统一 release。
+        chunks.retainChunks(minX,minZ,maxX,maxZ);return true;
     }
     private Actual at(Target target,int[] p)throws IOException{
         Block block=world.getBlock(p[0],p[1],p[2]);String name=(String)Block.blockRegistry.getNameForObject(block);

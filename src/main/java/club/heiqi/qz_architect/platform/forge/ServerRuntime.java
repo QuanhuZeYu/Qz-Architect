@@ -453,7 +453,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         WorldServer world=server.worldServerForDimension(0);
         if(world==null)throw new IllegalArgumentException("世界材料数据正在准备");
         materialData=InstanceMaterialData.open(world);materialSupply=new InstanceMaterialService(materialData);
-        survival=new SurvivalBuildService(server,session,this::owner,constructionWorker,scheduler,snapshotBudget,this::post,materialData,temporary.resolve("survival"));
+        survival=new SurvivalBuildService(server,session,this::owner,constructionWorker,scheduler,snapshotBudget,materialData);
     }
     private boolean constructionBusy(UUID id) { return restores.running(id)||survival!=null&&survival.running(id); }
     @Override public void build(UUID id,Consumer<Outcome<UUID>> reply) {
