@@ -18,7 +18,7 @@ final class MaterialSupplyView {
     private MaterialSupplyView(){}
     static SceneNode status(ScenePageContext page,PanelStyle ui,PanelText text,MaterialSupplyModel model){
         SceneNode status=PanelStyle.column().gap(2);
-        ui.text(status,()->model.moving.get()?text.text(model.creating.get()?"supply_creating":"supply_transferring"):model.loading.get()?text.text("supply_loading"):!model.available()?text.text("unavailable"):"",true);
+        ui.text(status,()->model.moving.get()?text.text("supply_transferring"):model.loading.get()?text.text("supply_loading"):!model.available()?text.text("unavailable"):"",true);
         ui.text(status,()->model.locked()?text.text("supply_locked"):"",true);
         ui.text(status,model.problem,false);
         ui.text(status,()->feedback(text,model),false);
@@ -34,7 +34,7 @@ final class MaterialSupplyView {
     }
     static String feedback(PanelText text,MaterialSupplyModel model){
         Materials.Result result=model.result.get();
-        return result==null?"":text.text(model.creating.get()?"supply_created":model.filling.get()?"supply_filled":"supply_withdrawn",result.actualMoved,result.requested)
+        return result==null?"":text.text(model.filling.get()?"supply_filled":"supply_withdrawn",result.actualMoved,result.requested)
             +(result.code==Materials.Code.STALE?" · "+text.text("supply_changed"):"")
             +(result.message.isEmpty()?"":" · "+result.message);
     }

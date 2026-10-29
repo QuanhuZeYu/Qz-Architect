@@ -36,7 +36,6 @@ public final class SingleplayerSession {
         void fillMaterial(UUID instance, int slot, String key, long revision, Consumer<Outcome<Materials.Result>> reply);
         void withdrawMaterial(UUID instance, String key, long revision, Consumer<Outcome<Materials.Result>> reply);
         void replenishMaterials(UUID instance, long revision, Consumer<Outcome<Materials.Result>> reply);
-        void createMaterials(UUID instance, String key, long amount, long revision, Consumer<Outcome<Materials.Result>> reply);
         void stopRestore(UUID instance, Consumer<Outcome<UUID>> reply);
     }
     public static final class Outcome<T> {
@@ -151,7 +150,5 @@ public final class SingleplayerSession {
     public void fillMaterial(UUID instance,int slot,String key,long revision,Consumer<Outcome<Materials.Result>> reply) { submit(done->backend.fillMaterial(instance,slot,key,revision,done),reply); }
     public void withdrawMaterial(UUID instance,String key,long revision,Consumer<Outcome<Materials.Result>> reply) { submit(done->backend.withdrawMaterial(instance,key,revision,done),reply); }
     public void replenishMaterials(UUID instance,long revision,Consumer<Outcome<Materials.Result>> reply) { submit(done->backend.replenishMaterials(instance,revision,done),reply); }
-    /** 创造模式直接补入实例；key 为空引用时遍历整份蓝图，否则限定精确键。每种材料至多补入 amount，均以需求缺口为上限。 */
-    public void createMaterials(UUID instance,String key,long amount,long revision,Consumer<Outcome<Materials.Result>> reply) { submit(done->backend.createMaterials(instance,key,amount,revision,done),reply); }
     public void stopRestore(UUID instance, Consumer<Outcome<UUID>> reply) { submit(done->backend.stopRestore(instance,done),reply); }
 }

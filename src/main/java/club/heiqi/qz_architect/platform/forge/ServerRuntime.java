@@ -479,9 +479,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         try { reply.accept(Outcome.ok(materialSupply.fill(facts,owner(),slot,key,revision,changing||constructionBusy(id)))); }
         catch(IOException failure){LOG.error("实例装填失败 instance="+id,failure);reply.accept(Outcome.failed("实例装填失败："+failure.getMessage()));}
     }
-    @Override public void createMaterials(UUID id,String key,long amount,long revision,Consumer<Outcome<club.heiqi.qz_architect.core.instance.Materials.Result>> reply) {
-        if(key!=null&&(key.isEmpty()||key.length()>4096)||amount<=0)throw new IllegalArgumentException("创造补料的材料或数量无效");
-        requireReady();InstanceFacts fixed=instance(id);authorize(fixed);ensureMaterials();
+    private void createMaterials(UUID id,InstanceFacts fixed,String key,long amount,long revision,Consumer<Outcome<club.heiqi.qz_architect.core.instance.Materials.Result>> reply) {
         new CreativeMaterialSupply(materialDemands,materialData,scheduler,()->{
             requireReady();InstanceFacts current=instance(id);authorize(current);
             if(!owner().capabilities.isCreativeMode)throw new IllegalArgumentException("创造补料需要当前玩家处于创造模式");
@@ -500,6 +498,8 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         requireReady();InstanceFacts fixed=instance(id);authorize(fixed);ensureMaterials();
         if(changing||constructionBusy(id))throw new IllegalArgumentException("请先停止实例建造并等待收尾再存取材料");
         if(!fixed.contentAvailable())throw new IllegalArgumentException("实例内容不可用："+fixed.contentProblem);
+        // 补料是一项业务操作；来源由服务器按当前玩家模式选择，页面沿用同一命令。
+        if(owner().capabilities.isCreativeMode){createMaterials(id,fixed,key,amount,revision,reply);return;}
         try {
             java.util.List<MaterialDemand.Row> candidates=materialSupply.candidates(owner());
             materialDemands.matching(library.file(fixed.content.id),fixed.content,candidates,outcome->{

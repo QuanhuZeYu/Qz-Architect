@@ -67,13 +67,9 @@ final class MaterialPreparationView {
             MaterialBackpackView.details(text,row.get().material.damage,row.get().material.dataBytes()>0,key)));
         SceneNode actions=ui.actions(card);
         SceneNode load=ui.retainedButton(actions,()->text.text(row.get().missing==0?"preparation_ready":"preparation_load"),PanelStyle.ActionStyle.PRIMARY,
-            ()->row.get().loadable()>0&&!supply.locked(),SceneCommand.of(()->model.canTransfer()&&row.get().loadable()>0,()->model.replenish(row.get(),row.get().missing)));
+            ()->model.loadable(row.get())>0&&!supply.locked(),SceneCommand.of(()->model.canTransfer()&&model.loadable(row.get())>0,()->model.replenish(row.get(),row.get().missing)));
         grid.track(key,"load",load);
-        SceneNode create=ui.retainedButton(actions,()->text.text("preparation_create"),PanelStyle.ActionStyle.STANDARD,
-            ()->row.get().missing>0&&!supply.locked(),SceneCommand.of(()->model.canCreate()&&row.get().missing>0,()->model.create(row.get(),row.get().missing)))
-            .bind(NodeBinding.value(supply::creative,SceneNode::visible));
-        grid.track(key,"create",create);
-        SceneTooltip.attach(page,create,()->SceneTooltip.Content.text(text.text("supply_create_hint")));
+        SceneTooltip.attach(page,load,()->SceneTooltip.Content.text(text.text(supply.creative()?"supply_create_hint":"supply_replenish_hint")));
         grid.track(key,"more",ui.button(actions,()->text.text("preparation_more"),PanelStyle.ActionStyle.QUIET,SceneCommand.of(()->true,()->choose.accept(row.get()))));
         return holder;
     }
@@ -90,7 +86,7 @@ final class MaterialPreparationView {
     }
     static String feedback(PanelText text,MaterialSupplyModel supply,String key){
         if(!key.equals(supply.operationKey.get()))return "";
-        if(supply.moving.get())return text.text(supply.creating.get()?"supply_creating":"supply_transferring");
+        if(supply.moving.get())return text.text("supply_transferring");
         if(!supply.problem.get().isEmpty())return supply.problem.get();
         return MaterialSupplyView.feedback(text,supply);
     }

@@ -43,7 +43,8 @@ final class MaterialPreparationModel implements AutoCloseable {
     boolean available(){InstanceFacts facts=instance.facts.get();return !closed&&instance.current()&&instance.ready.get()&&facts!=null&&facts.contentAvailable();}
     boolean canRead(){return available()&&!loading.get();}
     boolean canTransfer(){MaterialPreparation.Page page=snapshot.get();return canRead()&&page!=null&&!page.locked&&supply.canTransfer();}
-    boolean canCreate(){return canTransfer()&&supply.creative();}
+    /** 同一补料按钮：创造可补整个缺口，生存受背包可用量约束。 */
+    long loadable(MaterialPreparation.Item item){return supply.creative()?item.missing:item.loadable();}
     void poll(boolean active){
         if(closed)return;this.active=active;
         InstanceFacts facts=instance.facts.get();BlueprintIdentity current=facts==null?null:facts.content;
@@ -62,15 +63,14 @@ final class MaterialPreparationModel implements AutoCloseable {
     void next(){if(canRead()&&next.get()!=null)request(next.get(),index.get()+1,true);}
     void select(MaterialPreparation.Item item){
         MaterialPreparation.Item old=selected.get();selected.set(item);
-        if(old==null||!old.key.equals(item.key))amount.reset(Long.toString(Math.max(1,supply.creative()?item.missing:item.loadable())));
+        if(old==null||!old.key.equals(item.key))amount.reset(Long.toString(Math.max(1,loadable(item))));
     }
     long quantity(){
         String value=amount.text().get();if(value.isEmpty()||value.length()>19)return 0;
         for(int i=0;i<value.length();i++)if(value.charAt(i)<'0'||value.charAt(i)>'9')return 0;
         try{return Long.parseLong(value);}catch(NumberFormatException failure){return 0;}
     }
-    void replenish(MaterialPreparation.Item item,long quantity){if(canTransfer()&&quantity>0&&item.loadable()>0)supply.replenish(item,snapshot.get().containerRevision,quantity);}
-    void create(MaterialPreparation.Item item,long quantity){if(canCreate()&&quantity>0&&item.missing>0)supply.create(item,snapshot.get().containerRevision,quantity);}
+    void replenish(MaterialPreparation.Item item,long quantity){if(canTransfer()&&quantity>0&&loadable(item)>0)supply.replenish(item,snapshot.get().containerRevision,quantity);}
     void withdraw(MaterialPreparation.Item item,long quantity){if(canTransfer()&&quantity>0&&item.stored>0)supply.withdraw(item,snapshot.get().containerRevision,quantity);}
     private void request(String value,int page,boolean clear){
         if(closed)return;requestedCursor=value;requestedIndex=page;version++;pending=true;loading.set(true);problem.set("");

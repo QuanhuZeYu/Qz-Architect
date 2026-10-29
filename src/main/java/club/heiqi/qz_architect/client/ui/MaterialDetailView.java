@@ -40,20 +40,14 @@ final class MaterialDetailView {
             .bind(NodeBinding.semantics(()->SceneSemantics.builder().labelledBy(quantityLabel).build())));
         ui.text(body,()->model.quantity()>0?"":text.text("preparation_quantity_error"),true);
         SceneNode shortcuts=ui.actions(body);
-        ui.button(shortcuts,()->text.text("preparation_use_missing"),PanelStyle.ActionStyle.QUIET,
-            SceneCommand.of(()->model.canCreate()&&item.get().missing>0,()->model.amount.reset(Long.toString(item.get().missing))))
-            .bind(NodeBinding.value(supply::creative,SceneNode::visible));
         ui.button(shortcuts,()->text.text("preparation_use_loadable"),PanelStyle.ActionStyle.QUIET,
-            SceneCommand.of(()->item.get().loadable()>0,()->model.amount.reset(Long.toString(item.get().loadable()))));
+            SceneCommand.of(()->model.loadable(item.get())>0,()->model.amount.reset(Long.toString(model.loadable(item.get())))));
         ui.button(shortcuts,()->text.text("preparation_use_stored"),PanelStyle.ActionStyle.QUIET,
             SceneCommand.of(()->item.get().stored>0,()->model.amount.reset(Long.toString(item.get().stored))));
         SceneNode actions=ui.actions(body);
-        SceneNode create=ui.retainedButton(actions,()->text.text("preparation_create_amount"),PanelStyle.ActionStyle.PRIMARY,()->item.get().missing>0&&!supply.locked(),
-            SceneCommand.of(()->model.canCreate()&&model.quantity()>0&&item.get().missing>0,()->model.create(item.get(),model.quantity())))
-            .bind(NodeBinding.value(supply::creative,SceneNode::visible));
-        SceneTooltip.attach(page,create,()->SceneTooltip.Content.text(text.text("preparation_create_hint")));
-        ui.retainedButton(actions,()->text.text("preparation_load_amount"),PanelStyle.ActionStyle.PRIMARY,()->item.get().loadable()>0&&!supply.locked(),
+        SceneNode load=ui.retainedButton(actions,()->text.text("preparation_load_amount"),PanelStyle.ActionStyle.PRIMARY,()->model.loadable(item.get())>0&&!supply.locked(),
             SceneCommand.of(()->model.canTransfer()&&model.quantity()>0,()->model.replenish(item.get(),model.quantity())));
+        SceneTooltip.attach(page,load,()->SceneTooltip.Content.text(text.text(supply.creative()?"supply_create_hint":"supply_replenish_hint")));
         ui.retainedButton(actions,()->text.text("preparation_withdraw_amount"),PanelStyle.ActionStyle.STANDARD,()->item.get().stored>0&&!supply.locked(),
             SceneCommand.of(()->model.canTransfer()&&model.quantity()>0,()->model.withdraw(item.get(),model.quantity())));
         ui.text(body,()->MaterialPreparationView.feedback(text,supply,item.get().key),false);
