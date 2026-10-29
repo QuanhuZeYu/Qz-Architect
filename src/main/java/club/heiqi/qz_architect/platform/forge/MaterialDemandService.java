@@ -53,6 +53,7 @@ final class MaterialDemandService implements AutoCloseable {
             () -> !closed && active.getAsBoolean() && readingRevision == contentRevision.get(), resolver::revision);
     }
     MaterialDemandResolver resolver() { return resolver; }
+    long contentRevision() { return contentRevision.get(); }
     void page(Path card, BlueprintIdentity identity, String query, String cursor, Consumer<Outcome<MaterialDemand.Page>> reply) {
         if (query != null && query.length() > 4096 || cursor != null && cursor.length() > 256)
             throw new IllegalArgumentException("材料查询或游标过长");

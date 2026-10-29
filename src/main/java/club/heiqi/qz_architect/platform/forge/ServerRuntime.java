@@ -479,6 +479,16 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         try { reply.accept(Outcome.ok(materialSupply.fill(facts,owner(),slot,key,revision,changing||constructionBusy(id)))); }
         catch(IOException failure){LOG.error("实例装填失败 instance="+id,failure);reply.accept(Outcome.failed("实例装填失败："+failure.getMessage()));}
     }
+    @Override public void createMaterials(UUID id,String key,long amount,long revision,Consumer<Outcome<club.heiqi.qz_architect.core.instance.Materials.Result>> reply) {
+        if(key!=null&&(key.isEmpty()||key.length()>4096)||amount<=0)throw new IllegalArgumentException("创造补料的材料或数量无效");
+        requireReady();InstanceFacts fixed=instance(id);authorize(fixed);ensureMaterials();
+        new CreativeMaterialSupply(materialDemands,materialData,scheduler,()->{
+            requireReady();InstanceFacts current=instance(id);authorize(current);
+            if(!owner().capabilities.isCreativeMode)throw new IllegalArgumentException("创造补料需要当前玩家处于创造模式");
+            if(changing||constructionBusy(id)||current.constructionBusy())throw new IllegalArgumentException("请先停止实例建造并等待收尾再存取材料");
+            return current;
+        },library.file(fixed.content.id),key,amount,revision,reply).start();
+    }
     @Override public void replenishMaterials(UUID id,long revision,Consumer<Outcome<club.heiqi.qz_architect.core.instance.Materials.Result>> reply) {
         replenish(id,null,Long.MAX_VALUE,revision,reply);
     }

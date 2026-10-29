@@ -73,6 +73,12 @@ final class DesktopInstanceExample implements InstancePort,SingleplayerSession.B
     @Override public void fillMaterial(UUID instance,int slot,String key,long revision,Consumer<SingleplayerSession.Outcome<Materials.Result>> reply){
         transfer(instance,()->materials.fill(slot,key,revision),reply);
     }
+    @Override public void createMaterials(UUID instance,String key,long amount,long revision,Consumer<SingleplayerSession.Outcome<Materials.Result>> reply){
+        require(instance);
+        if(!creative)throw new IllegalArgumentException("创造补料需要当前玩家处于创造模式");
+        if(!facts.contentAvailable())throw new IllegalArgumentException("实例内容不可用："+facts.contentProblem);
+        transfer(instance,()->materials.create(key,amount,revision),reply);
+    }
     @Override public void replenishMaterials(UUID instance,long revision,Consumer<SingleplayerSession.Outcome<Materials.Result>> reply){
         transfer(instance,()->materials.replenish(null,Long.MAX_VALUE,revision),reply);
     }

@@ -89,6 +89,20 @@ final class DesktopMaterialExample {
         }
         return result(moved,requested);
     }
+    Materials.Result create(String selected,long amount,long revision){
+        current(revision);if(amount<=0)throw new IllegalArgumentException("补充数量须为正整数");
+        long moved=0;boolean found=selected==null;
+        for(MaterialDemand.Row row:requirements){
+            if(selected!=null&&!selected.equals(row.key()))continue;
+            found=true;MaterialContainer.Entry stored=inventory.entry(row.key());
+            long need=Math.min(amount,Math.max(0,row.count-(stored==null?0:stored.count)));
+            long next=Math.addExact(moved,need);
+            if(need>0)inventory.add(new MaterialContainer.Key(row.key(),row.identity,row.damage,row.data()),need);
+            moved=next;
+        }
+        if(!found)throw new IllegalArgumentException("该材料已不在蓝图需求中，请刷新");
+        return result(moved,moved);
+    }
     Materials.Result withdraw(String key,long amount,long revision){
         current(revision);if(amount<=0)throw new IllegalArgumentException("取回数量须为正整数");
         MaterialContainer.Entry entry=inventory.entry(key);if(entry==null)throw new IllegalArgumentException("库存物品已变化，请刷新");

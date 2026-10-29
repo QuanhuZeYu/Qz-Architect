@@ -4,7 +4,6 @@ import java.util.Locale;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
-import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.qz_architect.core.material.MaterialPreparation;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.scene.control.SceneCommand;
@@ -66,11 +65,15 @@ final class MaterialPreparationView {
         grid.track(key,"detail",open);
         SceneTooltip.attach(page,open,()->SceneTooltip.Content.text(port.materialName(row.get().material)+"\n"+row.get().material.identity+"\n"+
             MaterialBackpackView.details(text,row.get().material.damage,row.get().material.dataBytes()>0,key)));
-        SceneNode actions=PanelStyle.row(6);card.add(actions);
+        SceneNode actions=ui.actions(card);
         SceneNode load=ui.retainedButton(actions,()->text.text(row.get().missing==0?"preparation_ready":"preparation_load"),PanelStyle.ActionStyle.PRIMARY,
-            ()->row.get().loadable()>0&&!supply.locked(),SceneCommand.of(()->model.canTransfer()&&row.get().loadable()>0,()->model.replenish(row.get(),row.get().missing)))
-            .size(Size.fill(1),Size.natural());
+            ()->row.get().loadable()>0&&!supply.locked(),SceneCommand.of(()->model.canTransfer()&&row.get().loadable()>0,()->model.replenish(row.get(),row.get().missing)));
         grid.track(key,"load",load);
+        SceneNode create=ui.retainedButton(actions,()->text.text("preparation_create"),PanelStyle.ActionStyle.STANDARD,
+            ()->row.get().missing>0&&!supply.locked(),SceneCommand.of(()->model.canCreate()&&row.get().missing>0,()->model.create(row.get(),row.get().missing)))
+            .bind(NodeBinding.value(supply::creative,SceneNode::visible));
+        grid.track(key,"create",create);
+        SceneTooltip.attach(page,create,()->SceneTooltip.Content.text(text.text("supply_create_hint")));
         grid.track(key,"more",ui.button(actions,()->text.text("preparation_more"),PanelStyle.ActionStyle.QUIET,SceneCommand.of(()->true,()->choose.accept(row.get()))));
         return holder;
     }
@@ -87,8 +90,8 @@ final class MaterialPreparationView {
     }
     static String feedback(PanelText text,MaterialSupplyModel supply,String key){
         if(!key.equals(supply.operationKey.get()))return "";
-        if(supply.moving.get())return text.text("supply_transferring");
+        if(supply.moving.get())return text.text(supply.creating.get()?"supply_creating":"supply_transferring");
         if(!supply.problem.get().isEmpty())return supply.problem.get();
-        Materials.Result result=supply.result.get();return result==null?"":text.text(supply.filling.get()?"supply_filled":"supply_withdrawn",result.actualMoved,result.requested);
+        return MaterialSupplyView.feedback(text,supply);
     }
 }

@@ -15,7 +15,8 @@ final class MaterialSupplyModel implements AutoCloseable {
     final Signal<List<Materials.Row>> rows;
     final Signal<List<Materials.Source>> sources;
     final Signal<Materials.Result> result;
-    final Signal<Boolean> loading,filling,moving;
+    // filling/creating 保留最近一次操作类型，回执后继续用于结果文案。
+    final Signal<Boolean> loading,filling,creating,moving;
     final Signal<String> problem,operationKey;
     final Signal<Integer> index;
     private final InstanceInteraction instance;
@@ -30,13 +31,15 @@ final class MaterialSupplyModel implements AutoCloseable {
         this.instance=instance;this.port=port;session=port.session();
         snapshot=page.domain().signal(null);rows=page.domain().signal(Collections.emptyList());
         sources=page.domain().signal(Collections.emptyList());result=page.domain().signal(null);
-        loading=page.domain().signal(false);filling=page.domain().signal(false);moving=page.domain().signal(false);
+        loading=page.domain().signal(false);filling=page.domain().signal(false);creating=page.domain().signal(false);moving=page.domain().signal(false);
         problem=page.domain().signal("");operationKey=page.domain().signal("");index=page.domain().signal(0);
     }
     boolean available(){return !closed&&instance.current()&&instance.ready.get()&&instance.facts.get()!=null;}
     boolean canRead(){return available()&&!loading.get()&&!instance.operating.get();}
     boolean locked(){Materials.Page page=snapshot.get();return (page!=null&&page.locked)||instance.running()||instance.constructionBusy();}
     boolean canTransfer(){return canRead()&&snapshot.get()!=null&&!locked()&&!instance.confirming();}
+    boolean creative(){return instance.creative.get();}
+    boolean canCreate(){return canTransfer()&&creative();}
     boolean hasNext(){Materials.Page page=snapshot.get();return page!=null&&page.more&&page.nextCursor!=null&&!page.nextCursor.isEmpty();}
     void poll(boolean active){
         if(closed)return;
@@ -82,6 +85,16 @@ final class MaterialSupplyModel implements AutoCloseable {
         long revision=snapshot.get().containerRevision;operationKey.set("");
         transfer(true,reply->session.replenishMaterials(instance.id,revision,reply));
     }
+    void create(){
+        instance.poll();if(!canCreate())return;
+        long revision=snapshot.get().containerRevision;operationKey.set("");
+        // 空键让服务端补齐整份蓝图，范围独立于当前页、搜索和筛选。
+        transfer(true,true,reply->session.createMaterials(instance.id,null,Long.MAX_VALUE,revision,reply));
+    }
+    void create(MaterialPreparation.Item item,long revision,long amount){
+        instance.poll();if(!canCreate()||amount<=0||item.missing<=0)return;operationKey.set(item.key);
+        transfer(true,true,reply->session.createMaterials(instance.id,item.key,amount,revision,reply));
+    }
     void withdraw(Materials.Row row){
         instance.poll();if(!canTransfer()||row.stored<=0)return;
         Materials.Page page=snapshot.get();
@@ -96,8 +109,9 @@ final class MaterialSupplyModel implements AutoCloseable {
         instance.poll();if(!canTransfer())return;operationKey.set(item.key);
         transfer(false,reply->session.withdrawMaterial(instance.id,item.key,amount,revision,reply));
     }
-    private void transfer(boolean fill,Consumer<Consumer<SingleplayerSession.Outcome<Materials.Result>>> action){
-        instance.operating.set(true);moving.set(true);filling.set(fill);problem.set("");result.set(null);
+    private void transfer(boolean fill,Consumer<Consumer<SingleplayerSession.Outcome<Materials.Result>>> action){transfer(fill,false,action);}
+    private void transfer(boolean fill,boolean create,Consumer<Consumer<SingleplayerSession.Outcome<Materials.Result>>> action){
+        instance.operating.set(true);moving.set(true);filling.set(fill);creating.set(create);problem.set("");result.set(null);
         Consumer<SingleplayerSession.Outcome<Materials.Result>> reply=outcome->port.post(()->{
             if(closed||!instance.current())return;
             instance.operating.set(false);moving.set(false);instance.poll();

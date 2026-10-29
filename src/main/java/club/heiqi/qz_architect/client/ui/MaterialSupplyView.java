@@ -18,15 +18,10 @@ final class MaterialSupplyView {
     private MaterialSupplyView(){}
     static SceneNode status(ScenePageContext page,PanelStyle ui,PanelText text,MaterialSupplyModel model){
         SceneNode status=PanelStyle.column().gap(2);
-        ui.text(status,()->model.moving.get()?text.text("supply_transferring"):model.loading.get()?text.text("supply_loading"):!model.available()?text.text("unavailable"):"",true);
+        ui.text(status,()->model.moving.get()?text.text(model.creating.get()?"supply_creating":"supply_transferring"):model.loading.get()?text.text("supply_loading"):!model.available()?text.text("unavailable"):"",true);
         ui.text(status,()->model.locked()?text.text("supply_locked"):"",true);
         ui.text(status,model.problem,false);
-        ui.text(status,()->{
-            Materials.Result result=model.result.get();
-            return result==null?"":text.text(model.filling.get()?"supply_filled":"supply_withdrawn",result.actualMoved,result.requested)
-                +(result.code==Materials.Code.STALE?" · "+text.text("supply_changed"):"")
-                +(result.message.isEmpty()?"":" · "+result.message);
-        },false);
+        ui.text(status,()->feedback(text,model),false);
         ui.text(status,()->{Materials.Page data=model.snapshot.get();return data==null?"":data.message;},true);
         ui.text(status,()->{Materials.Page data=model.snapshot.get();return data==null?"":data.persistenceProblem;},false);
         SceneNode feedback=SceneScrollArea.create(page,status).node().bind(NodeBinding.value(()->{
@@ -36,6 +31,12 @@ final class MaterialSupplyView {
         },SceneNode::visible));
         feedback.bind(NodeBinding.value(()->PanelStyle.shortViewport(page)?PanelStyle.em(page)*3/2:PanelStyle.em(page)*4,(node,height)->node.size(Size.fill(1),Size.fixed(height))));
         return feedback;
+    }
+    static String feedback(PanelText text,MaterialSupplyModel model){
+        Materials.Result result=model.result.get();
+        return result==null?"":text.text(model.creating.get()?"supply_created":model.filling.get()?"supply_filled":"supply_withdrawn",result.actualMoved,result.requested)
+            +(result.code==Materials.Code.STALE?" · "+text.text("supply_changed"):"")
+            +(result.message.isEmpty()?"":" · "+result.message);
     }
     static SceneNode inventory(ScenePageContext page,PanelStyle ui,PanelText text,MaterialSupplyModel model,InstancePort port){
         SceneNode container=PanelStyle.full(PanelStyle.column());ui.heading(container,"supply_inventory");
