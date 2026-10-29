@@ -43,7 +43,7 @@ public final class PreviewBackend {
         private final Map<PreviewPart.Key,Boolean> opaque=new java.util.HashMap<>();
         private final PreviewFaceOcclusion occlusion=new PreviewFaceOcclusion(opaque);
         private java.util.Iterator<Map.Entry<PreviewPart.Key,club.heiqi.qz_architect.core.content.ContentRecord>> halo;
-        private final Map<String,String> reasons=new LinkedHashMap<>();
+        private final Map<String,Problem> reasons=new LinkedHashMap<>();
         private int cursor,entityCursor;
         private PreviewSection section;
         private boolean ready;
@@ -77,7 +77,8 @@ public final class PreviewBackend {
         }
         public Mesh finish(){
             if(!ready)throw new IllegalStateException("局部外观尚未完成");
-            if(part.entityReason!=null)reasons.put("entity-limit",part.entityReason);
+            if(part.entityReason!=null)reasons.put(Problem.key("entity-limit","entity",part.entityReason),
+                new Problem("entity-limit","entity",part.entityReason,"part="+part.key));
             return new Mesh(faces,reasons,section,cells);
         }
         /** 遮挡解释限于与分区共面的第一层邻格；更外层资料供模型查询。 */
@@ -89,7 +90,8 @@ public final class PreviewBackend {
         }
         private void entity(PreviewPart.EntityMark entity){
             String key=entity.droppedItem?(entity.item==null?"item-unknown":"minecraft:item"):"entity-unknown";
-            reasons.put(key,club.heiqi.qz_architect.client.appearance.EntityAppearance.reason(entity));
+            String reason=club.heiqi.qz_architect.client.appearance.EntityAppearance.reason(entity);
+            reasons.putIfAbsent(Problem.key(key,"entity",reason),new Problem(key,"entity",reason,"entity="+entity.id));
             // 实体以带缺能力原因的小盒和方向条呈现。
             for(int side=0;side<12;side++){
                 double[] vertices=club.heiqi.qz_architect.client.appearance.EntityAppearance.face(entity,side);
@@ -101,6 +103,7 @@ public final class PreviewBackend {
             PreviewPart.Key key=new PreviewPart.Key(cell.x,cell.y,cell.z);
             PreviewPart.Cell target=orientation.cell(cell);
             String problem=orientation.target.appearanceProblems.get(new PreviewPart.Key(target.x,target.y,target.z));
+            String stage=part.appearanceProblems.containsKey(key)?"source":problem==null?"model":"transform";
             club.heiqi.qz_architect.client.appearance.AppearanceMesh model=null;
             if(problem==null)try{
                 model=appearance.compile(orientation.target,target,terrain);
@@ -111,7 +114,15 @@ public final class PreviewBackend {
                 problem="单格外观解释失败，详情见日志";
             }
             opaque.put(key,model==null||appearance.opaque(target.record));
-            if(model==null)reasons.put(cell.record.contract,problem==null?"尚无该内容状态的外观解释":problem);
+            if(model==null){
+                String identity=club.heiqi.qz_architect.client.appearance.VanillaBlockAppearance.identity(target.record);
+                if(identity==null)identity=target.record.contract;
+                String reason=problem==null?"尚无该内容状态的外观解释":problem;
+                String reportKey=Problem.key(identity,stage,reason);
+                if(!reasons.containsKey(reportKey))reasons.put(reportKey,new Problem(identity,stage,reason,
+                    "source="+key+" target="+target.x+","+target.y+","+target.z
+                    +" record="+target.record.value));
+            }
             return model;
         }
         private void cell(PreviewPart.Cell cell){
@@ -261,11 +272,20 @@ public final class PreviewBackend {
             }
         }
     }
+    /** 每种内容、阶段与原因保留一个样本；模型准备时生成，绘制热路径直接消费网格。 */
+    static final class Problem {
+        final String identity,stage,reason,details;
+        Problem(String identity,String stage,String reason,String details){
+            this.identity=identity;this.stage=stage;this.reason=reason;this.details=details;
+        }
+        static String key(String identity,String stage,String reason){return identity+"\n"+stage+"\n"+reason;}
+        @Override public String toString(){return identity+"："+reason;}
+    }
     public static final class Mesh {
-        final List<Face> faces;public final Map<String,String> reasons;
+        final List<Face> faces;final Map<String,Problem> reasons;
         final java.util.Set<PreviewPart.Key> cells;
         final PreviewSection section;
-        Mesh(List<Face> faces,Map<String,String> reasons,PreviewSection section,java.util.Set<PreviewPart.Key> cells){
+        Mesh(List<Face> faces,Map<String,Problem> reasons,PreviewSection section,java.util.Set<PreviewPart.Key> cells){
             this.faces=faces;this.reasons=Collections.unmodifiableMap(reasons);
             this.section=section;this.cells=Collections.unmodifiableSet(cells);
         }

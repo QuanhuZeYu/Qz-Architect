@@ -44,15 +44,18 @@ public final class AppearanceTransforms {
                 else data=replace(data,"Rot",SemanticValue.byteValue((byte)(next.propertyValues().get("heading_half_degrees").bits()/45)));
             }
         }
-        // 原版活板门由 metadata 提供完整静态外观，模组实体字段归独立模型解释。
-        if(malisis&&data!=null&&!"minecraft:trapdoor".equals(identity)){
+        if(malisis&&data!=null){
             NBTTagCompound fields=MalisisDoorsSnapshot.data(data);
             if(fields.hasKey("BlockID")&&fields.getInteger("BlockID")!=0)
                 return new Result(record,data,"复制方块的嵌套状态尚不能确定目标外观");
-            // 快照的关联来源限于已提取字段；包含嵌套姿态或多格链接的格位报告缺能力原因。
-            for(String name:new String[]{"multiBlock","mainBlockSet","copiedTileEntity","frame","topMaterial","bottomMaterial","block1","block2","block"}){
+            // DoorDescriptor 的整型 block 保存门自身 ID；BigDoor 的同名字段保存独立材质。
+            // 按内容族与类型解释身份，普通门与活板门共用此路径，避免同名字段再次截断静态模型。
+            if(fields.hasKey("block")&&(MalisisDoorsContracts.source(identity).family==MalisisDoorsContracts.Family.BIG_DOOR
+                ||!fields.hasKey("block",3)))
+                return new Result(record,data,"门体材质包含独立方块状态，目标外观需要材质变换能力");
+            for(String name:new String[]{"multiBlock","mainBlockSet","copiedTileEntity","frame","topMaterial","bottomMaterial","block1","block2"}){
                 if(fields.hasKey(name)&&(!"mainBlockSet".equals(name)||fields.getBoolean(name)))
-                    return new Result(record,data,"该外观包含嵌套姿态或多格链接，尚不能确定目标状态");
+                    return new Result(record,data,"该外观包含嵌套姿态或多格链接，尚不能确定目标状态："+name);
             }
         }
         // 未语义化身份与不可表达姿态沿用来源状态；目标视图变换位置，并按该状态重新生成模型。

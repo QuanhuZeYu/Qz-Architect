@@ -47,13 +47,14 @@ public final class VanillaBlockAppearance {
     }
     /** 客户端线程编译模型；模型对共享 Block bounds 的临时调整在 finally 中恢复。 */
     public AppearanceMesh compile(PreviewPart part,PreviewPart.Cell cell,boolean terrain){
-        String identity=cell.record.contract;
-        if(!ContentRecord.ENTRY.equals(cell.record.ref.partition)){
-            SemanticValue value=source(cell.record);if(value==null)return null;
-            identity=text(value,"identity");
-        }
-        Renderer renderer=registry.find(identity);
+        String identity=identity(cell.record);
+        Renderer renderer=identity==null?null:registry.find(identity);
         return renderer==null?null:renderer.compile(part,cell,terrain);
+    }
+    /** 外观分发与占位诊断共用来源身份，保留完整来源中的真实注册名。 */
+    public static String identity(ContentRecord record){
+        if(ContentRecord.ENTRY.equals(record.ref.partition))return record.contract;
+        SemanticValue value=source(record);return value==null?null:text(value,"identity");
     }
     AppearanceMesh vanilla(PreviewPart part,PreviewPart.Cell cell,boolean terrain){
         BlockAccess access=new BlockAccess(part,terrain);

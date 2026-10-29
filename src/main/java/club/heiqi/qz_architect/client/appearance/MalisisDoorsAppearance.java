@@ -27,6 +27,14 @@ public final class MalisisDoorsAppearance {
         Set<String> names = new LinkedHashSet<>();
         for (Definition definition : MalisisDoorsContracts.definitions()) { names.add(definition.identity); names.add(definition.contract); }
         for (String name : names) {
+            Definition declared = MalisisDoorsContracts.source(name);
+            if (declared == null) declared = MalisisDoorsContracts.contract(name);
+            // 静态外观归原版能力；模组仅为自己的语义合同接入同一模型，保留来源身份的既有注册。
+            if ("minecraft:trapdoor".equals(declared.identity)) {
+                if (!name.equals(declared.identity))
+                    registry.register(name, "malisisdoors:appearance", null, models::vanilla);
+                continue;
+            }
             VanillaBlockAppearance.Renderer previous = registry.find(name);
             registry.register(name, "malisisdoors:appearance", previous == null ? null : "qz:vanilla", (part, cell, terrain) -> {
                 BlockAccess.State state = AppearanceStates.resolve(cell.record);
@@ -34,9 +42,6 @@ public final class MalisisDoorsAppearance {
                 String identity = Block.blockRegistry.getNameForObject(state.block);
                 Definition definition = MalisisDoorsContracts.source(identity);
                 if (definition == null) return null;
-                // 原版活板门沿用 metadata 静态模型，完整来源与目标姿态视图共用该解释。
-                if ("minecraft:trapdoor".equals(identity))
-                    return models.vanilla(part, cell, terrain);
                 if (!state.block.getClass().getName().startsWith("net.malisis.doors."))
                     return previous == null ? null : previous.compile(part, cell, terrain);
                 return compile(models, definition.identity, state, part, cell, terrain);

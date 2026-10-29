@@ -99,10 +99,16 @@ final class PreviewPreparation {
                 PreviewBackend.Mesh mesh = ticket.builder.finish();
                 PreviewSession session = ticket.session; session.meshes.put(ticket.key, mesh);
                 session.status = "已准备 " + session.meshes.size() + " 个局部"; completed++;
-                if (!mesh.reasons.isEmpty() && !session.reportedReasons.containsAll(mesh.reasons.keySet())) {
-                    session.reportedReasons.addAll(mesh.reasons.keySet());
-                    ClientRuntime.tell("预览 " + session.id + " 占位：" + mesh.reasons);
+                java.util.List<PreviewBackend.Problem> fresh=new java.util.ArrayList<>();
+                for(java.util.Map.Entry<String,PreviewBackend.Problem> entry:mesh.reasons.entrySet()){
+                    if(!session.reportedReasons.add(entry.getKey()))continue;
+                    PreviewBackend.Problem problem=entry.getValue();fresh.add(problem);
+                    org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").info(
+                        "[preview-placeholder] session="+session.id+" instance="+session.instance
+                        +" basis="+java.util.Arrays.toString(session.transform.basis())+" stage="+problem.stage
+                        +" identity="+problem.identity+" "+problem.details+" reason="+problem.reason);
                 }
+                if(!fresh.isEmpty())ClientRuntime.tell("预览 "+session.id+" 占位："+fresh);
             } catch (RuntimeException error) {
                 org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").error(
                     "预览外观准备失败 session=" + ticket.session.id + " part=" + ticket.key, error);
