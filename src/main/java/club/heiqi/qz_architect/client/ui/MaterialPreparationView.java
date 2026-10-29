@@ -63,7 +63,7 @@ final class MaterialPreparationView {
             ()->model.selected.get()!=null&&key.equals(model.selected.get().key),SceneCommand.of(()->true,()->choose.accept(row.get())))
             .size(Size.fill(1),Size.natural());
         grid.track(key,"detail",open);
-        SceneTooltip.attach(page,open,()->SceneTooltip.Content.text(port.materialName(row.get().material)+"\n"+row.get().material.identity+"\n"+
+        SceneTooltip.attach(page,open,()->SceneTooltip.Content.text(port.materialTooltip(row.get().material)+"\n"+row.get().material.identity+"\n"+
             MaterialBackpackView.details(text,row.get().material.damage,row.get().material.dataBytes()>0,key)));
         SceneNode actions=ui.actions(card);
         SceneNode load=ui.retainedButton(actions,()->text.text(row.get().missing==0?"preparation_ready":"preparation_load"),PanelStyle.ActionStyle.PRIMARY,

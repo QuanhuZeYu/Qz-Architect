@@ -13,6 +13,7 @@ interface InstancePort {
     boolean current();
     boolean creative();
     String materialName(MaterialDemand.Row material);
+    default String materialTooltip(MaterialDemand.Row material){return materialName(material);}
     club.heiqi.uilib.ui.scene.image.ImageService images();
     club.heiqi.uilib.ui.scene.image.ImageSource materialImage(MaterialDemand.Row material);
     default SceneNode materialIcon(ScenePageContext page,ReadableSignal<MaterialDemand.Row> material){return MaterialItemView.create(page,this,material);}

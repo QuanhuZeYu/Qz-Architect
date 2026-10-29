@@ -49,9 +49,13 @@ public final class ScanJob implements JobScheduler.Job {
         public final Target target;public final String identity;public final SemanticValue state;public final boolean tileEntity;
         /** 同一 Source 内的原始观测凭证，用途限定为并发核对与诊断。 */
         public final int sourceToken;
-        public final List<Actual> members;public final boolean solidSupport;
+        public final List<Actual> members;public final boolean solidSupport,replaceable;
         /** state 为 null 表示正式解释缺失，现场变化仍由 sourceToken 标识。 */
         public Actual(Target target,String identity,SemanticValue state,int sourceToken,boolean tileEntity,boolean solidSupport,List<Actual> members){
+            this(target,identity,state,sourceToken,tileEntity,solidSupport,members,"minecraft:air".equals(identity)&&!tileEntity);
+        }
+        public Actual(Target target,String identity,SemanticValue state,int sourceToken,boolean tileEntity,boolean solidSupport,List<Actual> members,boolean replaceable){
+            this.replaceable=replaceable&&!tileEntity;
             this.target=target;this.identity=Objects.requireNonNull(identity);this.state=state;this.sourceToken=sourceToken;this.tileEntity=tileEntity;this.solidSupport=solidSupport;this.members=java.util.Collections.unmodifiableList(new ArrayList<>(members));
         }
         public long bytes(){long size=Math.addExact(target.semanticBytes,224L+identity.length()*2L);if(state!=null)size=Math.addExact(size,state.memoryBytes());for(Actual member:members)size=Math.addExact(size,member.bytes());return size;}

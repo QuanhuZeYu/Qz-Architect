@@ -33,7 +33,17 @@ public final class MaterialSummaryReader {
         if(path!=null)try(ScanLedger.Reader reader=new ScanLedger.Reader(path,boundary,publishedRows,cells,counts)){checkReader(reader,facts);ScanLedger.Row row;long ordinal=0;while((row=reader.next())!=null){checkActive(active);boolean done=progress!=null&&progress.done(ordinal++);if(!done&&row.result.material!=null&&(row.result.status==ScanJob.Status.NEEDED||row.result.status==ScanJob.Status.CONFLICT))select(selected,identities.apply(row.result.material),cursor,query);}}
         boolean more=selected.size()>Materials.MAX_ROWS;if(more)selected.pollLastEntry();Map<String,Long> needs=new LinkedHashMap<>();for(String key:selected.keySet())needs.put(key,0L);
         if(path!=null)try(ScanLedger.Reader reader=new ScanLedger.Reader(path,boundary,publishedRows,cells,counts)){checkReader(reader,facts);ScanLedger.Row row;long ordinal=0;while((row=reader.next())!=null){checkActive(active);boolean done=progress!=null&&progress.done(ordinal++);if(!done&&row.result.material!=null&&(row.result.status==ScanJob.Status.NEEDED||row.result.status==ScanJob.Status.CONFLICT)){String key=identities.apply(row.result.material).key;if(needs.containsKey(key))needs.put(key,Math.addExact(needs.get(key),row.result.material.count));}}}
-        List<Materials.Row> rows=new ArrayList<>();String next=cursor;for(MaterialContainer.Key item:selected.values()){MaterialContainer.Entry entry=stock.get(item.key);rows.add(new Materials.Row(item.key,item.identity,item.damage,item.tag()!=null,needs.get(item.key),entry==null?0:entry.count));next=item.key;}return new Summary(rows,more,next);
+        List<Materials.Row> rows=new ArrayList<>();String next=cursor;long bytes=0;
+        for(MaterialContainer.Key item:selected.values()){
+            MaterialContainer.Entry entry=stock.get(item.key);
+            Materials.Row row=new Materials.Row(item.key,item.identity,item.damage,item.tag(),needs.get(item.key),entry==null?0:entry.count);
+            if(bytes+row.memoryBytes()+Materials.pageBytes(item.key,"","")>Materials.MAX_PAGE_BYTES){
+                if(rows.isEmpty())throw new IOException("材料汇总单项完整资料超过工作集额度");
+                more=true;break;
+            }
+            rows.add(row);bytes+=row.memoryBytes();next=item.key;
+        }
+        return new Summary(rows,more,next);
     }
     /** 完整校验账本并累计冻结的背包候选需求；候选缺省值为零。 */
     public static Map<String,Long> needs(Path path,InstanceFacts facts,java.util.Set<String> wanted,Function<ScanJob.Material,MaterialContainer.Key> identities,BooleanSupplier active,club.heiqi.qz_architect.core.construction.RoundProgress.Snapshot progress,long boundary,long publishedRows,long cells,long[] counts)throws IOException{

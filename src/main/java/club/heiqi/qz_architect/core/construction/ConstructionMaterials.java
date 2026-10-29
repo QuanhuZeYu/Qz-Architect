@@ -6,7 +6,7 @@ import java.util.Objects;
 import java.util.function.Function;
 import club.heiqi.qz_architect.core.instance.MaterialContainer;
 
-/** 内部结算直接使用权威容器，玩家存取由容器锁管理；按平台明确用量结算，未知结果保留预扣并报告失败。 */
+/** 内部结算直接使用权威容器，玩家存取由容器锁管理；按平台明确用量结算，未知结果由作业保留预扣并单列。 */
 public final class ConstructionMaterials implements BuildJob.Materials {
     private final MaterialContainer container;private final Function<ScanJob.Material,MaterialContainer.Key> identities;
     public ConstructionMaterials(MaterialContainer container,Function<ScanJob.Material,MaterialContainer.Key> identities){this.container=Objects.requireNonNull(container);this.identities=Objects.requireNonNull(identities);}

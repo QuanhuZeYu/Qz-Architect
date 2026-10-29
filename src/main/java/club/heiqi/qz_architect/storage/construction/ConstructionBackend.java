@@ -8,6 +8,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
+import club.heiqi.qz_architect.core.content.RecordRef;
 import club.heiqi.qz_architect.core.construction.BuildJob;
 import club.heiqi.qz_architect.core.construction.ConstructionCapability;
 import club.heiqi.qz_architect.core.construction.ConstructionOrder;
@@ -20,7 +22,7 @@ import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 
 /** 后台按施工顺序直接准备正式主体，省去全图现场扫描、逐格磁盘索引与二次排序。
- * 不参与安装的附件和实体只发布缺口数量，保留原蓝图正文；现场只在宿主实际执行时读取。 */
+ * 主体之后按有界步骤分类附加资料，来源备份只提供凭据，独立内容才计入未完成；现场由宿主读取。 */
 public final class ConstructionBackend implements BuildJob.Backend {
     private static final int MAXIMUM_ROWS=4096;
     private final InstanceFacts facts;
@@ -28,27 +30,29 @@ public final class ConstructionBackend implements BuildJob.Backend {
     private final ContentRegistry<ScanJob.Capability> registry;
     private final ConstructionOrder order;
     private final long cellBytes;
+    private final Set<String> supportingAttachments;
     private BodyReader body;
     private Path card;
     private BasicFileAttributes version;
     private List<ScanJob.Target> candidates=Collections.emptyList();
     private int cursor;
-    private long ordinal,rows,unsupportedRows;
-    private boolean exhausted;
+    private long ordinal,rows,bodyRows;
+    private BodyReader.AttachmentScanCursor attachments;
+    private RecordRef attachment;
+    private boolean bodyDone,exhausted;
     private volatile boolean cancelled;
-    public ConstructionBackend(InstanceFacts facts,BlueprintLibrary library,ContentRegistry<ScanJob.Capability> registry,long cellBytes){
-        this.facts=facts;this.library=library;this.registry=registry;this.cellBytes=cellBytes;order=new ConstructionOrder(facts);
+    public ConstructionBackend(InstanceFacts facts,BlueprintLibrary library,ContentRegistry<ScanJob.Capability> registry,long cellBytes,Set<String> supportingAttachments){
+        this.facts=facts;this.library=library;this.registry=registry;this.cellBytes=cellBytes;this.supportingAttachments=Collections.unmodifiableSet(new java.util.HashSet<>(supportingAttachments));order=new ConstructionOrder(facts);
     }
     private void active(){if(cancelled)throw new java.util.concurrent.CancellationException("实例后台已停止");}
     @Override public void cancel(){cancelled=true;}
     @Override public long rows(){return rows;}
-    @Override public long unsupportedRows(){return unsupportedRows;}
     @Override public void open()throws IOException{
         active();card=library.file(facts.content.id);version=Files.readAttributes(card,BasicFileAttributes.class);
         body=PngCardReader.openBody(card,facts.content,()->{active();return true;},256);
         if(body.sizeX()!=facts.sizeX||body.sizeY()!=facts.sizeY||body.sizeZ()!=facts.sizeZ)throw new IOException("建造蓝图尺寸不匹配");
-        unsupportedRows=Math.addExact(body.attachmentCount(),body.entityCount());
-        rows=Math.addExact(Math.multiplyExact(Math.multiplyExact(facts.sizeX,facts.sizeY),facts.sizeZ),unsupportedRows);unchanged();
+        bodyRows=Math.multiplyExact(Math.multiplyExact(facts.sizeX,facts.sizeY),facts.sizeZ);
+        rows=Math.addExact(bodyRows,body.entityCount());attachments=body.scanAttachments();unchanged();
     }
     private void unchanged()throws IOException{
         active();BasicFileAttributes now=Files.readAttributes(card,BasicFileAttributes.class);
@@ -57,7 +61,7 @@ public final class ConstructionBackend implements BuildJob.Backend {
     private boolean candidates()throws IOException{
         if(cursor<candidates.size())return true;
         ConstructionOrder.Box box=order.nextOrdered(MAXIMUM_ROWS);
-        if(box==null){exhausted=true;return false;}
+        if(box==null){bodyDone=true;return false;}
         List<ScanJob.Target> next=new ArrayList<>();
         body.readCellRefs(box.low[0],box.low[1],box.low[2],box.high[0],box.high[1],box.high[2],(x,y,z,ref)->next.add(new ScanJob.Target(x,y,z,ref)));
         // 行中只有一个局部轴变化；页枚举沿局部正向，镜像后反转即为世界次轴正向。
@@ -67,6 +71,7 @@ public final class ConstructionBackend implements BuildJob.Backend {
     }
     @Override public BuildJob.Segment next(long available,long workNanos)throws IOException{
         unchanged();long deadline=System.nanoTime()+workNanos,bytes=0,minimum=512;
+        if(bodyDone)return supplementary(available,deadline);
         List<BuildJob.Work> selected=new ArrayList<>();
         while(selected.size()<MAXIMUM_ROWS){
             active();if(!candidates())break;
@@ -79,8 +84,23 @@ public final class ConstructionBackend implements BuildJob.Backend {
             bytes=Math.addExact(bytes,prepared.bytes);cursor++;
             if(System.nanoTime()>=deadline)break;
         }
-        if(exhausted&&ordinal!=rows-unsupportedRows)throw new IOException("生存建造格位没有覆盖完整蓝图");
-        unchanged();return new BuildJob.Segment(selected,bytes,minimum,exhausted);
+        if(bodyDone&&ordinal!=bodyRows)throw new IOException("生存建造格位没有覆盖完整蓝图");
+        unchanged();return new BuildJob.Segment(selected,bytes,minimum,false,rows,0,0);
+    }
+    private BuildJob.Segment supplementary(long available,long deadline)throws IOException{
+        long skipped=0,references=0,minimum=512;
+        do{
+            active();
+            if(attachment==null){
+                boolean done=attachments.advance(1,(x,y,z,id)->attachment=new RecordRef(ContentRecord.ANNEX,id));
+                if(attachment==null&&done){skipped=Math.addExact(skipped,body.entityCount());exhausted=true;break;}
+            }
+            minimum=body.recordMemoryBytes(attachment);if(minimum>available)break;
+            String contract=body.recordContract(attachment);attachment=null;
+            if(supportingAttachments.contains(contract))references=Math.incrementExact(references);
+            else{rows=Math.incrementExact(rows);skipped=Math.incrementExact(skipped);}
+        }while(System.nanoTime()<deadline);
+        unchanged();return new BuildJob.Segment(Collections.emptyList(),0,minimum,exhausted,rows,skipped,references);
     }
     @Override public void close()throws IOException{
         candidates=Collections.emptyList();cursor=0;if(body!=null)try{body.close();}finally{body=null;}

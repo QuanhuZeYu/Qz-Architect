@@ -28,11 +28,11 @@ final class MaterialBackpackView {
             boolean[] occupied=new boolean[images.length];
             for(Materials.Source item:values){
                 occupied[item.slot]=true;
-                String itemName=port.materialName(new MaterialDemand.Row(item.identity,item.damage,1));
-                if(itemName.equals(item.identity)&&!item.name.isEmpty())itemName=item.name;
-                next.add(new MinecraftInventory.Slot<>(item.slot,item,images[item.slot].update(port,item.identity,item.damage),item.available,
+                MaterialDemand.Row material=item.material();String problem=item.displayProblem();
+                String itemName=MaterialItemView.name(port,material,problem);
+                next.add(new MinecraftInventory.Slot<>(item.slot,item,images[item.slot].update(port,material,problem),item.available,
                     text.text("supply_source_card",item.slot+1,itemName,item.available),
-                    item.identity+"\n"+details(text,item.damage,item.hasTag,item.key)+(item.key.equals(snapshot.selected)?"\n"+text.text("preparation_match"):""),
+                    MaterialItemView.tooltip(port,material,problem)+"\n"+item.identity+"\n"+details(text,item.damage,item.hasTag,item.key)+(item.key.equals(snapshot.selected)?"\n"+text.text("preparation_match"):""),
                     (item.key.equals(snapshot.selected)?"✓":"")+(item.hasTag?"*":"")));
             }
             for(int i=0;i<images.length;i++)if(!occupied[i])images[i].clear();

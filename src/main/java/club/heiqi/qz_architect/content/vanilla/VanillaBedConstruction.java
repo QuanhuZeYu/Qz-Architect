@@ -37,8 +37,8 @@ final class VanillaBedConstruction implements ConstructionCapability {
         List<Placement> placements=placements(actual);if(placements.size()!=2)return Result.of(Status.UNSUPPORTED,"床需要可表达且未占用的完整床头床尾组合");
         boolean satisfied=true,conflict=false;
         for(Placement member:placements){ScanJob.Actual before=member.expected;boolean same=before.identity.equals(member.identity)&&member.state.equals(before.state)&&!before.tileEntity;
-            // 生存建造按完整床组裁决：整组匹配记为满足，整组空气方可安装，其余保留现场。
-            satisfied&=same;if(!before.solidSupport||(type==InstanceFacts.Type.SURVIVAL||!same)&&(!before.identity.equals("minecraft:air")||before.tileEntity))conflict=true;}
+            // 生存建造按完整床组裁决，整组均可放置时安装；可替换事实由宿主提供。
+            satisfied&=same;if(!before.solidSupport||(type==InstanceFacts.Type.SURVIVAL?!before.replaceable:!same&&(!before.identity.equals("minecraft:air")||before.tileEntity)))conflict=true;}
         if(satisfied)return Result.of(Status.SATISFIED,"");
         boolean canonical=VanillaContracts.FOOT.equals(VanillaBlockState.text(target,"role"));
         Material demand=type==InstanceFacts.Type.SURVIVAL&&(planning||canonical)?material:null;

@@ -1,12 +1,17 @@
 package club.heiqi.qz_architect.client.ui;
 
+import java.io.IOException;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.UUID;
+import club.heiqi.qz_architect.core.instance.Materials;
+import club.heiqi.qz_architect.platform.forge.instance.ForgeStoredItems;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.uilib.host.client.image.MinecraftImageServices;
 import club.heiqi.uilib.host.client.image.MinecraftItemSource;
 import club.heiqi.uilib.ui.scene.image.ImageSource;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
-import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import club.heiqi.qz_architect.client.ClientRuntime;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession;
@@ -67,6 +72,8 @@ final class InstancePage {
         private final EntityPlayer player;
         private final int dimension;
         private final HorizontalFacing forward;
+        private final Map<String,MaterialDisplay> materials=new LinkedHashMap<>(16,.75f,true);
+        private long materialBytes;
         GamePort(ClientRuntime client){
             this.client=client;Minecraft mc=Minecraft.getMinecraft();world=mc.theWorld;player=mc.thePlayer;
             dimension=player.dimension;session=client.session();forward=HorizontalFacing.fromYaw(player.rotationYaw);
@@ -80,19 +87,56 @@ final class InstancePage {
         @Override public boolean creative(){return player.capabilities.isCreativeMode;}
         @Override public void post(Runnable action){client.post(action);}
         @Override public String materialName(MaterialDemand.Row material){
-            ToolText.track();ItemStack stack=materialStack(material);
-            return stack==null?material.identity:stack.getDisplayName();
+            ToolText.track();MaterialDisplay display=materialDisplay(material);
+            if(display.stack==null)return MaterialItemView.fallbackName(material,display.problem);
+            try{return display.stack.getDisplayName();}
+            catch(RuntimeException failure){return MaterialItemView.fallbackName(material,displayFailure(material,"物品名称读取失败",failure));}
         }
-        private ItemStack materialStack(MaterialDemand.Row material){
-            Object item=Item.itemRegistry.getObject(material.identity);
-            return item instanceof Item&&material.identity.equals(Item.itemRegistry.getNameForObject(item))
-                ?new ItemStack((Item)item,1,material.damage):null;
+        @Override public String materialTooltip(MaterialDemand.Row material){
+            ToolText.track();MaterialDisplay display=materialDisplay(material);
+            if(display.stack==null)return MaterialItemView.fallbackName(material,display.problem);
+            try {
+                Minecraft mc=Minecraft.getMinecraft();StringBuilder text=new StringBuilder();
+                for(Object line:display.stack.getTooltip(player,mc.gameSettings.advancedItemTooltips)){
+                    if(text.length()>0)text.append('\n');
+                    // 卡片与背包组件接收纯文字；图标原生格式仍由 UILib 图片服务维护。
+                    text.append(net.minecraft.util.StringUtils.stripControlCodes(String.valueOf(line)));
+                }
+                return text.toString();
+            } catch(RuntimeException failure){return MaterialItemView.fallbackName(material,displayFailure(material,"物品提示读取失败",failure));}
+        }
+        /** 只缓存精确物品，不缓存语言文字；工作集有界，数量与语言更新复用宿主栈。 */
+        private MaterialDisplay materialDisplay(MaterialDemand.Row material){
+            String key=material.key();MaterialDisplay existing=materials.get(key);
+            if(existing!=null&&(existing.material==material||existing.material.compareItem(material)==0)){existing.material=material;return existing;}
+            if(existing!=null){materials.remove(key);materialBytes-=existing.material.memoryBytes();}
+            MaterialDisplay display;
+            try {
+                ItemStack stack=ForgeStoredItems.restore(material);
+                display=new MaterialDisplay(material,stack,new MinecraftItemSource(stack),"");
+            } catch(IOException|RuntimeException failure){
+                String problem=displayFailure(material,"物品资料恢复失败",failure);
+                display=new MaterialDisplay(material,null,MaterialItemView.unavailable(material,problem),problem);
+            }
+            Iterator<MaterialDisplay> oldest=materials.values().iterator();
+            int limit=MaterialDemand.MAX_ROWS+Materials.MAX_ROWS+Materials.MAX_SOURCES+1;
+            long byteLimit=MaterialDemand.MAX_PAGE_BYTES+Materials.MAX_PAGE_BYTES+MaterialDemand.MAX_DATA_BYTES;
+            while(oldest.hasNext()&&(materials.size()>=limit||materialBytes+material.memoryBytes()>byteLimit)){
+                MaterialDisplay removed=oldest.next();materialBytes-=removed.material.memoryBytes();oldest.remove();
+            }
+            materials.put(key,display);materialBytes+=material.memoryBytes();return display;
+        }
+        private String displayFailure(MaterialDemand.Row material,String stage,Exception failure){
+            org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").error(
+                stage+" identity="+material.identity+" damage="+material.damage+" key="+material.key(),failure);
+            return stage+"："+failure.getClass().getSimpleName()+(failure.getMessage()==null?"":"："+failure.getMessage());
+        }
+        private static final class MaterialDisplay {
+            MaterialDemand.Row material;final ItemStack stack;final ImageSource image;final String problem;
+            MaterialDisplay(MaterialDemand.Row material,ItemStack stack,ImageSource image,String problem){this.material=material;this.stack=stack;this.image=image;this.problem=problem;}
         }
         @Override public club.heiqi.uilib.ui.scene.image.ImageService images(){return MinecraftImageServices.shared().images();}
-        @Override public ImageSource materialImage(MaterialDemand.Row material){
-            ItemStack stack=materialStack(material);
-            return stack==null?ImageSource.parse("item:"+material.identity,null):new MinecraftItemSource(stack);
-        }
+        @Override public ImageSource materialImage(MaterialDemand.Row material){return materialDisplay(material).image;}
         @Override public HorizontalFacing forward(){return forward;}
         @Override public boolean canGrab(){return current()&&client.toolController().canGrab();}
         @Override public void grab(UUID instance,java.util.function.BooleanSupplier active,java.util.function.Consumer<String> failure){

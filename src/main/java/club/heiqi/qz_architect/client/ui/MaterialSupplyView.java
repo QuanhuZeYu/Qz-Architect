@@ -52,11 +52,12 @@ final class MaterialSupplyView {
     }
     private static SceneNode stored(ScenePageContext page,PanelStyle ui,PanelText text,MaterialSupplyModel model,InstancePort port,ReadableSignal<Materials.Row> row,MaterialGridView<Materials.Row,String> grid){
         Owner owner=page.scope().child();
-        ReadableSignal<MaterialDemand.Row> display=page.domain().computed(owner,()->display(row.get().identity,row.get().damage));
-        ReadableSignal<String> name=page.domain().computed(owner,()->port.materialName(display.get()));
+        ReadableSignal<MaterialDemand.Row> display=page.domain().computed(owner,()->row.get().material());
+        ReadableSignal<String> name=page.domain().computed(owner,()->MaterialItemView.name(port,display.get(),row.get().displayProblem()));
         SceneNode holder=PanelStyle.column().own(owner),card=ui.card(holder);card.padding(0);
         SceneNode content=PanelStyle.column();
-        content.add(icon(page,port,display));
+        content.add(MaterialItemView.create(page,port,display,()->row.get().displayProblem())
+            .bind(NodeBinding.value(()->PanelStyle.em(page)*2,(node,size)->node.size(Size.fixed(size),Size.fixed(size)))));
         SceneNode names=PanelStyle.column().clip(true);content.add(names);ui.ellipsis(names,name,false).size(Size.fill(1),Size.natural());
         ui.ellipsis(names,()->details(text,row.get().damage,row.get().hasTag,row.get().key),true).size(Size.fill(1),Size.natural());
         SceneNode amount=PanelStyle.column();content.add(amount);
@@ -65,7 +66,7 @@ final class MaterialSupplyView {
         SceneNode action=ui.retainedAction(card,()->text.text("supply_stored_card",name.get(),row.get().stored),content,()->row.get().stored>0,
             SceneCommand.of(()->model.canTransfer()&&row.get().stored>0,()->model.withdraw(row.get()))).size(Size.fill(1),Size.natural());
         grid.track(row.get().key,"detail",action);
-        SceneTooltip.attach(page,action,()->SceneTooltip.Content.text(name.get()+"\n"+row.get().identity+"\n"
+        SceneTooltip.attach(page,action,()->SceneTooltip.Content.text(MaterialItemView.tooltip(port,display.get(),row.get().displayProblem())+"\n"+row.get().identity+"\n"
             +details(text,row.get().damage,row.get().hasTag,row.get().key)));
         return holder;
     }
@@ -77,11 +78,6 @@ final class MaterialSupplyView {
         container.add(SceneScrollArea.create(page,body,new SceneScrollArea.Options().axes(SceneScrollArea.Axes.BOTH)).node());
         return container;
     }
-    private static SceneNode icon(ScenePageContext page,InstancePort port,ReadableSignal<MaterialDemand.Row> display){
-        return port.materialIcon(page,display).bind(NodeBinding.value(()->PanelStyle.em(page)*2,(node,size)->node.size(Size.fixed(size),Size.fixed(size))));
-    }
-    // 页面以注册身份生成轻量名称与基础图标；完整 NBT 与转移标签的精确比较归服务端。
-    private static MaterialDemand.Row display(String identity,int damage){return new MaterialDemand.Row(identity,damage,1);}
     private static String details(PanelText text,int damage,boolean hasTag,String key){
         return MaterialBackpackView.details(text,damage,hasTag,key);
     }

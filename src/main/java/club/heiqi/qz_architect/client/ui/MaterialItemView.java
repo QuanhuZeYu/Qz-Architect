@@ -19,27 +19,35 @@ final class MaterialItemView {
 
     /** 每个可见位置最多保留一个来源，随所属节点释放；调用发生在绑定更新阶段。 */
     static final class Image {
-        private String identity;
-        private int damage;
+        private MaterialDemand.Row material;
+        private String problem;
         private ImageSource source;
-        ImageSource update(InstancePort port,String identity,int damage){
-            if(source==null||!Objects.equals(this.identity,identity)||this.damage!=damage){
-                source=port.materialImage(new MaterialDemand.Row(identity,damage,1));
-                this.identity=identity;this.damage=damage;
+        ImageSource update(InstancePort port,MaterialDemand.Row material){return update(port,material,"");}
+        ImageSource update(InstancePort port,MaterialDemand.Row material,String problem){
+            if(source==null||!Objects.equals(this.problem,problem)||this.material!=material&&this.material.compareItem(material)!=0){
+                source=problem.isEmpty()?port.materialImage(material):unavailable(material,problem);
             }
-            return source;
+            this.material=material;this.problem=problem;return source;
         }
-        void clear(){identity=null;source=null;}
+        void clear(){material=null;problem=null;source=null;}
+    }
+    static String fallbackName(MaterialDemand.Row material,String reason){return material.identity+"（"+reason+"）";}
+    static String name(InstancePort port,MaterialDemand.Row material,String problem){return problem.isEmpty()?port.materialName(material):fallbackName(material,problem);}
+    static String tooltip(InstancePort port,MaterialDemand.Row material,String problem){return problem.isEmpty()?port.materialTooltip(material):fallbackName(material,problem);}
+    static ImageSource unavailable(MaterialDemand.Row material,String reason){return new UnavailableImage(fallbackName(material,reason));}
+    private static final class UnavailableImage extends ImageSource {
+        UnavailableImage(String reason){super(Kind.INVALID,reason,null,null);}
     }
 
-    static SceneNode create(ScenePageContext page,InstancePort port,ReadableSignal<MaterialDemand.Row> material){
+    static SceneNode create(ScenePageContext page,InstancePort port,ReadableSignal<MaterialDemand.Row> material){return create(page,port,material,()->"");}
+    static SceneNode create(ScenePageContext page,InstancePort port,ReadableSignal<MaterialDemand.Row> material,ReadableSignal<String> problem){
         Image image=new Image();
-        MaterialDemand.Row initial=material.get();
-        Signal<ImageSource> source=page.domain().signal(image.update(port,initial.identity,initial.damage));
+        Signal<ImageSource> source=page.domain().signal(image.update(port,material.get(),problem.get()));
         SceneNode icon=SceneImage.create(page,port.images(),source,
-            ()->ImageOptions.defaults().size(Size.fill(1),Size.fill(1)).tooltip(true).alt(port.materialName(material.get())));
+            ()->ImageOptions.defaults().size(Size.fill(1),Size.fill(1)).tooltip(true).alt(name(port,material.get(),problem.get())));
         // 物品视觉限于图标槽；祖先滚动裁剪与槽相交为空时，宿主不会再委托原版物品渲染。
-        return SceneLayouts.overlay().clip(true).add(icon).own(image::clear)
-            .bind(NodeBinding.value(material,(node,value)->source.set(image.update(port,value.identity,value.damage))));
+        SceneNode node=SceneLayouts.overlay().clip(true).add(icon).own(image::clear)
+            .bind(NodeBinding.value(()->image.update(port,material.get(),problem.get()),(target,value)->source.set(value)));
+        return node;
     }
 }

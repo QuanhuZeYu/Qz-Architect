@@ -136,6 +136,15 @@ public final class BodyReader implements ContentReader {
         BodyFrameHeader header=frameHeader(offset,length);
         return Math.addExact(1024L,Math.multiplyExact(header.rawLength,16L));
     }
+    /** 只读取记录身份供来源附件分类，避免为备份资料构造完整语义树；调用者先预留 recordMemoryBytes。 */
+    public String recordContract(RecordRef ref) throws IOException {
+        long id=ref.id;if(id<0||id>=recordCount)throw new IOException("悬空记录引用："+id);
+        DataInputStream index=input(recordIndex+id*BodyWriter.RECORD_INDEX_SIZE,BodyWriter.RECORD_INDEX_SIZE);
+        DataInputStream data=frame(index.readLong(),index.readInt());
+        if(!ref.equals(readRef(data)))throw new IOException("引用目标身份不匹配");
+        String contract=ValueCodec.readText(data);if(!contract.contains(":"))throw new IOException("契约缺少命名空间");
+        return contract;
+    }
     private ContentRecord record(long id) throws IOException {
         if (id < 0 || id >= recordCount) throw new IOException("悬空记录引用：" + id);
         ContentRecord found = cache.get(id); if (found != null) return found;

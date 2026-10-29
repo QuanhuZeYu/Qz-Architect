@@ -42,7 +42,7 @@ public final class ForgeConstructionFactory {
             +(facts.construction.reverse?"-":"+")+" chunkSlices="+facts.construction.chunkSlices;
         ConstructionMeasurement measurement=new ConstructionMeasurement(ArchitectDiagnostics::efficiencyEnabled,
             ArchitectDiagnostics::efficiencyRevision,message->ServerRuntime.LOG.info("[construction-efficiency] "+message),context);
-        return new BuildJob(facts,source,new ConstructionBackend(facts,library,VanillaConstruction.registry(materials,facts.transform),source.maximumCellBytes()),
+        return new BuildJob(facts,source,new ConstructionBackend(facts,library,VanillaConstruction.registry(materials,facts.transform),source.maximumCellBytes(),java.util.Collections.singleton("forge:creative_block_source")),
             stock,progress,worker,scheduler,budget,listener,measurement,ForgeJobDriver::budgetNanos);
     }
 }

@@ -31,17 +31,17 @@ public final class BuildJob implements JobScheduler.Job {
     }
     public static final class Segment {
         public final List<Work> rows;
-        public final long bytes,minimum;
+        public final long bytes,minimum,total,skipped,references;
         public final boolean exhausted;
-        public Segment(List<Work> rows,long bytes,long minimum,boolean exhausted){
+        public Segment(List<Work> rows,long bytes,long minimum,boolean exhausted,long total,long skipped,long references){
             this.rows=Collections.unmodifiableList(rows);this.bytes=bytes;this.minimum=minimum;this.exhausted=exhausted;
+            this.total=total;this.skipped=skipped;this.references=references;
         }
     }
     /** 单一后台拥有来源；资料发布后由宿主持有至批末，后台只准备后续资料。 */
     public interface Backend {
         void open()throws IOException;
         long rows();
-        long unsupportedRows();
         Segment next(long available,long workNanos)throws IOException;
         void cancel();
         void close()throws IOException;
@@ -52,7 +52,10 @@ public final class BuildJob implements JobScheduler.Job {
         void debit(ConstructionCapability.Action action);
         void settle(ConstructionCapability.Action action,ConstructionCapability.Outcome outcome);
     }
-    public interface Listener {void changed(BuildJob job);}
+    public interface Listener {
+        void changed(BuildJob job);
+        default void problem(BuildJob job,Work item,Throwable error){}
+    }
     private static final class Batch {
         long held,minimum=512;
         Segment segment;
@@ -74,13 +77,14 @@ public final class BuildJob implements JobScheduler.Job {
     private final CompletableFuture<Void> closed=new CompletableFuture<>();
     private RestoreWorkerLane.Ticket<Void> opening,cleanup;
     private Batch active,preparing;
-    private boolean opened,exhausted,buildOn,sourceClosed,dirty,missingMaterials,conflicting,unsupported;
-    private long usedMaterials,returnedMaterials,batches,prefetchBatches,hostWhileBackgroundSteps;
+    private boolean opened,exhausted,buildOn,sourceClosed,dirty;
+    private long processed,placedActions,satisfiedOnCheck,missing,conflicts,unsupported,problems,references;
+    private long usedMaterials,returnedMaterials,uncertainMaterials,batches,prefetchBatches,hostWhileBackgroundSteps;
     private volatile State state=State.RUNNING;
     private CloseReason closeReason=CloseReason.NONE;
     private volatile Throwable failure;
     private boolean detached;
-    private String reason="";
+    private String firstProblem="";
 
     public BuildJob(InstanceFacts facts,ConstructionCapability.Source source,Backend backend,Materials materials,
         RoundProgress progress,ExecutorService worker,JobScheduler scheduler,SnapshotBudget budget,Listener listener,
@@ -96,7 +100,16 @@ public final class BuildJob implements JobScheduler.Job {
     public State state(){return state;}
     public boolean settled(){return closed.isDone();}
     public Throwable failure(){return failure;}
-    public String reason(){return reason;}
+    public String reason(){
+        String summary="安装 "+placedActions+" 次，检查时已满足 "+satisfiedOnCheck+" 项；材料已用 "+usedMaterials+"，退回 "+returnedMaterials;
+        if(uncertainMaterials!=0)summary+="，待确认 "+uncertainMaterials;
+        if(missing+conflicts+unsupported+problems!=0)summary+="；跳过：缺料 "+missing+"，现场冲突 "+conflicts+"，未支持 "+unsupported+"，单项错误 "+problems;
+        return firstProblem.isEmpty()?summary:summary+"；首个问题："+firstProblem;
+    }
+    public long processed(){return processed;}
+    public String resultSummary(){return "processed="+processed+" total="+progress.snapshot().rows+" placedActions="+placedActions+" satisfiedOnCheck="+satisfiedOnCheck
+        +" missing="+missing+" conflicts="+conflicts+" unsupported="+unsupported+" problems="+problems+" references="+references
+        +" usedMaterials="+usedMaterials+" returnedMaterials="+returnedMaterials+" uncertainMaterials="+uncertainMaterials+" closeReason="+closeReason;}
     public CloseReason closeReason(){return closeReason;}
     public long usedMaterials(){return usedMaterials;}
     public long returnedMaterials(){return returnedMaterials;}
@@ -133,7 +146,7 @@ public final class BuildJob implements JobScheduler.Job {
                 if(opening==null){if(!budget.acquireSession(this))return JobStep.WAIT;opening=lane.submit(()->{backend.open();return null;},v->false,0,false,false);}
                 if(!opening.result.isDone())return JobStep.WAIT;
                 RestoreWorkerLane.Ticket<Void> ticket=opening;opening=null;receive(ticket);opened=true;
-                progress.published(backend.rows());if(backend.unsupportedRows()>0)blocked(ScanJob.Status.UNSUPPORTED,"附加资料与实体尚无安装能力");dirty=true;
+                progress.published(backend.rows());dirty=true;
             }
             if(System.nanoTime()>=deadline)return JobStep.CONTINUE;
             if(preparing!=null&&preparing.reading!=null&&preparing.reading.result.isDone()){
@@ -141,6 +154,8 @@ public final class BuildJob implements JobScheduler.Job {
                 Segment segment=receive(ticket);
                 if(segment.bytes<0||segment.bytes>preparing.held)throw new IOException("生存建造批次额度无效");
                 budget.release(preparing.held-segment.bytes);preparing.held=segment.bytes;preparing.minimum=Math.max(1,segment.minimum);
+                progress.published(segment.total);processed=Math.addExact(processed,segment.skipped);
+                unsupported=Math.addExact(unsupported,segment.skipped);references=Math.addExact(references,segment.references);dirty=true;
                 if(!segment.rows.isEmpty()){preparing.segment=segment;batches++;}
                 else if(segment.exhausted){exhausted=true;release(preparing);preparing=null;}
             }
@@ -153,7 +168,7 @@ public final class BuildJob implements JobScheduler.Job {
             if(active!=null){
                 if(preparing!=null&&preparing.reading!=null)hostWhileBackgroundSteps++;
                 if(!advanceConstruction(active.segment.rows.get(active.cursor)))return JobStep.WAIT;
-                active.cursor++;return JobStep.CONTINUE;
+                active.cursor++;processed=Math.incrementExact(processed);dirty=true;return JobStep.CONTINUE;
             }
             if(exhausted){
                 RoundProgress.Snapshot completion=progress.snapshot();closeReason=completion.completed==completion.rows?CloseReason.COMPLETED:CloseReason.PARTIAL;
@@ -174,35 +189,48 @@ public final class BuildJob implements JobScheduler.Job {
         batch.reading=lane.submit(()->backend.next(held,Math.max(1,readBudget.getAsLong())),v->false,1,false,false);
         if(active!=null)prefetchBatches++;
     }
-    /** 世界副作用与材料结算在同一次宿主机会完成；已满足项直接完成，冲突只保留本轮摘要。 */
-    private boolean advanceConstruction(Work item)throws IOException{
-        if(item.capability==null){blocked(ScanJob.Status.UNSUPPORTED,"主体契约或来源资料尚无建造解释能力");return true;}
-        if(!source.prepare(item.target))return false;
-        ScanJob.Actual current=source.read(item.target);
+    /** 每项独立核对与结算；现场和放置错误只结束该项，来源读取和核心不变量错误由作业负责。 */
+    private boolean advanceConstruction(Work item){
+        if(item.capability==null){blocked(ScanJob.Status.UNSUPPORTED,"主体契约尚无安装能力："+item.content.contract);return true;}
+        ScanJob.Actual current;
+        try{if(!source.prepare(item.target))return false;current=source.read(item.target);}
+        catch(IOException|RuntimeException error){problem(item,error);return true;}
         ConstructionCapability.Plan plan=item.capability.plan(item.content,current,facts.type,false);
-        if(plan.result.status==ScanJob.Status.SATISFIED){progress.complete(item.ordinal);dirty=true;return true;}
+        if(plan.result.status==ScanJob.Status.SATISFIED){progress.complete(item.ordinal);satisfiedOnCheck=Math.incrementExact(satisfiedOnCheck);return true;}
         if(plan.action==null){blocked(plan.result.status,plan.result.reason);return true;}
         if(!materials.available(plan.action)){blocked(ScanJob.Status.NEEDED,"材料不足，补料后可重新开始");return true;}
-        long started=measurement.stamp();boolean complete=false;
+        long debit=quantity(plan.action.materials),started=measurement.stamp();boolean complete=false;
         try{
-            materials.debit(plan.action);ConstructionCapability.Outcome outcome=source.execute(plan.action);
-            if(outcome.disposition==ConstructionCapability.Disposition.UNKNOWN)throw new IOException("世界建造结果不明（"+item.target.x+","+item.target.y+","+item.target.z+"）："+outcome.reason);
+            materials.debit(plan.action);uncertainMaterials=Math.addExact(uncertainMaterials,debit);ConstructionCapability.Outcome outcome;
+            try{outcome=source.execute(plan.action);}
+            catch(IOException|RuntimeException error){problem(item,error);return true;}
+            if(outcome.disposition==ConstructionCapability.Disposition.UNKNOWN){
+                problem(item,new IOException("安装结果待确认，保留现场与预扣材料："+outcome.reason));return true;
+            }
             materials.settle(plan.action,outcome);account(plan.action,outcome);
-            complete=outcome.completed;if(complete)progress.complete(item.ordinal);else blocked(ScanJob.Status.CONFLICT,outcome.reason);dirty=true;
+            complete=outcome.completed;if(complete){progress.complete(item.ordinal);placedActions=Math.incrementExact(placedActions);}
+            else blocked(ScanJob.Status.CONFLICT,outcome.reason);
         }finally{measurement.operation(started,0,complete,plan.action.placements.size());}
         return true;
     }
+    private static long quantity(Iterable<ScanJob.Material> items){long total=0;for(ScanJob.Material item:items)total=Math.addExact(total,item.count);return total;}
     private void account(ConstructionCapability.Action action,ConstructionCapability.Outcome outcome){
-        long debit=0,used=0;for(ScanJob.Material item:action.materials)debit=Math.addExact(debit,item.count);
-        for(ScanJob.Material item:outcome.used){used=Math.addExact(used,item.count);usedMaterials=Math.addExact(usedMaterials,item.count);}
-        returnedMaterials=Math.addExact(returnedMaterials,Math.subtractExact(debit,used));
-        for(ScanJob.Material item:outcome.returned)returnedMaterials=Math.addExact(returnedMaterials,item.count);
+        long debit=quantity(action.materials),used=quantity(outcome.used);
+        uncertainMaterials=Math.subtractExact(uncertainMaterials,debit);usedMaterials=Math.addExact(usedMaterials,used);
+        returnedMaterials=Math.addExact(returnedMaterials,Math.addExact(Math.subtractExact(debit,used),quantity(outcome.returned)));
     }
     private void blocked(ScanJob.Status status,String detail){
-        missingMaterials|=status==ScanJob.Status.NEEDED;conflicting|=status==ScanJob.Status.CONFLICT;unsupported|=status==ScanJob.Status.UNSUPPORTED;
-        String summary=(missingMaterials?"材料不足、":"")+(conflicting?"现场冲突、":"")+(unsupported?"内容未支持、":"");
-        String next="本轮未完成："+summary.substring(0,summary.length()-1)+(detail.isEmpty()?"":"（"+detail+"）");
-        if(!reason.equals(next)){reason=next;dirty=true;}
+        if(status==ScanJob.Status.NEEDED)missing=Math.incrementExact(missing);
+        else if(status==ScanJob.Status.CONFLICT)conflicts=Math.incrementExact(conflicts);
+        else if(status==ScanJob.Status.UNSUPPORTED)unsupported=Math.incrementExact(unsupported);
+        else throw new IllegalArgumentException("未完成项状态无效");
+        if(firstProblem.isEmpty())firstProblem=detail;
+    }
+    private void problem(Work item,Throwable error){
+        problems=Math.incrementExact(problems);
+        String detail="("+item.target.x+","+item.target.y+","+item.target.z+") "+item.content.contract+"："+error.getMessage();
+        if(firstProblem.isEmpty())firstProblem=detail;
+        listener.problem(this,item,error);
     }
     private void failed(Throwable error){
         recordFailure(error);state=State.STOPPING;buildOn=false;backend.cancel();dirty=true;scheduler.wake(this);
@@ -259,5 +287,5 @@ public final class BuildJob implements JobScheduler.Job {
         if(failure==null)closed.complete(null);else closed.completeExceptionally(failure);
     }
     private String diagnostics(){return "mode=SURVIVAL batches="+batches+" prefetchBatches="+prefetchBatches
-        +" hostWhileBackgroundSteps="+hostWhileBackgroundSteps+" usedMaterials="+usedMaterials+" returnedMaterials="+returnedMaterials+" closeReason="+closeReason;}
+        +" hostWhileBackgroundSteps="+hostWhileBackgroundSteps+" "+resultSummary();}
 }

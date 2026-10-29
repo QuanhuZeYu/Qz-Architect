@@ -29,17 +29,27 @@ final class InstanceMaterialService {
             catch(NumberFormatException error){throw new IllegalArgumentException("实例库存游标无效",error);}
             if(offset<0)throw new IllegalArgumentException("实例库存游标无效");
         }
-        List<Materials.Row> rows=new ArrayList<>();int visited=0;boolean more=false;
-        for(MaterialContainer.Entry entry:container.entries()){
-            if(visited++<offset)continue;
-            if(rows.size()==Materials.MAX_ROWS){more=true;break;}
-            rows.add(new Materials.Row(entry.item.key,entry.item.identity,entry.item.damage,entry.item.hasData(),0,entry.count));
-        }
+        // 背包是完整槽位快照；库存同时受行数与整页资料额度约束，避免一次回执复制无限工作集。
+        long bytes=Materials.pageBytes(Long.MAX_VALUE+":"+Integer.MAX_VALUE,"","");
         List<Materials.Source> sources=new ArrayList<>();
         for(int slot=0;slot<player.inventory.mainInventory.length;slot++){
             ItemStack stack=player.inventory.mainInventory[slot];MaterialContainer.Key key=ForgeStoredItems.key(stack);
             if(key==null)continue;
-            sources.add(new Materials.Source(slot,key.key,key.identity,key.damage,key.hasData(),key.identity,stack.stackSize));
+            Materials.Source source=new Materials.Source(slot,key.key,key.identity,key.damage,key.tag(),key.identity,stack.stackSize);
+            bytes+=source.memoryBytes();
+            if(bytes>Materials.MAX_PAGE_BYTES)throw new IOException("背包完整物品资料超过材料快照工作集额度");
+            sources.add(source);
+        }
+        List<Materials.Row> rows=new ArrayList<>();int visited=0;boolean more=false;
+        for(MaterialContainer.Entry entry:container.entries()){
+            if(visited++<offset)continue;
+            if(rows.size()==Materials.MAX_ROWS){more=true;break;}
+            Materials.Row row=new Materials.Row(entry.item.key,entry.item.identity,entry.item.damage,entry.item.tag(),0,entry.count);
+            if(bytes+row.memoryBytes()>Materials.MAX_PAGE_BYTES){
+                if(rows.isEmpty())throw new IOException("背包快照与首项库存完整资料合计超过材料页工作集额度");
+                more=true;break;
+            }
+            bytes+=row.memoryBytes();rows.add(row);
         }
         String next=more?container.revision()+":"+(offset+rows.size()):"";
         return new Materials.Page(facts.id,null,container.revision(),facts.revision,ScanResults.Availability.READY,false,more,!container.empty(),locked,next,"","",rows,sources);

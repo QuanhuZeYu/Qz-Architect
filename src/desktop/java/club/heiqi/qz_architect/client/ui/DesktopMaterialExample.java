@@ -28,7 +28,7 @@ final class DesktopMaterialExample {
         for(int slot=0;slot<backpack.length;slot++){
             MaterialDemand.Row base=requirements.get(slot%identities.length);
             MaterialDemand.Row item=new MaterialDemand.Row(base.identity,base.damage,1,slot==12?new byte[]{1}:null);
-            backpack[slot]=new Materials.Source(slot,item.key(),item.identity,item.damage,slot==12,item.identity,slot%3==0?16:64);
+            backpack[slot]=new Materials.Source(slot,item.key(),item.identity,item.damage,item.data(),item.identity,slot%3==0?16:64);
         }
     }
     MaterialDemand.Page demand(String query,String cursor){
@@ -60,7 +60,7 @@ final class DesktopMaterialExample {
         for(MaterialContainer.Entry entry:inventory.entries()){
             if(visited++<offset)continue;
             if(rows.size()==Materials.MAX_ROWS){more=true;break;}
-            rows.add(new Materials.Row(entry.item.key,entry.item.identity,entry.item.damage,entry.item.hasData(),0,entry.count));
+            rows.add(new Materials.Row(entry.item.key,entry.item.identity,entry.item.damage,entry.item.tag(),0,entry.count));
         }
         List<Materials.Source> sources=new ArrayList<>();for(Materials.Source source:backpack)if(source!=null)sources.add(source);
         return new Materials.Page(instance,null,inventory.revision(),factsRevision,ScanResults.Availability.READY,false,more,!inventory.empty(),locked,
@@ -69,7 +69,7 @@ final class DesktopMaterialExample {
     Materials.Result fill(int slot,String key,long revision){
         current(revision);Materials.Source source=backpack[slot];
         if(source==null||!source.key.equals(key))throw new IllegalArgumentException("背包物品已变化，请刷新");
-        inventory.add(new MaterialContainer.Key(source.key,source.identity,source.damage,source.hasTag?new byte[]{1}:null),source.available);
+        inventory.add(new MaterialContainer.Key(source.key,source.identity,source.damage,source.data()),source.available);
         backpack[slot]=null;return result(source.available,source.available);
     }
     Materials.Result replenish(String selected,long amount,long revision){
@@ -82,8 +82,8 @@ final class DesktopMaterialExample {
             for(int slot=0;slot<backpack.length&&need>0;slot++){
                 Materials.Source source=backpack[slot];if(source==null||!source.key.equals(row.key()))continue;
                 int transferred=(int)Math.min(need,source.available);
-                inventory.add(new MaterialContainer.Key(source.key,source.identity,source.damage,null),transferred);
-                backpack[slot]=transferred==source.available?null:new Materials.Source(slot,source.key,source.identity,source.damage,false,source.name,source.available-transferred);
+                inventory.add(new MaterialContainer.Key(source.key,source.identity,source.damage,source.data()),transferred);
+                backpack[slot]=transferred==source.available?null:new Materials.Source(slot,source.key,source.identity,source.damage,source.data(),source.name,source.available-transferred);
                 need-=transferred;moved+=transferred;
             }
         }
@@ -111,7 +111,7 @@ final class DesktopMaterialExample {
             Materials.Source source=backpack[slot];
             if((phase==0)!=(source!=null)||source!=null&&!source.key.equals(key))continue;
             int transferred=(int)Math.min(remaining,64-(source==null?0:source.available));if(transferred<=0)continue;
-            backpack[slot]=new Materials.Source(slot,key,entry.item.identity,entry.item.damage,entry.item.hasData(),entry.item.identity,
+            backpack[slot]=new Materials.Source(slot,key,entry.item.identity,entry.item.damage,entry.item.tag(),entry.item.identity,
                 (source==null?0:source.available)+transferred);remaining-=transferred;
         }
         long moved=requested-remaining;if(moved>0)inventory.remove(key,moved);return result(moved,requested);

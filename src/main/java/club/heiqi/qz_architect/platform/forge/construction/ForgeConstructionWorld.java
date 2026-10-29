@@ -49,17 +49,18 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         boolean needsSupport=target.content!=null&&target.content.contract.equals("minecraft:bed");
         boolean support=!needsSupport||p[1]>0&&world.getBlock(p[0],p[1]-1,p[2]).isSideSolid(world,p[0],p[1]-1,p[2],ForgeDirection.UP);
         int sourceToken=world.getBlockMetadata(p[0],p[1],p[2]);
-        return new Actual(target,name,ForgeVanillaStateCodec.decode(name,sourceToken),sourceToken,world.getTileEntity(p[0],p[1],p[2])!=null,support,Collections.emptyList());
+        boolean tileEntity=world.getTileEntity(p[0],p[1],p[2])!=null;
+        return new Actual(target,name,ForgeVanillaStateCodec.decode(name,sourceToken),sourceToken,tileEntity,support,Collections.emptyList(),!tileEntity&&(block.isAir(world,p[0],p[1],p[2])||block.isReplaceable(world,p[0],p[1],p[2])));
     }
     @Override public Actual read(Target target)throws IOException{
         requireHost();boolean temporary=false;int[] p=position(target);if(!chunks.holds(p[0],p[2]))temporary=true;
         for(Target member:target.members){int[] q=position(member);if(!chunks.holds(q[0],q[2]))temporary=true;}
         if(temporary)prepare(target);
         try{Actual current=at(target,p);List<Actual> members=new ArrayList<>();for(Target member:target.members)members.add(at(member,position(member)));
-            return new Actual(target,current.identity,current.state,current.sourceToken,current.tileEntity,current.solidSupport,members);
+            return new Actual(target,current.identity,current.state,current.sourceToken,current.tileEntity,current.solidSupport,members,current.replaceable);
         }finally{if(temporary)chunks.close();}
     }
-    private static boolean same(Actual a,Actual b){return a.identity.equals(b.identity)&&a.sourceToken==b.sourceToken&&a.tileEntity==b.tileEntity&&a.solidSupport==b.solidSupport;}
+    private static boolean same(Actual a,Actual b){return a.identity.equals(b.identity)&&a.sourceToken==b.sourceToken&&a.tileEntity==b.tileEntity&&a.solidSupport==b.solidSupport&&a.replaceable==b.replaceable;}
     private static boolean air(Actual value){return value.identity.equals("minecraft:air")&&!value.tileEntity;}
     private static boolean matches(Actual value,Placement target){return value.identity.equals(target.identity)&&target.state.equals(value.state)&&value.tileEntity==target.tileEntity;}
     private static Outcome unchanged(String reason){return new Outcome(Disposition.UNCHANGED,false,Collections.emptyList(),Collections.emptyList(),reason);}
@@ -72,7 +73,7 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         for(Placement member:action.placements){
             int[] p=position(member.target);for(int[] prior:positions)if(prior[0]==p[0]&&prior[1]==p[1]&&prior[2]==p[2])throw new IOException("安装组包含重复格位");positions.add(p);if(!chunks.holds(p[0],p[2]))throw new IOException("动作必需区块未持有占用");
             Actual before=at(member.target,p);if(!same(before,member.expected))return unchanged("现场已变化，未发起写入");
-            allSatisfied&=matches(before,member);allAir&=air(before);
+            allSatisfied&=matches(before,member);allAir&=before.replaceable;
             if(survival&&member.identity.equals("minecraft:air")&&!matches(before,member))return unchanged("生存建造保留目标空气格现场，未发起写入");
             Block target=(Block)Block.blockRegistry.getObject(member.identity);
             if(target==null||!member.identity.equals(Block.blockRegistry.getNameForObject(target)))throw new IOException("目标方块注册身份不可用："+member.identity);
@@ -93,13 +94,13 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             if(member.identity.equals("minecraft:bed")&&!before.solidSupport)return unchanged("床下方缺少支撑，未发起写入");
             blocks.add(target);
         }
-        // 平台统一校验扩展动作：生存安装以整组空气为前提，满足目标或包含既有方块时保留整组现场。
-        if(survival){if(allSatisfied)return unchanged("安装组已经满足，未发起写入");if(!allAir)return unchanged("生存安装组包含非空气格，保留整组现场");}
+        // 宿主的可替换判定包含高草等正常放置空间；旧箱体和不可替换方块仍由整组保留。
+        if(survival){if(allSatisfied)return unchanged("安装组已经满足，未发起写入");if(!allAir)return unchanged("生存安装组包含不可替换方块，保留整组现场");}
         boolean mutated=false,accepted=false;
         for(int i=0;i<action.placements.size();i++){
             Placement member=action.placements.get(i);int[] p=positions.get(i);Actual before=at(member.target,p);
-            // 前一个成员的宿主回调也可能改变后续格位；生存写入前再次确认空气与观测凭证。
-            if(survival&&(!air(before)||!same(before,member.expected)))return accepted||mutated?new Outcome(Disposition.UNKNOWN,false,Collections.emptyList(),Collections.emptyList(),"安装期间成员被改变，保留现场，已扣材料不退"):unchanged("写入前现场已变化，未发起写入");
+            // 前一个成员的宿主回调也可能改变后续格位；写入前再次核对可替换事实与观测凭证。
+            if(survival&&(!before.replaceable||!same(before,member.expected)))return accepted||mutated?new Outcome(Disposition.UNKNOWN,false,Collections.emptyList(),Collections.emptyList(),"安装期间成员被改变，保留现场，已扣材料不退"):unchanged("写入前现场已变化，未发起写入");
             if(matches(before,member))continue;
             // 创造配置保留当前 TE 与库存；组合安装完全部成员后统一通知，保护床的完整组成。
             boolean written;

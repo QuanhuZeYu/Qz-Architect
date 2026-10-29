@@ -11,7 +11,7 @@ import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
-/** 按正式状态判断主体满足性并生成动作；生存建造安装空气格，保留已有箱体。 */
+/** 按正式状态判断主体满足性并生成动作；生存建造安装宿主可替换格位，保留已有箱体。 */
 final class VanillaBlockConstruction implements ConstructionCapability {
     private final String identity;private final Material material;private final VanillaBlockState.Kind kind;private final SpatialTransform transform;
     VanillaBlockConstruction(String identity,Material material,VanillaBlockState.Kind kind,SpatialTransform transform){this.identity=identity;this.material=material;this.kind=kind;this.transform=transform;}
@@ -22,7 +22,7 @@ final class VanillaBlockConstruction implements ConstructionCapability {
         if(same&&state.equals(actual.state))return Result.of(Status.SATISFIED,"");
         boolean overwrite=type==InstanceFacts.Type.CREATIVE&&force;
         if(!overwrite&&identity.equals("minecraft:air"))return Result.of(Status.CONFLICT,"目标为空气，现场须由玩家清理");
-        if(!overwrite&&(!actual.identity.equals("minecraft:air")||actual.tileEntity))
+        if(!overwrite&&(type==InstanceFacts.Type.SURVIVAL?!actual.replaceable:!actual.identity.equals("minecraft:air")||actual.tileEntity))
             return new Result(Status.CONFLICT,type==InstanceFacts.Type.SURVIVAL?material:null,"现场主体冲突，未启用强制覆盖");
         if(type==InstanceFacts.Type.CREATIVE)return Result.of(Status.NEEDED,"");
         if(material==null)return Result.of(Status.UNSUPPORTED,"没有可确认的精确主体材料");
