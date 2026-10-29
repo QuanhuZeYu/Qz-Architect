@@ -1,6 +1,8 @@
 package club.heiqi.qz_architect.client.ui;
 
 import java.util.List;
+import java.util.Map;
+import club.heiqi.qz_architect.core.construction.ConstructionStatus;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -19,7 +21,7 @@ final class InstanceInteraction implements AutoCloseable {
     final HorizontalFacing forward;
     final PositionDraft position;
     final Signal<InstanceFacts> facts;
-    final Signal<SingleplayerSession.RestoreStatus> restore;
+    final Signal<ConstructionStatus> construction;
     final Signal<Boolean> ready,creative,operating,confirm,removeConfirm;
     final Signal<String> problem,notice;
     final Signal<Frame> transformFrame;
@@ -29,13 +31,13 @@ final class InstanceInteraction implements AutoCloseable {
     private final SingleplayerSession session;
     private final int dimension;
     private List<InstanceFacts> instanceSnapshot;
-    private List<SingleplayerSession.RestoreStatus> restoreSnapshot;
+    private Map<UUID,ConstructionStatus> constructionSnapshot;
     private boolean closed;
 
     InstanceInteraction(ScenePageContext page,InstancePort port,UUID id,PanelText text){
         this.port=port;this.text=text;this.id=id;forward=port.forward();
         dimension=port.dimension();session=port.session();
-        facts=page.domain().signal(null);restore=page.domain().signal(null);
+        facts=page.domain().signal(null);construction=page.domain().signal(null);
         ready=page.domain().signal(false);creative=page.domain().signal(false);operating=page.domain().signal(false);
         confirm=page.domain().signal(false);removeConfirm=page.domain().signal(false);
         problem=page.domain().signal("");notice=page.domain().signal("");availability=page.domain().signal("");
@@ -57,30 +59,22 @@ final class InstanceInteraction implements AutoCloseable {
             InstanceFacts previous=facts.get();
             if(previous==null?next!=null:next==null||previous.revision!=next.revision){facts.set(next);position.synchronize();cancelConfirm();}
         }
-        List<SingleplayerSession.RestoreStatus> statuses=session.restores();
-        if(restoreSnapshot!=statuses){
-            restoreSnapshot=statuses;SingleplayerSession.RestoreStatus next=null;
-            for(SingleplayerSession.RestoreStatus item:statuses)if(item.instance.equals(id)){next=item;break;}
-            if(!same(restore.get(),next)){restore.set(next);cancelConfirm();}
+        Map<UUID,ConstructionStatus> statuses=session.constructions();
+        if(constructionSnapshot!=statuses){
+            constructionSnapshot=statuses;ConstructionStatus next=statuses.get(id);
+            if(!Objects.equals(construction.get(),next)){construction.set(next);cancelConfirm();}
         }
         if(!canStart())confirm.set(false);
         if(!canRemove())removeConfirm.set(false);
     }
-    private static boolean same(SingleplayerSession.RestoreStatus a,SingleplayerSession.RestoreStatus b){
-        return a==b||a!=null&&b!=null&&a.instance.equals(b.instance)&&a.state.equals(b.state)&&Objects.equals(a.detail,b.detail)&&a.completed==b.completed&&a.total==b.total;
-    }
-    boolean running(){SingleplayerSession.RestoreStatus status=restore.get();return status!=null&&"RUNNING".equals(status.state);}
-    boolean stopping(){SingleplayerSession.RestoreStatus status=restore.get();return status!=null&&"STOPPING".equals(status.state);}
-    boolean constructionBusy(){
-        InstanceFacts item=facts.get();
-        return stopping()||item!=null&&item.constructionBusy();
-    }
+    boolean running(){ConstructionStatus status=construction.get();return status!=null&&status.canStop();}
+    boolean constructionBusy(){ConstructionStatus status=construction.get();return status!=null&&status.busy();}
     boolean actionable(){return current()&&ready.get()&&facts.get()!=null&&!operating.get();}
     boolean originalOrientation(){InstanceFacts item=facts.get();return item!=null&&item.transform.isTranslation();}
-    boolean canStart(){InstanceFacts item=facts.get();return actionable()&&!running()&&!constructionBusy()&&item.contentAvailable();}
-    boolean canStop(){return actionable()&&running();}
-    boolean canConfigure(){return actionable()&&!running()&&!constructionBusy()&&!confirming();}
-    boolean canRemove(){return actionable()&&!running()&&!constructionBusy();}
+    boolean canStart(){InstanceFacts item=facts.get();return actionable()&&!constructionBusy()&&item.contentAvailable();}
+    boolean canStop(){ConstructionStatus status=construction.get();return actionable()&&status!=null&&status.canStop();}
+    boolean canConfigure(){return actionable()&&!constructionBusy()&&!confirming();}
+    boolean canRemove(){return actionable()&&!constructionBusy();}
     boolean confirming(){return confirm.get()||removeConfirm.get();}
     boolean direction(Axis axis,boolean reverse){InstanceFacts item=facts.get();return item!=null&&item.construction.axis==axis&&item.construction.reverse==reverse;}
     String feedback(){

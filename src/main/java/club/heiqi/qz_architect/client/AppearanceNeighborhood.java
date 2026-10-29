@@ -5,6 +5,7 @@ import java.util.ArrayDeque;
 import java.util.Map;
 import club.heiqi.qz_architect.client.appearance.AppearanceSnapshots;
 import club.heiqi.qz_architect.core.content.ContentRecord;
+import club.heiqi.qz_architect.core.content.ContentRegistry;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.storage.ContentReader;
 
@@ -12,7 +13,7 @@ import club.heiqi.qz_architect.core.storage.ContentReader;
 final class AppearanceNeighborhood {
     private static final int MAX_EXTRA_CELLS = 4096;
     private AppearanceNeighborhood() { }
-    static void extend(ContentReader reader, Map<PreviewPart.Key, ContentRecord> cells,
+    static void extend(ContentRegistry<AppearanceSnapshots.Capability> snapshots, ContentReader reader, Map<PreviewPart.Key, ContentRecord> cells,
         Map<PreviewPart.Key, SemanticValue> data, Map<PreviewPart.Key, String> problems) throws IOException {
         ArrayDeque<PreviewPart.Key> queue = new ArrayDeque<>(data.keySet()); int[] reads = { 0 };
         while (!queue.isEmpty()) {
@@ -31,7 +32,7 @@ final class AppearanceNeighborhood {
                     ContentRecord local = ContentRecord.COMPOSITE.equals(content.ref.partition)
                         ? PreviewPlanner.resolve(reader, content, cx, cy, cz) : content;
                     try {
-                        SemanticValue visual = AppearanceSnapshots.snapshot(reader, cx, cy, cz, local);
+                        SemanticValue visual = AppearanceSnapshots.snapshot(snapshots, reader, cx, cy, cz, local);
                         if (visual != null) { data.put(key, visual); queue.add(key); }
                     } catch (IOException | RuntimeException error) {
                         problems.put(key, "来源外观依赖数据无法解码");

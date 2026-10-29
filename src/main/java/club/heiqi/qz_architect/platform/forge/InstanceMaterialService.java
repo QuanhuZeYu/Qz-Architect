@@ -13,7 +13,6 @@ import net.minecraft.item.ItemStack;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.instance.MaterialContainer;
 import club.heiqi.qz_architect.core.instance.Materials;
-import club.heiqi.qz_architect.core.instance.ScanResults;
 import club.heiqi.qz_architect.platform.forge.instance.ForgeStoredItems;
 
 /** 服务器宿主线程负责材料转移；玩家槽位与实例容器在同一机会更新，版本与精确键校验过期意图。 */
@@ -30,7 +29,7 @@ final class InstanceMaterialService {
             if(offset<0)throw new IllegalArgumentException("实例库存游标无效");
         }
         // 背包是完整槽位快照；库存同时受行数与整页资料额度约束，避免一次回执复制无限工作集。
-        long bytes=Materials.pageBytes(Long.MAX_VALUE+":"+Integer.MAX_VALUE,"","");
+        long bytes=Materials.pageBytes(Long.MAX_VALUE+":"+Integer.MAX_VALUE);
         List<Materials.Source> sources=new ArrayList<>();
         for(int slot=0;slot<player.inventory.mainInventory.length;slot++){
             ItemStack stack=player.inventory.mainInventory[slot];MaterialContainer.Key key=ForgeStoredItems.key(stack);
@@ -52,7 +51,7 @@ final class InstanceMaterialService {
             bytes+=row.memoryBytes();rows.add(row);
         }
         String next=more?container.revision()+":"+(offset+rows.size()):"";
-        return new Materials.Page(facts.id,null,container.revision(),facts.revision,ScanResults.Availability.READY,false,more,!container.empty(),locked,next,"","",rows,sources);
+        return new Materials.Page(facts.id,container.revision(),facts.revision,more,!container.empty(),locked,next,rows,sources);
     }
     long revision(InstanceFacts facts){return data.container(facts.id).revision();}
     List<MaterialPreparation.Item> preparation(InstanceFacts facts,EntityPlayerMP player,MaterialDemandService.PreparedPage prepared,MaterialPreparation.Filter filter)throws IOException {
@@ -158,11 +157,10 @@ final class InstanceMaterialService {
             for(MaterialContainer.Entry entry:additions.values())container.add(entry.item,entry.count);
             System.arraycopy(replacement,0,player.inventory.mainInventory,0,replacement.length);changed(player);
         }
-        String message=demand.unresolved>0?"已按确认需求补充，仍有 "+demand.unresolved+" 项内容尚未解算":"";
-        return new Materials.Result(facts.id,moved==requested?Materials.Code.OK:Materials.Code.PARTIAL,moved,requested,container.revision(),message);
+        return new Materials.Result(facts.id,moved==requested?Materials.Code.OK:Materials.Code.PARTIAL,moved,requested,container.revision(),demand.unresolved,false,"");
     }
     private void changed(EntityPlayerMP player){data.markDirty();player.inventory.markDirty();player.inventoryContainer.detectAndSendChanges();}
     private static Materials.Result result(InstanceFacts facts,MaterialContainer container,long moved,long requested){
-        return new Materials.Result(facts.id,moved==requested?Materials.Code.OK:Materials.Code.PARTIAL,moved,requested,container.revision(),"");
+        return new Materials.Result(facts.id,moved==requested?Materials.Code.OK:Materials.Code.PARTIAL,moved,requested,container.revision(),0,false,"");
     }
 }

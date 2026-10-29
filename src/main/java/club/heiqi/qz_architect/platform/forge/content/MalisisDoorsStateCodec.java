@@ -6,6 +6,8 @@ import java.util.Map;
 import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsContracts;
 import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsContracts.Definition;
 import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsContracts.Family;
+import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsState;
+import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 
@@ -42,6 +44,30 @@ public final class MalisisDoorsStateCodec {
         SemanticValue[] values=STATES.get(definition.family);
         for(int metadata=0;metadata<values.length;metadata++)if(state.equals(values[metadata]))return metadata;
         return -1;
+    }
+    /** 完整来源和语义入口共用目标编解码；未知嵌套身份交给既有原版空间能力。 */
+    public static int transformMetadata(String identity,int metadata,SpatialTransform transform) {
+        if(transform.isTranslation())return metadata;
+        Definition definition=MalisisDoorsContracts.source(identity);
+        if(definition==null)return ForgeVanillaStateCodec.transformSpatial(identity,metadata,transform);
+        return encode(definition.contract,MalisisDoorsState.transform(
+            definition.contract,decode(identity,metadata),transform));
+    }
+    public static int[] companionOffset(String identity,int metadata) {
+        Definition definition=MalisisDoorsContracts.source(identity);
+        return definition==null?null:MalisisDoorsState.companionOffset(
+            definition.contract,decode(identity,metadata));
+    }
+    /** 组成缺失、半部不符或任一成员不可编码时，由消费适配器整体保留来源。 */
+    public static int targetMetadata(String identity,int metadata,SpatialTransform transform,
+        String adjacentIdentity,int adjacentMetadata) {
+        if(transform.isTranslation())return metadata;
+        int target=transformMetadata(identity,metadata,transform);
+        if(target<0||companionOffset(identity,metadata)==null)return target;
+        if(!identity.equals(adjacentIdentity))return -1;
+        return MalisisDoorsState.matchesCompanion(
+            decode(identity,metadata),decode(adjacentIdentity,adjacentMetadata))
+            &&transformMetadata(adjacentIdentity,adjacentMetadata,transform)>=0?target:-1;
     }
     public static String identity(ContentRecord record) {
         if(record==null || !ContentRecord.ENTRY.equals(record.ref.partition))return null;

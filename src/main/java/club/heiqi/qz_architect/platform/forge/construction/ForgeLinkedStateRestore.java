@@ -1,9 +1,6 @@
 package club.heiqi.qz_architect.platform.forge.construction;
 
 import java.io.IOException;
-import club.heiqi.qz_architect.content.vanilla.VanillaBlockState;
-import club.heiqi.qz_architect.content.vanilla.VanillaSpatialContracts;
-import club.heiqi.qz_architect.content.vanilla.VanillaSpatialContracts.Kind;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.RecordRefs;
 import club.heiqi.qz_architect.core.content.SemanticValue;
@@ -14,23 +11,16 @@ import club.heiqi.qz_architect.storage.binary.BodyReader;
 /** 门、床、双高植物按实际捕获邻格校验组成；组成完整时共同变换，选区外或组成缺失时沿用来源状态。 */
 final class ForgeLinkedStateRestore {
     private ForgeLinkedStateRestore(){}
-    static boolean complete(BodyReader reader,long x,long y,long z,ForgeCreativeRestoreContent.Cell source,SpatialTransform transform,long workspaceLimit)throws IOException{
-        Kind kind=VanillaSpatialContracts.kind(source.identity);
-        if(kind!=Kind.DOOR&&kind!=Kind.BED&&kind!=Kind.PLANT)return true;
-        SemanticValue own=ForgeVanillaStateCodec.decodeSpatial(source.identity,source.metadata);if(own==null)return false;
-        String role=VanillaBlockState.text(own,"role");long nx=x,ny=y,nz=z;
-        if(kind==Kind.BED){
-            VanillaBlockState.Facing facing=VanillaBlockState.Facing.read(VanillaBlockState.text(own,"facing"));if(facing==null)return false;
-            boolean head="head".equals(role);nx+=head?-facing.x:facing.x;nz+=head?-facing.z:facing.z;
-        }else ny+="upper".equals(role)?-1:1;
-        if(nx<0||ny<0||nz<0||nx>=reader.sizeX()||ny>=reader.sizeY()||nz>=reader.sizeZ())return false;
-        ForgeCreativeRestoreContent.Cell adjacent=read(reader,nx,ny,nz,workspaceLimit);if(adjacent==null||!source.identity.equals(adjacent.identity))return false;
-        SemanticValue other=ForgeVanillaStateCodec.decodeSpatial(adjacent.identity,adjacent.metadata);
-        if(other==null||ForgeVanillaStateCodec.transformSpatial(adjacent.identity,adjacent.metadata,transform)<0)return false;
-        String otherRole=VanillaBlockState.text(other,"role");
-        if(kind==Kind.BED)return (("head".equals(role)&&"foot".equals(otherRole))||("foot".equals(role)&&"head".equals(otherRole)))
-            &&VanillaBlockState.text(own,"facing").equals(VanillaBlockState.text(other,"facing"));
-        return ("upper".equals(role)&&"lower".equals(otherRole))||("lower".equals(role)&&"upper".equals(otherRole));
+    static int targetMetadata(BodyReader reader,long x,long y,long z,ForgeCreativeRestoreContent.Cell source,SpatialTransform transform,long workspaceLimit)throws IOException{
+        int[] offset=ForgeVanillaStateCodec.companionOffset(source.identity,source.metadata);
+        ForgeCreativeRestoreContent.Cell adjacent=null;
+        if(offset!=null&&!transform.isTranslation()){
+            long nx=Math.addExact(x,offset[0]),ny=Math.addExact(y,offset[1]),nz=Math.addExact(z,offset[2]);
+            if(nx>=0&&ny>=0&&nz>=0&&nx<reader.sizeX()&&ny<reader.sizeY()&&nz<reader.sizeZ())
+                adjacent=read(reader,nx,ny,nz,workspaceLimit);
+        }
+        return ForgeVanillaStateCodec.targetSpatial(source.identity,source.metadata,transform,
+            adjacent==null?null:adjacent.identity,adjacent==null?-1:adjacent.metadata);
     }
     private static ForgeCreativeRestoreContent.Cell read(BodyReader reader,long x,long y,long z,long limit)throws IOException{
         final ForgeCreativeRestoreContent.Cell[] found={null};

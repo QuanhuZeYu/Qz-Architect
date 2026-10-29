@@ -7,6 +7,7 @@ import club.heiqi.qz_architect.core.instance.Materials;
 import java.util.UUID;
 import java.util.function.Consumer;
 import club.heiqi.qz_architect.core.construction.ConstructionConfig;
+import club.heiqi.qz_architect.core.construction.ConstructionStatus;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
@@ -36,7 +37,6 @@ final class DesktopInstanceExample implements InstancePort,SingleplayerSession.B
         BlueprintIdentity content=new BlueprintIdentity(UUID.fromString("25c4a152-4898-4ac8-817e-19795728ebcf"),new byte[32]);
         long sx=24,sy=16,sz=32;
         facts=new InstanceFacts(id,UUID.fromString("e606c4c9-4bf1-43ef-9468-326e925cd483"),content,0,sx,sy,sz,1,
-            InstanceFacts.Type.CREATIVE,InstanceFacts.Phase.FIXED,InstanceFacts.Scan.COMPLETE,
             SpatialTransform.identity(sx,sy,sz).move(128,64,-256),InstanceFacts.Display.TERRAIN,.75f,
             scenario==Scenario.MISSING?text.text("desktop_missing_detail"):null);
         publish();session.ready(true);
@@ -62,7 +62,7 @@ final class DesktopInstanceExample implements InstancePort,SingleplayerSession.B
         if(!facts.contentAvailable()){reply.accept(SingleplayerSession.Outcome.failed(facts.contentProblem));return;}
         reply.accept(SingleplayerSession.Outcome.ok(materials.preparation(query,filter,cursor,materialLocked())));
     }
-    private boolean materialLocked(){return !session.restores().isEmpty()&&"RUNNING".equals(session.restores().get(0).state);}
+    private boolean materialLocked(){return session.constructionBusy(id);}
     @Override public void materials(UUID instance,String cursor,Consumer<SingleplayerSession.Outcome<Materials.Page>> reply){
         require(instance);reply.accept(SingleplayerSession.Outcome.ok(materials.page(cursor,facts.revision,materialLocked())));
     }
@@ -91,31 +91,39 @@ final class DesktopInstanceExample implements InstancePort,SingleplayerSession.B
     void refreshLanguage(){
         if(scenario!=Scenario.MISSING||facts==null)return;
         // 本地样例错误随语言重发事实；游戏服务端错误仍保留原文。
-        facts=new InstanceFacts(facts.id,facts.owner,facts.content,facts.dimension,facts.sizeX,facts.sizeY,facts.sizeZ,Math.incrementExact(facts.revision),facts.type,facts.phase,facts.scan,facts.transform,facts.display,facts.opacity,text.text("desktop_missing_detail"),facts.construction,facts.buildOn,facts.buildStopping,facts.containerLocked,facts.round,facts.resultRevision,facts.discoveredRows,facts.completedRows,facts.buildProblem);publish();
+        facts=new InstanceFacts(facts.id,facts.owner,facts.content,facts.dimension,facts.sizeX,facts.sizeY,facts.sizeZ,Math.incrementExact(facts.revision),facts.transform,facts.display,facts.opacity,text.text("desktop_missing_detail"),facts.construction);publish();
     }
     private void publish(){session.publishInstances(facts==null?Collections.emptyList():Collections.singletonList(facts));}
     private void require(UUID instance){if(facts==null||!id.equals(instance))throw new IllegalArgumentException("桌面样例实例已移除");}
     @Override public void configureConstruction(UUID instance,ConstructionConfig config,Consumer<SingleplayerSession.Outcome<UUID>> reply){
-        require(instance);facts=facts.construction(config,false,false,false,null,0,0,0,"");publish();reply.accept(SingleplayerSession.Outcome.ok(id));
+        require(instance);if(materialLocked())throw new IllegalArgumentException(text.text("order_locked"));facts=facts.construction(config);publish();reply.accept(SingleplayerSession.Outcome.ok(id));
     }
     @Override public void transform(UUID instance,long expectedRevision,SpatialTransform transform,Consumer<SingleplayerSession.Outcome<UUID>> reply){
         require(instance);
         if(facts.revision!=expectedRevision){reply.accept(SingleplayerSession.Outcome.failed(text.text("transform_changed")));return;}
         if(InstanceMovementRules.locked(facts,session)){reply.accept(SingleplayerSession.Outcome.failed(text.text("position_locked")));return;}
         facts=facts.transform(transform);publish();
-        session.publishRestores(Collections.emptyList());reply.accept(SingleplayerSession.Outcome.ok(id));
+        session.removeConstruction(id,creative?ConstructionStatus.Mode.CREATIVE:ConstructionStatus.Mode.SURVIVAL);reply.accept(SingleplayerSession.Outcome.ok(id));
     }
     @Override public void remove(UUID instance,Consumer<SingleplayerSession.Outcome<UUID>> reply){
-        require(instance);facts=null;publish();session.publishRestores(Collections.emptyList());reply.accept(SingleplayerSession.Outcome.ok(id));
+        require(instance);if(materialLocked())throw new IllegalArgumentException(text.text("interaction_remove_stop_first"));facts=null;publish();session.removeConstruction(id,creative?ConstructionStatus.Mode.CREATIVE:ConstructionStatus.Mode.SURVIVAL);reply.accept(SingleplayerSession.Outcome.ok(id));
     }
     @Override public void restore(UUID instance,Consumer<SingleplayerSession.Outcome<UUID>> reply){
         require(instance);long total=Math.multiplyExact(Math.multiplyExact(facts.sizeX,facts.sizeY),facts.sizeZ);
-        session.publishRestores(Collections.singletonList(new SingleplayerSession.RestoreStatus(id,"RUNNING","",0,total)));
+        if(materialLocked())throw new IllegalArgumentException(text.text("order_locked"));
+        session.publishConstruction(new ConstructionStatus(id,creative?ConstructionStatus.Mode.CREATIVE:ConstructionStatus.Mode.SURVIVAL,
+            ConstructionStatus.State.RUNNING,creative?ConstructionStatus.Stage.BLOCKS:ConstructionStatus.Stage.BUILDING,0,total,
+            ConstructionStatus.Statistics.EMPTY,Collections.emptyList()));
         reply.accept(SingleplayerSession.Outcome.ok(id));
     }
     @Override public void stopRestore(UUID instance,Consumer<SingleplayerSession.Outcome<UUID>> reply){
-        require(instance);SingleplayerSession.RestoreStatus status=session.restores().get(0);
-        session.publishRestores(Collections.singletonList(new SingleplayerSession.RestoreStatus(id,"CANCELLED","",status.completed,status.total)));
+        require(instance);ConstructionStatus status=session.constructions().get(id);
+        if(status==null||!status.canStop())throw new IllegalArgumentException("桌面样例没有可停止的施工作业");
+        session.publishConstruction(new ConstructionStatus(id,status.mode,ConstructionStatus.State.STOPPING,ConstructionStatus.Stage.CLOSING,
+            status.completed,status.total,status.statistics,status.diagnostics));
+        // 保留一个宿主交接机会，让正式面板观察收尾占用后再接纳终态。
+        post(()->session.publishConstruction(new ConstructionStatus(id,status.mode,ConstructionStatus.State.CANCELLED,ConstructionStatus.Stage.FINISHED,
+            status.completed,status.total,status.statistics,status.diagnostics)));
         reply.accept(SingleplayerSession.Outcome.ok(id));
     }
     // 游戏与磁盘蓝图操作归正式宿主；桌面样例对这些动作抛出 UnsupportedOperationException。

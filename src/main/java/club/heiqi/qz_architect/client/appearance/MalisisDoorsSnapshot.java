@@ -1,6 +1,7 @@
 package club.heiqi.qz_architect.client.appearance;
 
 import java.io.IOException;
+import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsContracts;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.platform.forge.content.NbtSnapshot;
 import net.minecraft.nbt.NBTTagCompound;
@@ -61,6 +62,21 @@ final class MalisisDoorsSnapshot {
     private static void neighbor(java.util.List<SemanticValue> neighbors, int x, int y, int z) {
         if (x == 0 && y == 0 && z == 0) return;
         neighbors.add(SemanticValue.list(java.util.Arrays.asList(SemanticValue.longValue(x), SemanticValue.longValue(y), SemanticValue.longValue(z))));
+    }
+    /** 外观只持有白名单资料；嵌套材质与绝对链接的完整解释由复原适配器承担。 */
+    static String transformProblem(String identity,SemanticValue snapshot) {
+        if(snapshot==null)return null;
+        NBTTagCompound fields=data(snapshot);
+        if(fields.hasKey("BlockID")&&fields.getInteger("BlockID")!=0)
+            return "复制方块的嵌套状态尚不能确定目标外观";
+        // DoorDescriptor 的整型 block 保存门自身 ID；BigDoor 的同名字段保存独立材质。
+        if(fields.hasKey("block")&&(MalisisDoorsContracts.source(identity).family
+            ==MalisisDoorsContracts.Family.BIG_DOOR||!fields.hasKey("block",3)))
+            return "门体材质包含独立方块状态，目标外观需要材质变换能力";
+        for(String name:new String[]{"multiBlock","mainBlockSet","copiedTileEntity","frame","topMaterial","bottomMaterial","block1","block2"})
+            if(fields.hasKey(name)&&(!"mainBlockSet".equals(name)||fields.getBoolean(name)))
+                return "该外观包含嵌套姿态或多格链接，尚不能确定目标状态："+name;
+        return null;
     }
     static NBTTagCompound data(SemanticValue snapshot) {
         if (snapshot == null) return new NBTTagCompound();

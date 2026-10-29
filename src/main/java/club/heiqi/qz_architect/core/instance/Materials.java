@@ -7,7 +7,7 @@ import java.util.Objects;
 import java.util.UUID;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 
-/** need/missing 在 needKnown=true 时表达需求结论，stored 独立表达精确库存。 */
+/** 实例材料库存和转移结果；蓝图需求由 MaterialPreparation 独立表达。 */
 public final class Materials {
     public static final int MAX_ROWS=16,MAX_SOURCES=36;
     public static final int MAX_DATA_BYTES=MaterialDemand.MAX_DATA_BYTES;
@@ -45,28 +45,32 @@ public final class Materials {
         public String displayProblem(){return hasTag&&dataBytes()==0?"背包快照缺少完整物品资料":"";}
         public long memoryBytes(){return 96L+(key.length()+(long)name.length())*2L+material.memoryBytes();}
     }
-    public static long pageBytes(String cursor,String message,String persistenceProblem){
-        return 256L+(cursor.length()+(long)message.length()+persistenceProblem.length())*2L;
+    public static long pageBytes(String cursor){
+        return 256L+cursor.length()*2L;
     }
     public static final class Page {
-        public final UUID instance,artifact;public final long containerRevision,factsRevision;
-        public final ScanResults.Availability availability;public final boolean needKnown,more,hasItems,locked;
-        public final String nextCursor,message,persistenceProblem;public final List<Row> rows;public final List<Source> sources;
-        public Page(UUID instance,UUID artifact,long containerRevision,long factsRevision,ScanResults.Availability availability,boolean needKnown,boolean more,boolean hasItems,boolean locked,String nextCursor,String message,String persistenceProblem,List<Row> rows,List<Source> sources){
+        public final UUID instance;public final long containerRevision,factsRevision;
+        public final boolean more,hasItems,locked;
+        public final String nextCursor;public final List<Row> rows;public final List<Source> sources;
+        public Page(UUID instance,long containerRevision,long factsRevision,boolean more,boolean hasItems,boolean locked,String nextCursor,List<Row> rows,List<Source> sources){
             if(rows.size()>MAX_ROWS||sources.size()>MAX_SOURCES||containerRevision<0||factsRevision<=0)throw new IllegalArgumentException("材料页超限或版本无效");
-            long bytes=pageBytes(nextCursor,message,persistenceProblem);
+            long bytes=pageBytes(nextCursor);
             for(Row row:rows)bytes+=Objects.requireNonNull(row).memoryBytes();
             boolean[] occupied=new boolean[MAX_SOURCES];
             for(Source source:sources){
                 Objects.requireNonNull(source);if(occupied[source.slot])throw new IllegalArgumentException("背包槽位重复");occupied[source.slot]=true;bytes+=source.memoryBytes();
             }
             if(bytes>MAX_PAGE_BYTES)throw new IllegalArgumentException("材料页完整资料超过工作集额度");
-            this.instance=instance;this.artifact=artifact;this.containerRevision=containerRevision;this.factsRevision=factsRevision;this.availability=availability;this.needKnown=needKnown;this.more=more;this.hasItems=hasItems;this.locked=locked;this.nextCursor=nextCursor;this.message=message;this.persistenceProblem=persistenceProblem;this.rows=Collections.unmodifiableList(new ArrayList<>(rows));this.sources=Collections.unmodifiableList(new ArrayList<>(sources));
+            this.instance=instance;this.containerRevision=containerRevision;this.factsRevision=factsRevision;this.more=more;this.hasItems=hasItems;this.locked=locked;this.nextCursor=nextCursor;this.rows=Collections.unmodifiableList(new ArrayList<>(rows));this.sources=Collections.unmodifiableList(new ArrayList<>(sources));
         }
     }
     public enum Code { OK, PARTIAL, NOT_FOUND, FORBIDDEN, OCCUPIED, STALE, INVALID, UNKNOWN, NEEDS_FORCE, ACCEPTED }
     public static final class Result {
-        public final UUID instance;public final Code code;public final long actualMoved,requested,containerRevision;public final String message;
-        public Result(UUID instance,Code code,long actualMoved,long requested,long containerRevision,String message){this.instance=instance;this.code=code;this.actualMoved=actualMoved;this.requested=requested;this.containerRevision=containerRevision;this.message=message;}
+        public final UUID instance;public final Code code;public final long actualMoved,requested,containerRevision,unresolved;
+        public final boolean reconstructionUnavailable;public final String diagnostic;
+        public Result(UUID instance,Code code,long actualMoved,long requested,long containerRevision,long unresolved,boolean reconstructionUnavailable,String diagnostic){
+            this.instance=instance;this.code=code;this.actualMoved=actualMoved;this.requested=requested;this.containerRevision=containerRevision;
+            this.unresolved=unresolved;this.reconstructionUnavailable=reconstructionUnavailable;this.diagnostic=Objects.requireNonNull(diagnostic);
+        }
     }
 }

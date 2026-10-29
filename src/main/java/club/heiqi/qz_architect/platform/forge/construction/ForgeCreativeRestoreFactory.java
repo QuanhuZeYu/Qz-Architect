@@ -15,7 +15,7 @@ import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.job.JobScheduler;
 import club.heiqi.qz_architect.core.library.BlueprintLibrary;
 
-/** 调用方按当前玩家事实裁决权限；实例 type 表示放置时的模式。
+/** 调用方按当前玩家事实裁决权限；创造策略归本作业所有。
  * 服务器宿主线程创建作业，调用方负责加入 scheduler。 */
 public final class ForgeCreativeRestoreFactory {
     private ForgeCreativeRestoreFactory(){}
@@ -29,11 +29,11 @@ public final class ForgeCreativeRestoreFactory {
         ConstructionMeasurement measurement=new ConstructionMeasurement(ArchitectDiagnostics::efficiencyEnabled,
             ArchitectDiagnostics::efficiencyRevision,message->ServerRuntime.LOG.info("[construction-efficiency] "+message),context);
         if(ArchitectDiagnostics.debugEnabled())ServerRuntime.LOG.info("[construction-debug] start "+context);
-        final String[] previous={""};
-        return new CreativeRestoreJob(new ForgeCreativeRestoreBackend(facts,library,access),access,worker,scheduler,budget,changed->{
-            if(ArchitectDiagnostics.debugEnabled()&&!previous[0].equals(changed.detail()))
-                ServerRuntime.LOG.info("[construction-debug] "+context+" state="+changed.state()+" phase="+changed.detail());
-            previous[0]=changed.detail();listener.accept(changed);
+        final club.heiqi.qz_architect.core.construction.ConstructionStatus.Stage[] previous={null};
+        return new CreativeRestoreJob(facts.id,new ForgeCreativeRestoreBackend(facts,library,access),access,worker,scheduler,budget,changed->{
+            if(ArchitectDiagnostics.debugEnabled()&&previous[0]!=changed.status().stage)
+                ServerRuntime.LOG.info("[construction-debug] "+context+" state="+changed.state()+" phase="+changed.status().stage);
+            previous[0]=changed.status().stage;listener.accept(changed);
         },measurement,ForgeJobDriver::budgetNanos);
     }
 }

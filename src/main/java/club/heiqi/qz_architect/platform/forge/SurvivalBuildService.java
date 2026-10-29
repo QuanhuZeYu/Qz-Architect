@@ -1,8 +1,9 @@
 package club.heiqi.qz_architect.platform.forge;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -18,7 +19,7 @@ import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.job.JobScheduler;
 import club.heiqi.qz_architect.core.library.BlueprintLibrary;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession;
-import club.heiqi.qz_architect.core.tool.SingleplayerSession.RestoreStatus;
+import club.heiqi.qz_architect.core.construction.ConstructionStatus;
 import club.heiqi.qz_architect.platform.forge.construction.ForgeConstructionFactory;
 
 /** 服务端拥有生存作业；宿主结算世界与材料，后台解释内容并整理执行顺序。 */
@@ -27,27 +28,24 @@ final class SurvivalBuildService {
     private final ExecutorService worker;private final JobScheduler scheduler;private final SnapshotBudget budget;
     private final InstanceMaterialData data;
     private final Map<UUID,BuildJob> jobs=new LinkedHashMap<>();
-    private List<RestoreStatus> snapshot=Collections.emptyList();private UUID active;private boolean dirty;
+    private UUID active;private final Set<UUID> dirty=new LinkedHashSet<>();
     SurvivalBuildService(MinecraftServer server,SingleplayerSession session,Supplier<EntityPlayerMP> owner,ExecutorService worker,
         JobScheduler scheduler,SnapshotBudget budget,InstanceMaterialData data){
         this.server=server;this.session=session;this.owner=owner;this.worker=worker;this.scheduler=scheduler;
         this.budget=budget;this.data=data;
     }
-    boolean running(UUID id){BuildJob job=jobs.get(id);return job!=null&&!job.settled();}
-    boolean busy(){return active!=null&&running(active);}
+    boolean busy(UUID id){BuildJob job=jobs.get(id);return job!=null&&job.state().busy();}
+    boolean busy(){return active!=null&&busy(active);}
     void start(InstanceFacts facts,BlueprintLibrary library){
         authorize(facts);
         if(busy())throw new IllegalArgumentException("已有生存建造正在运行或收尾");
         if(!facts.contentAvailable())throw new IllegalArgumentException("实例蓝图不可用："+facts.contentProblem);
-        InstanceFacts survival=new InstanceFacts(facts.id,facts.owner,facts.content,facts.dimension,facts.sizeX,facts.sizeY,facts.sizeZ,
-            facts.revision,InstanceFacts.Type.SURVIVAL,facts.phase,facts.scan,facts.transform,facts.display,facts.opacity,facts.contentProblem,
-            facts.construction,false,false,false,null,0,0,0,"");
-        BuildJob job=ForgeConstructionFactory.start(survival,server.worldServerForDimension(facts.dimension),library,
+        BuildJob job=ForgeConstructionFactory.start(facts,server.worldServerForDimension(facts.dimension),library,
             data.container(facts.id),new RoundProgress(UUID.randomUUID()),worker,scheduler,budget,
             new BuildJob.Listener(){
                 private boolean reported;
                 @Override public void changed(BuildJob changed){
-                    dirty=true;data.markDirty();
+                    dirty.add(facts.id);data.markDirty();
                     if(changed.settled()&&!reported){
                         reported=true;reportResult(facts.id,changed);
                     }
@@ -56,7 +54,7 @@ final class SurvivalBuildService {
                     ServerRuntime.LOG.error("[construction-problem] instance="+facts.id+" target="+item.target.x+","+item.target.y+","+item.target.z+" contract="+item.content.contract,error);
                 }
             });
-        jobs.put(facts.id,job);active=facts.id;job.build();scheduler.add(job);dirty=true;publish();
+        jobs.put(facts.id,job);active=facts.id;job.build();scheduler.add(job);dirty.add(facts.id);publish();
     }
     private void authorize(InstanceFacts facts){
         EntityPlayerMP player=owner.get();
@@ -66,10 +64,10 @@ final class SurvivalBuildService {
     void stop(InstanceFacts facts){
         EntityPlayerMP player=owner.get();
         if(!player.getUniqueID().equals(facts.owner)||player.dimension!=facts.dimension)throw new IllegalArgumentException("请由实例所有者在同一维度操作");
-        BuildJob job=jobs.get(facts.id);if(job==null||!running(facts.id))throw new IllegalArgumentException("实例没有运行中的生存建造");
-        job.stop();dirty=true;publish();
+        BuildJob job=jobs.get(facts.id);if(job==null||!job.state().canStop())throw new IllegalArgumentException("实例没有运行中的生存建造");
+        job.stop();dirty.add(facts.id);publish();
     }
-    void removed(UUID id){jobs.remove(id);dirty=true;publish();}
+    void removed(UUID id){jobs.remove(id);dirty.remove(id);session.removeConstruction(id,ConstructionStatus.Mode.SURVIVAL);if(id.equals(active))active=null;}
     void pump(){
         if(busy()){
             BuildJob job=jobs.get(active);job.refreshMeasurement();InstanceFacts facts=null;
@@ -77,22 +75,11 @@ final class SurvivalBuildService {
             try{if(facts==null)job.stop();else authorize(facts);}
             catch(IllegalArgumentException absent){job.stop();}
         }
-        if(dirty)publish();
+        if(!dirty.isEmpty())publish();
     }
     private void publish(){
-        dirty=false;List<RestoreStatus> values=new ArrayList<>();
-        for(Map.Entry<UUID,BuildJob> entry:jobs.entrySet()){
-            BuildJob job=entry.getValue();RoundProgress.Snapshot progress=job.progress.snapshot();
-            String reason=job.reason();if(job.failure()!=null)reason+="；作业错误："+job.failure().getMessage();
-            if(reason==null)reason="";
-            values.add(new RestoreStatus(entry.getKey(),job.state().name(),reason,job.processed(),progress.rows));
-        }
-        boolean same=values.size()==snapshot.size();
-        if(same)for(int i=0;i<values.size();i++){
-            RestoreStatus a=values.get(i),b=snapshot.get(i);
-            if(!a.instance.equals(b.instance)||!a.state.equals(b.state)||!a.detail.equals(b.detail)||a.completed!=b.completed||a.total!=b.total){same=false;break;}
-        }
-        if(!same){snapshot=Collections.unmodifiableList(values);session.publishBuilds(snapshot);}
+        for(UUID id:dirty){BuildJob job=jobs.get(id);if(job!=null)session.publishConstruction(job.status());}
+        dirty.clear();
     }
     private static void reportResult(UUID instance,BuildJob job){
         ServerRuntime.LOG.info("[construction-result] instance="+instance+" round="+job.progress.snapshot().round+" "+job.resultSummary());
@@ -106,7 +93,7 @@ final class SurvivalBuildService {
             if(unfinished){UUID id=entry.getKey();ended.whenComplete((value,error)->reportResult(id,job));}
             closing.add(ended);
         }
-        data.markDirty();jobs.clear();active=null;snapshot=Collections.emptyList();
+        data.markDirty();jobs.clear();dirty.clear();active=null;
         return CompletableFuture.allOf(closing.toArray(new CompletableFuture<?>[0]));
     }
 }

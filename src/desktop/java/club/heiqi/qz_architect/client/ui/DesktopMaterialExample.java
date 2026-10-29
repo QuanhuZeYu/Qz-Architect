@@ -6,7 +6,6 @@ import java.util.Locale;
 import java.util.UUID;
 import club.heiqi.qz_architect.core.instance.MaterialContainer;
 import club.heiqi.qz_architect.core.instance.Materials;
-import club.heiqi.qz_architect.core.instance.ScanResults;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.qz_architect.core.material.MaterialPreparation;
 
@@ -63,8 +62,8 @@ final class DesktopMaterialExample {
             rows.add(new Materials.Row(entry.item.key,entry.item.identity,entry.item.damage,entry.item.tag(),0,entry.count));
         }
         List<Materials.Source> sources=new ArrayList<>();for(Materials.Source source:backpack)if(source!=null)sources.add(source);
-        return new Materials.Page(instance,null,inventory.revision(),factsRevision,ScanResults.Availability.READY,false,more,!inventory.empty(),locked,
-            more?Integer.toString(offset+rows.size()):"","","",rows,sources);
+        return new Materials.Page(instance,inventory.revision(),factsRevision,more,!inventory.empty(),locked,
+            more?Integer.toString(offset+rows.size()):"",rows,sources);
     }
     Materials.Result fill(int slot,String key,long revision){
         current(revision);Materials.Source source=backpack[slot];
@@ -118,5 +117,5 @@ final class DesktopMaterialExample {
     }
     private void current(long revision){if(revision!=inventory.revision())throw new IllegalArgumentException("实例库存已变化，请刷新");}
     private static int offset(String cursor){return cursor==null||cursor.isEmpty()?0:Integer.parseInt(cursor);}
-    private Materials.Result result(long moved,long requested){return new Materials.Result(instance,moved==requested?Materials.Code.OK:Materials.Code.PARTIAL,moved,requested,inventory.revision(),"");}
+    private Materials.Result result(long moved,long requested){return new Materials.Result(instance,moved==requested?Materials.Code.OK:Materials.Code.PARTIAL,moved,requested,inventory.revision(),0,false,"");}
 }

@@ -35,13 +35,13 @@ final class MaterialSupplyModel implements AutoCloseable {
     }
     boolean available(){return !closed&&instance.current()&&instance.ready.get()&&instance.facts.get()!=null;}
     boolean canRead(){return available()&&!loading.get()&&!instance.operating.get();}
-    boolean locked(){Materials.Page page=snapshot.get();return (page!=null&&page.locked)||instance.running()||instance.constructionBusy();}
+    boolean locked(){Materials.Page page=snapshot.get();return (page!=null&&page.locked)||instance.constructionBusy();}
     boolean canTransfer(){return canRead()&&snapshot.get()!=null&&!locked()&&!instance.confirming();}
     boolean creative(){return instance.creative.get();}
     boolean hasNext(){Materials.Page page=snapshot.get();return page!=null&&page.more&&page.nextCursor!=null&&!page.nextCursor.isEmpty();}
     void poll(boolean active){
         if(closed)return;
-        boolean busy=instance.running()||instance.constructionBusy();
+        boolean busy=instance.constructionBusy();
         if(busy!=constructionBusy){constructionBusy=busy;requestedCursor=cursor;requestedIndex=index.get();version++;pending=true;loading.set(true);}
         if(active&&!this.active&&!pending){version++;pending=true;loading.set(true);requestedCursor=cursor;requestedIndex=index.get();}
         this.active=active;

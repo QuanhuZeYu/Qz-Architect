@@ -7,7 +7,6 @@ import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.ContentRegistry;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
-import club.heiqi.qz_architect.platform.forge.content.ForgeVanillaStateCodec;
 
 /** 完整来源支撑建造，Forge 将来源解码为共同语义后执行空间变换。
  * 原版身份经统一扩展入口注册，SOURCE 记录共用该入口；变换表达失败或组成缺失时沿用完整来源建造。
@@ -34,8 +33,7 @@ final class ForgeSemanticRestore {
         if(transform.isTranslation())return source;
         Kind kind=VanillaSpatialContracts.kind(source.identity);
         if(kind==Kind.MOVING){ForgeCreativeRestoreContent.Cell moved=ForgeSpatialNbtRestore.transform(source,source.metadata,transform);return moved==null?source:moved;}
-        int metadata=ForgeVanillaStateCodec.transformSpatial(source.identity,source.metadata,transform);if(metadata<0)return source;
-        if(!ForgeLinkedStateRestore.complete(reader,x,y,z,source,transform,workspaceLimit))return source;
+        int metadata=ForgeLinkedStateRestore.targetMetadata(reader,x,y,z,source,transform,workspaceLimit);if(metadata<0)return source;
         ForgeCreativeRestoreContent.Cell result=ForgeSpatialNbtRestore.transform(source,metadata,transform);
         return result==null?source:result;
     }

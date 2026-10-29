@@ -27,6 +27,7 @@ public final class VanillaBlockAppearance {
     private final club.heiqi.qz_architect.core.content.ContentRegistry<Renderer> registry=
         new club.heiqi.qz_architect.core.content.ContentRegistry<>("appearance");
     public VanillaBlockAppearance(){
+        VanillaAppearanceTransform.install();
         // 平台已完成方块注册后装配当前原版身份；第三方经同一入口显式注册或替换。
         for(Object key:Block.blockRegistry.getKeys()){
             String identity=key.toString();

@@ -1,8 +1,9 @@
 package club.heiqi.qz_architect.platform.forge;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -16,7 +17,7 @@ import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.job.JobScheduler;
 import club.heiqi.qz_architect.core.library.BlueprintLibrary;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession;
-import club.heiqi.qz_architect.core.tool.SingleplayerSession.RestoreStatus;
+import club.heiqi.qz_architect.core.construction.ConstructionStatus;
 import club.heiqi.qz_architect.platform.forge.construction.ForgeCreativeRestoreFactory;
 
 /** 宿主裁决创造权限与作业归属，并发布复原状态；生存材料由实例 MaterialContainer 与内容扩展负责。 */
@@ -28,19 +29,18 @@ final class CreativeRestoreService {
     private final JobScheduler scheduler;
     private final SnapshotBudget budget;
     private final Map<UUID, CreativeRestoreJob> jobs = new LinkedHashMap<>();
-    private List<RestoreStatus> snapshot = Collections.emptyList();
     private UUID active;
-    private boolean dirty;
+    private final Set<UUID> dirty=new LinkedHashSet<>();
 
     CreativeRestoreService(MinecraftServer server, SingleplayerSession session, Supplier<EntityPlayerMP> owner,
                            ExecutorService worker, JobScheduler scheduler, SnapshotBudget budget) {
         this.server=server; this.session=session; this.owner=owner; this.worker=worker; this.scheduler=scheduler; this.budget=budget;
     }
-    boolean running(UUID instance) {
+    boolean busy(UUID instance) {
         CreativeRestoreJob job=jobs.get(instance);
-        return job!=null && job.state()==CreativeRestoreJob.State.RUNNING;
+        return job!=null && job.state().busy();
     }
-    boolean busy(){return active!=null&&running(active);}
+    boolean busy(){return active!=null&&busy(active);}
     private EntityPlayerMP authorize(InstanceFacts facts, boolean creative) {
         EntityPlayerMP player=owner.get();
         if(!facts.owner.equals(player.getUniqueID()))throw new IllegalArgumentException("只能操作自己的蓝图实例");
@@ -50,56 +50,57 @@ final class CreativeRestoreService {
     }
     void restore(InstanceFacts facts, BlueprintLibrary library) {
         authorize(facts,true);
-        if(active!=null && running(active))throw new IllegalArgumentException("已有创造复原正在运行，请完成或停止后再开始");
+        if(active!=null && busy(active))throw new IllegalArgumentException("已有创造复原正在运行，请完成或停止后再开始");
         if(!facts.contentAvailable())throw new IllegalArgumentException("实例蓝图不可用："+facts.contentProblem);
         CreativeRestoreJob job=ForgeCreativeRestoreFactory.start(facts,server.worldServerForDimension(facts.dimension),library,
             worker,scheduler,budget,changed->{
-                dirty=true;
-                if(changed.state()==CreativeRestoreJob.State.FAILED)
-                    ServerRuntime.LOG.error("创造复原失败 instance="+facts.id,changed.failure());
+                dirty.add(changed.instance);
+                if(changed.settled())reportResult(facts.id,changed);
             });
         // 同一世界串行运行覆盖作业，保护重叠实例；各实例保留最近一轮终态。
-        jobs.put(facts.id,job); active=facts.id; scheduler.add(job); dirty=true; publish();
+        jobs.put(facts.id,job); active=facts.id; scheduler.add(job); dirty.add(facts.id); publish();
     }
     void stop(InstanceFacts facts) {
         authorize(facts,false);
         CreativeRestoreJob job=jobs.get(facts.id);
-        if(job==null || job.state()!=CreativeRestoreJob.State.RUNNING)throw new IllegalArgumentException("该实例没有正在运行的创造复原");
-        job.stop(); dirty=true; publish();
+        if(job==null || !job.state().canStop())throw new IllegalArgumentException("该实例没有正在运行的创造复原");
+        job.stop(); dirty.add(facts.id); publish();
     }
-    void removed(UUID instance) { jobs.remove(instance); dirty=true; publish(); }
+    void removed(UUID instance) { jobs.remove(instance);dirty.remove(instance);session.removeConstruction(instance,ConstructionStatus.Mode.CREATIVE);if(instance.equals(active))active=null; }
     void pump() {
-        if(active!=null && running(active)) {
+        if(active!=null && busy(active)) {
             jobs.get(active).refreshMeasurement();
             EntityPlayerMP player;
             try { player=owner.get(); }
-            catch(IllegalArgumentException absent) { jobs.get(active).stop(); if(dirty)publish(); return; }
+            catch(IllegalArgumentException absent) { jobs.get(active).stop(); if(!dirty.isEmpty())publish(); return; }
             // 权限、模式或维度变化时停止作业，已完成部分保留在现场。
             InstanceFacts facts=null;
             for(InstanceFacts candidate:session.instances())if(candidate.id.equals(active)){facts=candidate;break;}
             if(facts==null || !player.capabilities.isCreativeMode || player.dimension!=facts.dimension
                 || !facts.owner.equals(player.getUniqueID()))jobs.get(active).stop();
         }
-        if(dirty)publish();
+        if(!dirty.isEmpty())publish();
     }
     private void publish() {
-        dirty=false;
-        List<RestoreStatus> values=new ArrayList<>(jobs.size());
-        for(Map.Entry<UUID,CreativeRestoreJob> entry:jobs.entrySet()) {
-            CreativeRestoreJob job=entry.getValue();
-            values.add(new RestoreStatus(entry.getKey(),job.state().name(),job.detail(),job.completed(),job.total()));
-        }
-        boolean same=values.size()==snapshot.size();
-        if(same)for(int i=0;i<values.size();i++) {
-            RestoreStatus a=values.get(i),b=snapshot.get(i);
-            if(!a.instance.equals(b.instance)||!a.state.equals(b.state)||!a.detail.equals(b.detail)||a.completed!=b.completed||a.total!=b.total){same=false;break;}
-        }
-        if(!same){snapshot=Collections.unmodifiableList(values);session.publishRestores(snapshot);}
+        // 只发布发生变化的作业；新一轮可在宿主回读之前开始，旧实例的终态仍须发布。
+        for(UUID id:dirty){CreativeRestoreJob job=jobs.get(id);if(job!=null)session.publishConstruction(job.status());}
+        dirty.clear();
+    }
+    private static void reportResult(UUID instance,CreativeRestoreJob job){
+        ServerRuntime.LOG.info("[construction-result] instance="+instance+" mode=CREATIVE state="+job.state()
+            +" completed="+job.completed()+" total="+job.total()+" errors="+job.status().statistics.errors);
+        if(job.failure()!=null)ServerRuntime.LOG.error("创造复原失败 instance="+instance,job.failure());
     }
     java.util.concurrent.CompletableFuture<Void> close() {
         List<java.util.concurrent.CompletableFuture<Void>> closing=new ArrayList<>();
-        for(CreativeRestoreJob job:jobs.values())closing.add(job.close());
-        jobs.clear(); snapshot=Collections.emptyList(); active=null;
+        for(Map.Entry<UUID,CreativeRestoreJob> entry:jobs.entrySet()){
+            CreativeRestoreJob job=entry.getValue();boolean unfinished=!job.settled();
+            java.util.concurrent.CompletableFuture<Void> ended=job.close();
+            // 退出排尾只记录身份和终态堆栈，不再发布会话或触碰已关闭世界。
+            if(unfinished){UUID id=entry.getKey();ended.whenComplete((value,error)->reportResult(id,job));}
+            closing.add(ended);
+        }
+        jobs.clear();dirty.clear();active=null;
         return java.util.concurrent.CompletableFuture.allOf(closing.toArray(new java.util.concurrent.CompletableFuture<?>[0]));
     }
 }

@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.platform.forge;
 
+import club.heiqi.qz_architect.core.library.BlueprintSummary;
 import java.io.IOException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -38,10 +39,10 @@ final class BlueprintCatalog {
             }
         }
         Collections.sort(ids);
-        List<PngCardReader.Summary> selected = new ArrayList<>();
+        List<BlueprintSummary> selected = new ArrayList<>();
         for (UUID id : ids) {
             if (!active.getAsBoolean()) throw new IOException("单人会话已关闭");
-            PngCardReader.Summary summary;
+            BlueprintSummary summary;
             try {
                 summary = PngCardReader.summary(library.file(id));
                 if (!summary.identity.id.equals(id)) throw new IOException("文件名与蓝图 UUID 不一致");

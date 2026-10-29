@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.zip.CRC32;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
+import club.heiqi.qz_architect.core.library.BlueprintSummary;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.storage.binary.ValueCodec;
 
@@ -61,15 +62,9 @@ public final class PngCardReader implements BodyByteSource {
     public UUID owner() { return owner; }
     @Override public long length() { return bodyLength; }
     /** 列表说明与正文共用流式入口，只读取定位头与本体目录描述。 */
-    public static Summary summary(Path path)throws IOException{
+    public static BlueprintSummary summary(Path path)throws IOException{
         try(PngCardReader card=new PngCardReader(path);BodyReader body=new BodyReader(card)){
-            return new Summary(card.identity,card.owner,card.name,card.world,card.bodyLength,body.sizeX(),body.sizeY(),body.sizeZ());
-        }
-    }
-    public static final class Summary{
-        public final BlueprintIdentity identity;public final UUID owner;public final String name,world;public final long bodyLength,sizeX,sizeY,sizeZ;
-        private Summary(BlueprintIdentity identity,UUID owner,String name,String world,long bodyLength,long sizeX,long sizeY,long sizeZ){
-            this.identity=identity;this.owner=owner;this.name=name;this.world=world;this.bodyLength=bodyLength;this.sizeX=sizeX;this.sizeY=sizeY;this.sizeZ=sizeZ;
+            return new BlueprintSummary(card.identity,card.owner,card.name,card.world,card.bodyLength,body.sizeX(),body.sizeY(),body.sizeZ());
         }
     }
     private void scan() throws IOException {

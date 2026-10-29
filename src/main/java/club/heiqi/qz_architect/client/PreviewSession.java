@@ -7,7 +7,7 @@ import java.util.Set;
 import club.heiqi.qz_architect.core.library.SharedContentAccess;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
-/** 每个用途持有独立展示条件，完成过滤接收服务端事实或 completed 接口输入。 */
+/** 每个用途持有独立展示条件，完成过滤由 completed 接口显式输入。 */
 public final class PreviewSession {
     public enum Mode { TERRAIN, BLOCKS }
     public final int id,dimension;
@@ -27,9 +27,7 @@ public final class PreviewSession {
     final Set<PreviewPart.Key> completed=new HashSet<>();
     final Set<String> reportedReasons=new HashSet<>();
     final Set<Long> completedEntities=new HashSet<>();
-    final Set<PreviewPart.Key> completionReady=new HashSet<>(),completionFailed=new HashSet<>();
-    final Map<PreviewPart.Key,java.util.List<club.heiqi.qz_architect.core.instance.PreviewCompletions.Row>> completionRows=new LinkedHashMap<>();
-    java.util.UUID instance,round;long resultRevision=-1;
+    java.util.UUID instance;
     // 全图按层顺序准备；局部需求与已生成结构随会话保留，相机负责可见性。
     private long nextX,nextY,nextZ;
     PreviewPart.Key nextPart(){
@@ -40,16 +38,7 @@ public final class PreviewSession {
         if(++nextX>=partCount(sx)){nextX=0;if(++nextZ>=partCount(sz)){nextZ=0;nextY++;}}
     }
     private static long partCount(long size){return (size-1)/PreviewPart.EDGE+1;}
-    void replaceCompleted(PreviewPart.Key part,java.util.List<club.heiqi.qz_architect.core.instance.PreviewCompletions.Row> rows){
-        completionRows.put(part,new java.util.ArrayList<>(rows));rebuildCompletions();
-        completionReady.add(part);
-    }
     long completionRevision;
-    private void rebuildCompletions(){completionRevision++;completed.clear();completedEntities.clear();for(java.util.List<club.heiqi.qz_architect.core.instance.PreviewCompletions.Row> rows:completionRows.values())for(club.heiqi.qz_architect.core.instance.PreviewCompletions.Row row:rows)if(row.body)completed.add(new PreviewPart.Key(row.x,row.y,row.z));else completedEntities.add(row.entity);}
-    void completionFacts(java.util.UUID nextRound,long revision){
-        if(java.util.Objects.equals(round,nextRound)&&resultRevision==revision)return;
-        completionRevision++;round=nextRound;resultRevision=revision;completionRows.clear();completed.clear();completedEntities.clear();completionReady.clear();completionFailed.clear();
-    }
     long generation;
     boolean closed,active,failed;
     long transformRevision;

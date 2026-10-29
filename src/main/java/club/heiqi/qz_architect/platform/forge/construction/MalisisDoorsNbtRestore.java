@@ -7,6 +7,7 @@ import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsContracts.Defini
 import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsContracts.Family;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
+import club.heiqi.qz_architect.platform.forge.content.MalisisDoorsStateCodec;
 import net.minecraft.block.Block;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.nbt.NBTTagList;
@@ -53,7 +54,7 @@ final class MalisisDoorsNbtRestore {
                 break;
             case BIG_DOOR:
                 if(tag.hasKey("block",8)){
-                    int next=MalisisDoorsRestore.metadata(tag.getString("block"),integer(tag,"metadata"),orientation);
+                    int next=MalisisDoorsStateCodec.transformMetadata(tag.getString("block"),integer(tag,"metadata"),orientation);
                     if(next<0)return false;tag.setInteger("metadata",next);
                 }
                 break;
@@ -81,7 +82,7 @@ final class MalisisDoorsNbtRestore {
         MalisisDoorsRestore.Source main=context.restore.neighbor(context.reader,local[0],local[1],local[2],context.limit);
         if(main==null)return false;
         // mainBlockMeta 保存主方块 metadata，按主方块身份解释；collision helper 使用自身形状与方向编码。
-        int next=MalisisDoorsRestore.metadata(main.identity,integer(tag,"mainBlockMeta"),orientation);
+        int next=MalisisDoorsStateCodec.transformMetadata(main.identity,integer(tag,"mainBlockMeta"),orientation);
         if(next<0)return false;tag.setInteger("mainBlockMeta",next);return true;
     }
     private static boolean multiBlock(NBTTagCompound tag,SpatialTransform orientation,Context context)throws IOException{
@@ -121,7 +122,7 @@ final class MalisisDoorsNbtRestore {
     private static boolean copied(NBTTagCompound tag,SpatialTransform orientation,Context context)throws IOException{
         if(!tag.hasKey("BlockID")||integer(tag,"BlockID")==0)return true;
         String identity=block(integer(tag,"BlockID"));int metadata=integer(tag,"BlockMetadata");
-        int next=MalisisDoorsRestore.metadata(identity,metadata,orientation);if(next<0)return false;
+        int next=MalisisDoorsStateCodec.transformMetadata(identity,metadata,orientation);if(next<0)return false;
         if(tag.hasKey("copiedTileEntity")){
             require(tag,"copiedTileEntity",10);
             if(!apply(identity,metadata,tag.getCompoundTag("copiedTileEntity"),orientation,context,true))return false;
@@ -137,7 +138,7 @@ final class MalisisDoorsNbtRestore {
     private static boolean material(NBTTagCompound tag,String blockKey,String metadataKey,SpatialTransform orientation)throws IOException{
         if(!tag.hasKey(blockKey))return true;
         String identity=block(integer(tag,blockKey));int metadata=integer(tag,metadataKey);
-        int next=MalisisDoorsRestore.metadata(identity,metadata,orientation);if(next<0)return false;
+        int next=MalisisDoorsStateCodec.transformMetadata(identity,metadata,orientation);if(next<0)return false;
         tag.setInteger(metadataKey,next);return true;
     }
     private static String block(int id)throws IOException{

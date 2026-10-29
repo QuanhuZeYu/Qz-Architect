@@ -1,7 +1,11 @@
 package club.heiqi.qz_architect.core.construction;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
+import club.heiqi.qz_architect.core.construction.ConstructionStatus.State;
+import club.heiqi.qz_architect.core.construction.ConstructionStatus.Stage;
+import club.heiqi.qz_architect.core.construction.ConstructionStatus.Diagnostic;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -17,14 +21,13 @@ import club.heiqi.qz_architect.core.job.JobStep;
 /** 生存建造按既定顺序流式施工，两批资料共享后台所有者和快照额度。
  * 世界复核、预扣、放置与结算在同一宿主机会完成；停止只清理资料，保留实际副作用。 */
 public final class BuildJob implements JobScheduler.Job {
-    public enum State { RUNNING, STOPPING, CLOSED, FAILED }
     public enum CloseReason { NONE, COMPLETED, PARTIAL, STOPPED, FAILED }
     public static final class Work {
         public final long ordinal,bytes;
-        public final ScanJob.Target target;
+        public final ConstructionData.Target target;
         public final ContentRecord content;
         public final ConstructionCapability capability;
-        public Work(long ordinal,ScanJob.Target target,ContentRecord content,ConstructionCapability capability,long bytes){
+        public Work(long ordinal,ConstructionData.Target target,ContentRecord content,ConstructionCapability capability,long bytes){
             this.ordinal=ordinal;this.target=Objects.requireNonNull(target);this.content=Objects.requireNonNull(content);
             this.capability=capability;this.bytes=bytes;
         }
@@ -84,12 +87,11 @@ public final class BuildJob implements JobScheduler.Job {
     private CloseReason closeReason=CloseReason.NONE;
     private volatile Throwable failure;
     private boolean detached;
-    private String firstProblem="";
+    private Diagnostic firstProblem;
 
     public BuildJob(InstanceFacts facts,ConstructionCapability.Source source,Backend backend,Materials materials,
         RoundProgress progress,ExecutorService worker,JobScheduler scheduler,SnapshotBudget budget,Listener listener,
         ConstructionMeasurement measurement,LongSupplier readBudget){
-        if(facts.type!=InstanceFacts.Type.SURVIVAL)throw new IllegalArgumentException("材料建造作业需要生存策略");
         this.facts=facts;this.source=Objects.requireNonNull(source);this.backend=Objects.requireNonNull(backend);
         this.materials=Objects.requireNonNull(materials);this.progress=Objects.requireNonNull(progress);
         this.scheduler=Objects.requireNonNull(scheduler);this.budget=Objects.requireNonNull(budget);
@@ -100,11 +102,14 @@ public final class BuildJob implements JobScheduler.Job {
     public State state(){return state;}
     public boolean settled(){return closed.isDone();}
     public Throwable failure(){return failure;}
-    public String reason(){
-        String summary="安装 "+placedActions+" 次，检查时已满足 "+satisfiedOnCheck+" 项；材料已用 "+usedMaterials+"，退回 "+returnedMaterials;
-        if(uncertainMaterials!=0)summary+="，待确认 "+uncertainMaterials;
-        if(missing+conflicts+unsupported+problems!=0)summary+="；跳过：缺料 "+missing+"，现场冲突 "+conflicts+"，未支持 "+unsupported+"，单项错误 "+problems;
-        return firstProblem.isEmpty()?summary:summary+"；首个问题："+firstProblem;
+    public ConstructionStatus status(){
+        RoundProgress.Snapshot current=progress.snapshot();List<Diagnostic> diagnostics=new ArrayList<>(2);
+        if(firstProblem!=null)diagnostics.add(firstProblem);
+        if(failure!=null)diagnostics.add(Diagnostic.exception(Diagnostic.Kind.FAILURE,"",failure));
+        ConstructionStatus.Statistics statistics=new ConstructionStatus.Statistics(current.completed,placedActions,satisfiedOnCheck,
+            missing,conflicts,unsupported,problems,references,usedMaterials,returnedMaterials,uncertainMaterials);
+        Stage stage=state==State.STOPPING?Stage.CLOSING:state.busy()?(opened?Stage.BUILDING:Stage.PREPARING):Stage.FINISHED;
+        return new ConstructionStatus(facts.id,ConstructionStatus.Mode.SURVIVAL,state,stage,processed,current.rows,statistics,diagnostics);
     }
     public long processed(){return processed;}
     public String resultSummary(){return "processed="+processed+" total="+progress.snapshot().rows+" placedActions="+placedActions+" satisfiedOnCheck="+satisfiedOnCheck
@@ -191,14 +196,14 @@ public final class BuildJob implements JobScheduler.Job {
     }
     /** 每项独立核对与结算；现场和放置错误只结束该项，来源读取和核心不变量错误由作业负责。 */
     private boolean advanceConstruction(Work item){
-        if(item.capability==null){blocked(ScanJob.Status.UNSUPPORTED,"主体契约尚无安装能力："+item.content.contract);return true;}
-        ScanJob.Actual current;
+        if(item.capability==null){blocked(ConstructionData.Status.UNSUPPORTED);return true;}
+        ConstructionData.Actual current;
         try{if(!source.prepare(item.target))return false;current=source.read(item.target);}
         catch(IOException|RuntimeException error){problem(item,error);return true;}
-        ConstructionCapability.Plan plan=item.capability.plan(item.content,current,facts.type,false);
-        if(plan.result.status==ScanJob.Status.SATISFIED){progress.complete(item.ordinal);satisfiedOnCheck=Math.incrementExact(satisfiedOnCheck);return true;}
-        if(plan.action==null){blocked(plan.result.status,plan.result.reason);return true;}
-        if(!materials.available(plan.action)){blocked(ScanJob.Status.NEEDED,"材料不足，补料后可重新开始");return true;}
+        ConstructionCapability.Plan plan=item.capability.plan(item.content,current,ConstructionStatus.Mode.SURVIVAL,false);
+        if(plan.result.status==ConstructionData.Status.SATISFIED){progress.complete(item.ordinal);satisfiedOnCheck=Math.incrementExact(satisfiedOnCheck);return true;}
+        if(plan.action==null){blocked(plan.result.status);return true;}
+        if(!materials.available(plan.action)){blocked(ConstructionData.Status.NEEDED);return true;}
         long debit=quantity(plan.action.materials),started=measurement.stamp();boolean complete=false;
         try{
             materials.debit(plan.action);uncertainMaterials=Math.addExact(uncertainMaterials,debit);ConstructionCapability.Outcome outcome;
@@ -209,27 +214,26 @@ public final class BuildJob implements JobScheduler.Job {
             }
             materials.settle(plan.action,outcome);account(plan.action,outcome);
             complete=outcome.completed;if(complete){progress.complete(item.ordinal);placedActions=Math.incrementExact(placedActions);}
-            else blocked(ScanJob.Status.CONFLICT,outcome.reason);
+            else blocked(ConstructionData.Status.CONFLICT);
         }finally{measurement.operation(started,0,complete,plan.action.placements.size());}
         return true;
     }
-    private static long quantity(Iterable<ScanJob.Material> items){long total=0;for(ScanJob.Material item:items)total=Math.addExact(total,item.count);return total;}
+    private static long quantity(Iterable<ConstructionData.Material> items){long total=0;for(ConstructionData.Material item:items)total=Math.addExact(total,item.count);return total;}
     private void account(ConstructionCapability.Action action,ConstructionCapability.Outcome outcome){
         long debit=quantity(action.materials),used=quantity(outcome.used);
         uncertainMaterials=Math.subtractExact(uncertainMaterials,debit);usedMaterials=Math.addExact(usedMaterials,used);
         returnedMaterials=Math.addExact(returnedMaterials,Math.addExact(Math.subtractExact(debit,used),quantity(outcome.returned)));
     }
-    private void blocked(ScanJob.Status status,String detail){
-        if(status==ScanJob.Status.NEEDED)missing=Math.incrementExact(missing);
-        else if(status==ScanJob.Status.CONFLICT)conflicts=Math.incrementExact(conflicts);
-        else if(status==ScanJob.Status.UNSUPPORTED)unsupported=Math.incrementExact(unsupported);
+    private void blocked(ConstructionData.Status status){
+        if(status==ConstructionData.Status.NEEDED)missing=Math.incrementExact(missing);
+        else if(status==ConstructionData.Status.CONFLICT)conflicts=Math.incrementExact(conflicts);
+        else if(status==ConstructionData.Status.UNSUPPORTED)unsupported=Math.incrementExact(unsupported);
         else throw new IllegalArgumentException("未完成项状态无效");
-        if(firstProblem.isEmpty())firstProblem=detail;
     }
     private void problem(Work item,Throwable error){
         problems=Math.incrementExact(problems);
-        String detail="("+item.target.x+","+item.target.y+","+item.target.z+") "+item.content.contract+"："+error.getMessage();
-        if(firstProblem.isEmpty())firstProblem=detail;
+        if(firstProblem==null)firstProblem=Diagnostic.exception(Diagnostic.Kind.ITEM,
+            "("+item.target.x+","+item.target.y+","+item.target.z+") "+item.content.contract,error);
         listener.problem(this,item,error);
     }
     private void failed(Throwable error){
@@ -283,7 +287,8 @@ public final class BuildJob implements JobScheduler.Job {
         if(failure==null)failure=error;else if(failure!=error)failure.addSuppressed(error);closeReason=CloseReason.FAILED;
     }
     private void finish(){
-        budget.forget(this);budget.releaseSession(this);state=failure==null?State.CLOSED:State.FAILED;
+        budget.forget(this);budget.releaseSession(this);state=failure!=null?State.FAILED:closeReason==CloseReason.STOPPED?State.CANCELLED:
+            closeReason==CloseReason.COMPLETED?State.COMPLETE:State.COMPLETE_WITH_ERRORS;
         if(failure==null)closed.complete(null);else closed.completeExceptionally(failure);
     }
     private String diagnostics(){return "mode=SURVIVAL batches="+batches+" prefetchBatches="+prefetchBatches

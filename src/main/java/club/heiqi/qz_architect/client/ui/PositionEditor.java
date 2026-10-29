@@ -66,6 +66,6 @@ final class PositionEditor {
         ui.text(movement,()->text.text("position_reference",text.text("position_"+model.forward.key),model.forward.coordinate()),true);
         ReadableSignal<Boolean> adjustable=draft::canAdjust;
         movement.add(PositionPad.create(page,text,model.forward,draft.step,adjustable,(axis,amount)->draft.commit(axis,amount,null,null)));
-        ui.text(node,()->model.running()||model.constructionBusy()?text.text("position_locked"):"",true);
+        ui.text(node,()->model.constructionBusy()?text.text("position_locked"):"",true);
     }
 }

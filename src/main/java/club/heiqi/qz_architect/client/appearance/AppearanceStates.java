@@ -10,6 +10,7 @@ final class AppearanceStates {
     private static final ContentRegistry<Capability> REGISTRY = new ContentRegistry<>("appearance-state");
     private AppearanceStates() { }
     static ContentRegistry<Capability> registry() { return REGISTRY; }
+    static long revision() { return REGISTRY.revision(); }
     static BlockAccess.State resolve(ContentRecord record) {
         if (record == null) return null;
         String identity = record.contract;

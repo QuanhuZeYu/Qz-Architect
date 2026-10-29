@@ -147,12 +147,20 @@ public final class ClientRuntime {
     private club.heiqi.uilib.ui.reactive.Signal<Integer> resourceRevision;
     private club.heiqi.uilib.ui.reactive.Signal<Integer> previewRevision;
     private Signal<Boolean> diagnosticsSaving;
+    private long appearanceRevision;
     private final IResourceManagerReloadListener reload=manager->returned.add(()->{
-        resourceRevision.set(resourceRevision.get()+1);for(PreviewSession preview:sessions.values())preview.invalidate();
+        resourceRevision.set(resourceRevision.get()+1);invalidatePreviews();
     });
     /** stitch 完成后再淘汰旧 UV；资源 reload 的通知可能早于图集重排。 */
     @SubscribeEvent public void texturesStitched(net.minecraftforge.client.event.TextureStitchEvent.Post event){
-        if(event.map.getTextureType()==0)for(PreviewSession preview:sessions.values())preview.invalidate();
+        if(event.map.getTextureType()==0)invalidatePreviews();
+    }
+    private void invalidatePreviews(){for(PreviewSession preview:sessions.values())preview.invalidate();}
+    /** 注册版本是变化信号；每个客户端机会只比较标量，变化时统一释放旧网格。 */
+    private void refreshAppearanceCapabilities(){
+        long revision=backend.appearanceRevision();
+        if(revision==appearanceRevision)return;
+        appearanceRevision=revision;invalidatePreviews();
     }
     public club.heiqi.uilib.ui.reactive.ReadableSignal<Integer> resourcesRevision(){return resourceRevision;}
     public club.heiqi.uilib.ui.reactive.ReadableSignal<Integer> previewRevision(){return previewRevision;}
@@ -194,6 +202,7 @@ public final class ClientRuntime {
         worker=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<>(16),r->{
             Thread thread=new Thread(r,"Qz-Architect preview reader");thread.setDaemon(true);return thread;});
         preparation=new PreviewPreparation(worker,this::post,planner,backend,this::previewFailed);
+        appearanceRevision=backend.appearanceRevision();
         club.heiqi.qz_architect.client.ui.ToolText.install(resourcesRevision());
         ((IReloadableResourceManager)Minecraft.getMinecraft().getResourceManager()).registerReloadListener(reload);
         MinecraftForge.EVENT_BUS.register(this);FMLCommonHandler.instance().bus().register(this);
@@ -255,6 +264,7 @@ public final class ClientRuntime {
     private void advanceClient(){
         long deadline=System.nanoTime()+budgetNanos;submitLeaseClosures();submitCacheClear();pollContentChanges();Runnable next;
         while(System.nanoTime()<deadline&&(next=returned.poll())!=null)next.run();
+        refreshAppearanceCapabilities();
         Minecraft mc=Minecraft.getMinecraft();
         reconcileWorldPreviews(mc);
         toolController.tick();

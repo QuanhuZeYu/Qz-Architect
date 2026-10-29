@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.client.ui;
 
+import club.heiqi.qz_architect.core.library.BlueprintSummary;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -8,7 +9,6 @@ import club.heiqi.qz_architect.client.ClientRuntime;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession;
-import club.heiqi.qz_architect.storage.png.PngCardReader;
 import club.heiqi.uilib.ui.host.minecraft.MinecraftSceneScreen;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.reactive.Signal;
@@ -235,7 +235,7 @@ final class LibraryPage {
         }
         private boolean confirming(){return model.selectedInstance.get()!=null && Objects.equals(model.selectedInstance.get(),model.removeConfirm.get());}
         private String previewProblem(){client.previewRevision().get();return model.instance()==null?"":client.previewProblem(model.instance().id);}
-        private String size(PngCardReader.Summary card){return ToolText.trackedText("size",card.sizeX,card.sizeY,card.sizeZ);}
+        private String size(BlueprintSummary card){return ToolText.trackedText("size",card.sizeX,card.sizeY,card.sizeZ);}
         private String size(InstanceFacts facts){return ToolText.trackedText("size",facts.sizeX,facts.sizeY,facts.sizeZ);}
         private String instanceTitle(InstanceFacts facts){return ToolText.trackedText("instance",PanelStyle.shortId(facts.id),facts.dimension);}
         private String anchor(InstanceFacts facts){return ToolText.trackedText("anchor",facts.transform.anchor(SpatialTransform.Axis.X),facts.transform.anchor(SpatialTransform.Axis.Y),facts.transform.anchor(SpatialTransform.Axis.Z));}

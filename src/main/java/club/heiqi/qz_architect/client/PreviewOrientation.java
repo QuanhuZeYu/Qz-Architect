@@ -5,6 +5,7 @@ import java.util.HashMap;
 import java.util.Map;
 import club.heiqi.qz_architect.client.appearance.AppearanceTransforms;
 import club.heiqi.qz_architect.core.content.ContentRecord;
+import club.heiqi.qz_architect.core.content.ContentRegistry;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
@@ -25,12 +26,13 @@ final class PreviewOrientation {
         }
         reflected=parity<0;
         if(orientation.isTranslation()){target=source;return;}
+        ContentRegistry<AppearanceTransforms.Capability> transforms=AppearanceTransforms.snapshot();
         Map<PreviewPart.Key,ContentRecord> neighbors=new HashMap<>();
         Map<PreviewPart.Key,SemanticValue> data=new HashMap<>();
         Map<PreviewPart.Key,String> problems=new HashMap<>();
         for(Map.Entry<PreviewPart.Key,ContentRecord> entry:source.neighbors.entrySet()){
             PreviewPart.Key key=entry.getKey(),next=key(key.x,key.y,key.z);
-            AppearanceTransforms.Result result=AppearanceTransforms.transform(source,key,entry.getValue(),orientation);
+            AppearanceTransforms.Result result=AppearanceTransforms.transform(transforms,source,key,entry.getValue(),orientation);
             neighbors.put(next,result.record);
             if(result.data!=null)data.put(next,result.data);
             String problem=source.appearanceProblems.get(key);

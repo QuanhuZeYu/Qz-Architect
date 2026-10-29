@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.Objects;
 import club.heiqi.qz_architect.core.library.SharedContentAccess;
 import club.heiqi.qz_architect.core.content.ContentRecord;
+import club.heiqi.qz_architect.core.content.ContentRegistry;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.client.appearance.AppearanceSnapshots;
 
@@ -21,6 +22,7 @@ public final class PreviewPlanner {
     public PreviewPart prepare(SharedContentAccess.Lease lease,PreviewPart.Key key) throws IOException {
         CacheKey ck=new CacheKey(lease.cacheVersion(),key,AppearanceSnapshots.revision());
         PreviewPart found=cache.get(ck); if(found!=null && lease.valid()) return found;
+        ContentRegistry<AppearanceSnapshots.Capability> snapshots=AppearanceSnapshots.snapshot();
         PreviewPart result=lease.read(reader->{
             long x=key.x*PreviewPart.EDGE,y=key.y*PreviewPart.EDGE,z=key.z*PreviewPart.EDGE;
             long ex=x+Math.min(PreviewPart.EDGE,reader.sizeX()-x)-1;
@@ -36,7 +38,7 @@ public final class PreviewPlanner {
                 PreviewPart.Key position=new PreviewPart.Key(cx,cy,cz);
                 // 邻域与实际格位使用同一主体解释，跨局部的床、箱子和楼梯才能正确连接。
                 try{
-                    SemanticValue visual=AppearanceSnapshots.snapshot(reader,cx,cy,cz,local);
+                    SemanticValue visual=AppearanceSnapshots.snapshot(snapshots,reader,cx,cy,cz,local);
                     if(visual!=null)appearanceData.put(position,visual);
                 }catch(IOException|RuntimeException error){
                     // 来源外观解码失败时记录本格诊断，其余有效格继续准备。
@@ -50,7 +52,7 @@ public final class PreviewPlanner {
                     cells.add(new PreviewPart.Cell(cx,cy,cz,local));
                 }
             });
-            AppearanceNeighborhood.extend(reader,halo,appearanceData,appearanceProblems);
+            AppearanceNeighborhood.extend(snapshots,reader,halo,appearanceData,appearanceProblems);
             List<PreviewPart.EntityMark> entities=new ArrayList<>();
             // 实体按小区域查询，每次查询使用独立数量和索引访问预算。
             boolean complete=true;

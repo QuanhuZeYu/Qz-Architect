@@ -293,7 +293,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         mutate(() -> {
             try {
                 InstanceFacts facts=instance(id);authorize(facts);
-                if(constructionBusy(id)||facts.constructionBusy())throw new IllegalArgumentException("请先停止实例建造再修改顺序");
+                if(constructionBusy(id))throw new IllegalArgumentException("请先停止实例建造再修改顺序");
                 List<InstanceFacts> candidate=new ArrayList<>(instances);
                 candidate.set(candidate.indexOf(facts),facts.construction(config));
                 save(candidate,id,reply);
@@ -340,7 +340,6 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         if (content == null || content.id == null || look == null || look.length != 3) throw new IllegalArgumentException("放置参数无效");
         long[] fixedTarget = target.clone(); double[] fixedLook = look.clone();
         EntityPlayerMP player = owner(); UUID owner = player.getUniqueID();
-        InstanceFacts.Type type = player.capabilities.isCreativeMode ? InstanceFacts.Type.CREATIVE : InstanceFacts.Type.SURVIVAL;
         mutate(() -> execute(metadataWorker, () -> {
             try {
                 Path file = library.file(content.id);
@@ -366,8 +365,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
                         long[] max = transform.cell(sx - 1, sy - 1, sz - 1);
                         bounds(world, min[0], min[1], min[2]); bounds(world, max[0], max[1], max[2]);
                         InstanceFacts facts = new InstanceFacts(UUID.randomUUID(), owner, content, dimension,
-                            sx, sy, sz, 1, type, InstanceFacts.Phase.ADJUSTING,
-                            InstanceFacts.Scan.NOT_REQUESTED, transform, InstanceFacts.Display.TERRAIN, 0.5f, null);
+                            sx, sy, sz, 1, transform, InstanceFacts.Display.TERRAIN, 0.5f, null);
                         List<InstanceFacts> candidate = new ArrayList<>(instances); candidate.add(facts);
                         save(candidate, facts, reply);
                     } catch (IllegalArgumentException | ArithmeticException e) {
@@ -392,7 +390,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
                 InstanceFacts facts=instance(id);authorize(facts);
                 // 以队首事实裁决来源版本，覆盖客户端检查之后和异步保存排队期间的变化。
                 if(facts.revision!=expectedRevision)throw new IllegalArgumentException("实例已变化，请重新调整变换");
-                if(constructionBusy(id)||facts.constructionBusy())throw new IllegalArgumentException("请先停止该实例的建造作业再调整变换");
+                if(constructionBusy(id))throw new IllegalArgumentException("请先停止该实例的建造作业再调整变换");
                 // 局部锚点始终由实例尺寸决定，客户端只提交世界锚点与轴映射。
                 SpatialTransform transform=SpatialTransform.restore(facts.sizeX,facts.sizeY,facts.sizeZ,
                     requested.anchor(SpatialTransform.Axis.X),requested.anchor(SpatialTransform.Axis.Y),requested.anchor(SpatialTransform.Axis.Z),requested.basis());
@@ -417,7 +415,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
             try {
                 // 排队期间实例和玩家可能变化，执行队首动作时重新裁决。
                 InstanceFacts facts=instance(instance);authorize(facts);
-                if(constructionBusy(instance)||facts.constructionBusy())throw new IllegalArgumentException("请先停止该实例的建造作业");
+                if(constructionBusy(instance))throw new IllegalArgumentException("请先停止该实例的建造作业");
                 ensureMaterials();
                 if(!materialData.container(instance).empty())throw new IllegalArgumentException("请先取回实例余料再移除实例");
                 List<InstanceFacts> candidate=new ArrayList<>(instances);candidate.remove(facts);
@@ -444,7 +442,9 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     }
     @Override public void stopRestore(UUID id, Consumer<Outcome<UUID>> reply) {
         requireReady();
-        if(survival!=null&&survival.running(id))survival.stop(instance(id));else restores.stop(instance(id));
+        club.heiqi.qz_architect.core.construction.ConstructionStatus status=session.constructions().get(id);
+        if(status==null||!status.canStop())throw new IllegalArgumentException("该实例没有可停止的施工作业");
+        if(status.mode==club.heiqi.qz_architect.core.construction.ConstructionStatus.Mode.SURVIVAL)survival.stop(instance(id));else restores.stop(instance(id));
         reply.accept(Outcome.ok(id));
     }
 
@@ -455,7 +455,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         materialData=InstanceMaterialData.open(world);materialSupply=new InstanceMaterialService(materialData);
         survival=new SurvivalBuildService(server,session,this::owner,constructionWorker,scheduler,snapshotBudget,materialData);
     }
-    private boolean constructionBusy(UUID id) { return restores.running(id)||survival!=null&&survival.running(id); }
+    private boolean constructionBusy(UUID id) { return session.constructionBusy(id); }
     @Override public void build(UUID id,Consumer<Outcome<UUID>> reply) {
         requireReady();
         if(changing)throw new IllegalArgumentException("实例正在保存，请稍后重试");
@@ -483,7 +483,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         new CreativeMaterialSupply(materialDemands,materialData,scheduler,()->{
             requireReady();InstanceFacts current=instance(id);authorize(current);
             if(!owner().capabilities.isCreativeMode)throw new IllegalArgumentException("创造补料需要当前玩家处于创造模式");
-            if(changing||constructionBusy(id)||current.constructionBusy())throw new IllegalArgumentException("请先停止实例建造并等待收尾再存取材料");
+            if(changing||constructionBusy(id))throw new IllegalArgumentException("请先停止实例建造并等待收尾再存取材料");
             return current;
         },library.file(fixed.content.id),key,amount,revision,reply).start();
     }

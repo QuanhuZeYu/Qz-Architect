@@ -1,9 +1,13 @@
 package club.heiqi.qz_architect.core.tool;
 
+import club.heiqi.qz_architect.core.library.BlueprintSummary;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.LinkedHashMap;
+import club.heiqi.qz_architect.core.construction.ConstructionStatus;
 import java.util.UUID;
 import java.util.function.Consumer;
 import club.heiqi.qz_architect.core.capture.CaptureJob;
@@ -13,7 +17,6 @@ import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.qz_architect.core.material.MaterialPreparation;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
-import club.heiqi.qz_architect.storage.png.PngCardReader;
 
 /** 单人世界会话向客户端发布不可变快照，业务命令经队列交给服务器宿主。 */
 public final class SingleplayerSession {
@@ -47,9 +50,9 @@ public final class SingleplayerSession {
         public static <T> Outcome<T> failed(String error) { return new Outcome<>(null, java.util.Objects.requireNonNull(error)); }
     }
     public static final class LibraryPage {
-        public final List<PngCardReader.Summary> cards;
+        public final List<BlueprintSummary> cards;
         public final UUID next;
-        public LibraryPage(List<PngCardReader.Summary> cards, UUID next) {
+        public LibraryPage(List<BlueprintSummary> cards, UUID next) {
             this.cards=Collections.unmodifiableList(new ArrayList<>(cards)); this.next=next;
         }
     }
@@ -68,30 +71,22 @@ public final class SingleplayerSession {
             this.completedCells=completedCells; this.totalCells=totalCells; this.capturedEntities=capturedEntities;this.progress=progress;
         }
     }
-    /** 两种建造模式共享可见生命周期，生存库存继续归实例材料边界。 */
-    public static final class RestoreStatus {
-        public final UUID instance;
-        public final String state, detail;
-        public final long completed, total;
-        public RestoreStatus(UUID instance, String state, String detail, long completed, long total) {
-            this.instance=instance; this.state=state; this.detail=detail; this.completed=completed; this.total=total;
-        }
+    private volatile Map<UUID,ConstructionStatus> constructions=Collections.emptyMap();
+    public Map<UUID,ConstructionStatus> constructions(){return constructions;}
+    /** 仅宿主发布单个作业变化；终态由下一轮替换，不按模式保留并行候选。 */
+    public void publishConstruction(ConstructionStatus value){
+        if(!active||value.equals(constructions.get(value.instance)))return;
+        Map<UUID,ConstructionStatus> next=new LinkedHashMap<>(constructions);
+        next.put(value.instance,value);constructions=Collections.unmodifiableMap(next);
     }
-    private volatile List<RestoreStatus> restores=Collections.emptyList();
-    private List<RestoreStatus> creativeStatuses=Collections.emptyList(), buildStatuses=Collections.emptyList();
-    public List<RestoreStatus> restores() { return restores; }
-    public void publishRestores(List<RestoreStatus> values) {
-        creativeStatuses=new ArrayList<>(values); mergeStatuses();
+    public void removeConstruction(UUID instance,ConstructionStatus.Mode mode){
+        ConstructionStatus value=constructions.get(instance);
+        if(!active||value==null||value.mode!=mode)return;
+        Map<UUID,ConstructionStatus> next=new LinkedHashMap<>(constructions);
+        next.remove(instance);constructions=Collections.unmodifiableMap(next);
     }
-    public void publishBuilds(List<RestoreStatus> values) {
-        buildStatuses=new ArrayList<>(values); mergeStatuses();
-    }
-    private void mergeStatuses() {
-        if(!active)return;
-        java.util.Map<UUID,RestoreStatus> latest=new java.util.LinkedHashMap<>();
-        for(RestoreStatus value:creativeStatuses)latest.put(value.instance,value);
-        for(RestoreStatus value:buildStatuses)latest.put(value.instance,value);
-        restores=Collections.unmodifiableList(new ArrayList<>(latest.values()));
+    public boolean constructionBusy(UUID instance){
+        ConstructionStatus value=constructions.get(instance);return value!=null&&value.busy();
     }
     private final Backend backend;
     private final Consumer<Runnable> serverPost;
@@ -113,7 +108,7 @@ public final class SingleplayerSession {
     public void publishInstances(List<InstanceFacts> values) { if(active) instances=Collections.unmodifiableList(new ArrayList<>(values)); }
     public void publishCaptures(List<CaptureStatus> values) { if(active) captures=Collections.unmodifiableList(new ArrayList<>(values)); }
     public void ready(boolean value) { ready=value; }
-    public void close() { active=false; ready=false; instances=Collections.emptyList(); captures=Collections.emptyList(); restores=Collections.emptyList(); }
+    public void close() { active=false; ready=false; instances=Collections.emptyList(); captures=Collections.emptyList(); constructions=Collections.emptyMap(); }
     private <T> void submit(Consumer<Consumer<Outcome<T>>> action, Consumer<Outcome<T>> reply) {
         if(!ready()) throw new IllegalStateException("单人世界正在准备或已关闭");
         serverPost.accept(()->{

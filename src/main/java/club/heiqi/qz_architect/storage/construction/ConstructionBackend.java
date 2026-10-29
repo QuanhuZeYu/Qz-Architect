@@ -13,7 +13,7 @@ import club.heiqi.qz_architect.core.content.RecordRef;
 import club.heiqi.qz_architect.core.construction.BuildJob;
 import club.heiqi.qz_architect.core.construction.ConstructionCapability;
 import club.heiqi.qz_architect.core.construction.ConstructionOrder;
-import club.heiqi.qz_architect.core.construction.ScanJob;
+import club.heiqi.qz_architect.core.construction.ConstructionData;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.ContentRegistry;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
@@ -27,21 +27,21 @@ public final class ConstructionBackend implements BuildJob.Backend {
     private static final int MAXIMUM_ROWS=4096;
     private final InstanceFacts facts;
     private final BlueprintLibrary library;
-    private final ContentRegistry<ScanJob.Capability> registry;
+    private final ContentRegistry<ConstructionData.Capability> registry;
     private final ConstructionOrder order;
     private final long cellBytes;
     private final Set<String> supportingAttachments;
     private BodyReader body;
     private Path card;
     private BasicFileAttributes version;
-    private List<ScanJob.Target> candidates=Collections.emptyList();
+    private List<ConstructionData.Target> candidates=Collections.emptyList();
     private int cursor;
     private long ordinal,rows,bodyRows;
     private BodyReader.AttachmentScanCursor attachments;
     private RecordRef attachment;
     private boolean bodyDone,exhausted;
     private volatile boolean cancelled;
-    public ConstructionBackend(InstanceFacts facts,BlueprintLibrary library,ContentRegistry<ScanJob.Capability> registry,long cellBytes,Set<String> supportingAttachments){
+    public ConstructionBackend(InstanceFacts facts,BlueprintLibrary library,ContentRegistry<ConstructionData.Capability> registry,long cellBytes,Set<String> supportingAttachments){
         this.facts=facts;this.library=library;this.registry=registry;this.cellBytes=cellBytes;this.supportingAttachments=Collections.unmodifiableSet(new java.util.HashSet<>(supportingAttachments));order=new ConstructionOrder(facts);
     }
     private void active(){if(cancelled)throw new java.util.concurrent.CancellationException("实例后台已停止");}
@@ -62,10 +62,10 @@ public final class ConstructionBackend implements BuildJob.Backend {
         if(cursor<candidates.size())return true;
         ConstructionOrder.Box box=order.nextOrdered(MAXIMUM_ROWS);
         if(box==null){bodyDone=true;return false;}
-        List<ScanJob.Target> next=new ArrayList<>();
-        body.readCellRefs(box.low[0],box.low[1],box.low[2],box.high[0],box.high[1],box.high[2],(x,y,z,ref)->next.add(new ScanJob.Target(x,y,z,ref)));
+        List<ConstructionData.Target> next=new ArrayList<>();
+        body.readCellRefs(box.low[0],box.low[1],box.low[2],box.high[0],box.high[1],box.high[2],(x,y,z,ref)->next.add(new ConstructionData.Target(x,y,z,ref)));
         // 行中只有一个局部轴变化；页枚举沿局部正向，镜像后反转即为世界次轴正向。
-        if(next.size()>1){ScanJob.Target a=next.get(0),b=next.get(next.size()-1);int third=(facts.construction.axis.ordinal()+2)%3;
+        if(next.size()>1){ConstructionData.Target a=next.get(0),b=next.get(next.size()-1);int third=(facts.construction.axis.ordinal()+2)%3;
             if(facts.transform.cell(a.x,a.y,a.z)[third]>facts.transform.cell(b.x,b.y,b.z)[third])Collections.reverse(next);}
         candidates=next;cursor=0;return true;
     }
@@ -75,11 +75,11 @@ public final class ConstructionBackend implements BuildJob.Backend {
         List<BuildJob.Work> selected=new ArrayList<>();
         while(selected.size()<MAXIMUM_ROWS){
             active();if(!candidates())break;
-            ScanJob.Target candidate=candidates.get(cursor);
-            ScanJob.Prepared prepared=ScanPreparation.prepare(body,Collections.singletonList(candidate),available-bytes,cellBytes);
+            ConstructionData.Target candidate=candidates.get(cursor);
+            ConstructionData.Prepared prepared=ConstructionPreparation.prepare(body,Collections.singletonList(candidate),available-bytes,cellBytes);
             minimum=prepared.minimum;if(prepared.targets.isEmpty())break;
-            ScanJob.Target target=prepared.targets.get(0);ContentRecord content=target.content;
-            ScanJob.Capability capability=content.ref.partition.equals(ContentRecord.ENTRY)?registry.find(content.contract):null;
+            ConstructionData.Target target=prepared.targets.get(0);ContentRecord content=target.content;
+            ConstructionData.Capability capability=content.ref.partition.equals(ContentRecord.ENTRY)?registry.find(content.contract):null;
             selected.add(new BuildJob.Work(ordinal,target,content,capability instanceof ConstructionCapability?(ConstructionCapability)capability:null,prepared.bytes));ordinal=Math.incrementExact(ordinal);
             bytes=Math.addExact(bytes,prepared.bytes);cursor++;
             if(System.nanoTime()>=deadline)break;

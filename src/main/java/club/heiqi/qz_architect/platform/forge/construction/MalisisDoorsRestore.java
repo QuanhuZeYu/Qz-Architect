@@ -6,7 +6,6 @@ import java.util.Map;
 import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsContracts;
 import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsContracts.Definition;
 import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsContracts.Family;
-import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsState;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.ContentRegistry;
 import club.heiqi.qz_architect.core.content.SemanticValue;
@@ -46,14 +45,14 @@ final class MalisisDoorsRestore implements ForgeSemanticRestore.Capability {
         ForgeCreativeRestoreContent.Cell source,SpatialTransform transform,long workspaceLimit)throws IOException{
         if(owner!=reader||orientation!=transform){neighbors.clear();owner=reader;orientation=transform;}
         Definition definition=MalisisDoorsContracts.source(source.identity);
-        int metadata=metadata(source.identity,source.metadata,transform);
-        boolean oriented=metadata>=0;
-        if(oriented&&!transform.isTranslation()&&(definition.family==Family.DOOR||definition.family==Family.CUSTOM_DOOR)){
-            Source other=neighbor(reader,x,y+((source.metadata&8)==0?1:-1),z,workspaceLimit);
-            oriented=other!=null&&source.identity.equals(other.identity)&&((source.metadata^other.metadata)&8)!=0
-                &&other.materialsSupported&&metadata(other.identity,other.metadata,transform)>=0;
-            if(oriented&&definition.family==Family.CUSTOM_DOOR)oriented=MalisisDoorsNbtRestore.customMaterials(source.tag,transform);
-        }
+        int[] offset=MalisisDoorsStateCodec.companionOffset(source.identity,source.metadata);
+        Source other=offset==null||transform.isTranslation()?null:neighbor(reader,Math.addExact(x,offset[0]),
+            Math.addExact(y,offset[1]),Math.addExact(z,offset[2]),workspaceLimit);
+        int metadata=MalisisDoorsStateCodec.targetMetadata(source.identity,source.metadata,transform,
+            other==null?null:other.identity,other==null?-1:other.metadata);
+        boolean oriented=metadata>=0&&(other==null||other.materialsSupported);
+        if(oriented&&!transform.isTranslation()&&definition.family==Family.CUSTOM_DOOR)
+            oriented=MalisisDoorsNbtRestore.customMaterials(source.tag,transform);
         // 方向变换与坐标重定位各按职责执行；任一嵌套状态表达失败时，整格方向统一沿用来源。
         SpatialTransform orientation=oriented?transform:SpatialTransform.identity(1,1,1);
         MalisisDoorsNbtRestore.Context context=new MalisisDoorsNbtRestore.Context(this,reader,x,y,z,source.tag,transform,workspaceLimit);
@@ -63,13 +62,6 @@ final class MalisisDoorsRestore implements ForgeSemanticRestore.Capability {
         }
         if(source.tag!=null&&tag==null)throw new IOException("MalisisDoors来源实体链接不能重定位："+source.identity);
         return new ForgeCreativeRestoreContent.Cell(source.identity,oriented?metadata:source.metadata,tag,source.implementation);
-    }
-    static int metadata(String identity,int metadata,SpatialTransform transform){
-        if(transform.isTranslation())return metadata;
-        Definition definition=MalisisDoorsContracts.source(identity);
-        if(definition==null)return ForgeVanillaStateCodec.transformSpatial(identity,metadata,transform);
-        SemanticValue state=MalisisDoorsStateCodec.decode(identity,metadata);
-        return MalisisDoorsStateCodec.encode(definition.contract,MalisisDoorsState.transform(definition.contract,state,transform));
     }
     /** 邻格缓存保留身份、原始 metadata 与材质能力结论；NBT 在解码后释放，完整 creative 来源优先于语义重组。 */
     Source neighbor(BodyReader reader,long x,long y,long z,long limit)throws IOException{

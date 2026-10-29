@@ -17,6 +17,8 @@ import net.minecraft.nbt.NBTTagDouble;
 import net.minecraft.nbt.NBTTagFloat;
 import net.minecraft.nbt.NBTTagList;
 import club.heiqi.qz_architect.core.construction.CreativeRestoreJob;
+import club.heiqi.qz_architect.core.construction.ConstructionStatus.Stage;
+import club.heiqi.qz_architect.core.construction.ConstructionStatus.Diagnostic;
 import club.heiqi.qz_architect.core.construction.ConstructionUnits;
 import club.heiqi.qz_architect.core.construction.ConstructionSliceSpool;
 import club.heiqi.qz_architect.core.content.ContentRecord;
@@ -33,7 +35,7 @@ import club.heiqi.qz_architect.storage.png.PngCardReader;
  * 局部错误记录并跳过；文件版本变化或清单 I/O 失败时结束作业。 */
 final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private static final int[] PHASES={0,1,3,4,5,2};
-    private static final String[] NAMES={"流式恢复方块","恢复全部TE","重建光照","发布世界更新","核验恢复结果","恢复实体"};
+    private static final Stage[] STAGES={Stage.BLOCKS,Stage.TILE_ENTITIES,Stage.LIGHTING,Stage.NOTIFICATIONS,Stage.VERIFYING,Stage.ENTITIES};
     private final InstanceFacts facts;
     private final BlueprintLibrary library;
     private final ForgeCreativeRestoreWorld world;
@@ -41,7 +43,6 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private final ForgeSemanticRestore semantics=new ForgeSemanticRestore();
     private ForgeConstructionAttachments attachments;
     private ForgeConstructionAttachments.Unit unit;
-    private long lastIndexProgress;
     private String attachmentDiagnostic="";
     private final List<Work> prepared=new ArrayList<>();
     private long preparedBytes;
@@ -56,8 +57,9 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private BodyReader reader;
     private volatile boolean cancelled;
     private volatile long errors,total;
+    private volatile Diagnostic firstProblem;
     private long chunkNotReady;
-    private volatile String detail="打开流式恢复来源";
+    private volatile Stage currentStage=Stage.PREPARING;
     private int stage,outstanding;
     private boolean blocksEnded;
     private long entityOrdinal,lightX,lightZ,minLightX,minLightZ,maxLightX,maxLightZ;
@@ -72,12 +74,14 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     }
     private void check(){if(cancelled)throw new java.util.concurrent.CancellationException("创造恢复已取消");}
     @Override public void cancel(){cancelled=true;}
-    @Override public String detail(){return detail;}
+    @Override public Stage stage(){return currentStage;}
     @Override public String diagnostics(){return attachmentDiagnostic;}
     @Override public long total(){return total;}
     @Override public long errors(){return errors;}
+    @Override public Diagnostic firstProblem(){return firstProblem;}
     @Override public synchronized void problem(Throwable error){
         errors=Math.incrementExact(errors);
+        if(firstProblem==null)firstProblem=Diagnostic.exception(Diagnostic.Kind.ITEM,"",error);
         Throwable cause=error instanceof ForgeConstructionChunks.ChunkNotReadyException?error:error.getCause();
         // 区块就绪缺口按类型汇总；伴随资源清理异常时记录完整堆栈。
         if(cause instanceof ForgeConstructionChunks.ChunkNotReadyException&&error.getSuppressed().length==0&&cause.getSuppressed().length==0){
@@ -249,7 +253,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         unchanged();
         if(attachments==null){ensureDirectory();attachments=new ForgeConstructionAttachments(facts,units,reader,directory,this::check,this::problem);}
         if(!attachments.advance(deadline)){
-            long now=System.nanoTime();if(now-lastIndexProgress>=java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(200)){detail=attachments.progress();lastIndexProgress=now;}
+            currentStage=Stage.INDEXING_ATTACHMENTS;
             unchanged();return empty(512,false,false);
         }
         List<CreativeRestoreJob.Operation> operations=new ArrayList<>();List<Work> batchWork=new ArrayList<>();
@@ -316,7 +320,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
             if(first==null)first=work;
             operations.add(work.operation());batchWork.add(work);occupied+=workCharge;
         }
-        unchanged();detail=stage<NAMES.length?NAMES[stage]:"恢复清单已消费";
+        unchanged();currentStage=stage<STAGES.length?STAGES[stage]:Stage.CLOSING;
         return operations.isEmpty()?empty(minimum,stage==PHASES.length,false):publish(operations,batchWork,occupied);
     }
     private void advanceLight(){
@@ -366,7 +370,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
             }
             prepared.add(work);preparedBytes+=charged;total=Math.incrementExact(total);
         }
-        unchanged();detail="流式准备16³建造单元（已就绪 "+prepared.size()+" 格）";
+        unchanged();currentStage=Stage.BLOCKS;
         return empty(minimum,false,false);
     }
     /** 完整单元或已达额度的部分交接宿主，当前解码工作区由后台继续独占。 */
@@ -374,7 +378,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         unchanged();List<CreativeRestoreJob.Operation> result=new ArrayList<>(prepared.size());
         List<Work> work=new ArrayList<>(prepared);
         for(Work item:work)result.add(item.operation());
-        long bytes=preparedBytes;prepared.clear();preparedBytes=0;detail="合批恢复16³建造单元";
+        long bytes=preparedBytes;prepared.clear();preparedBytes=0;currentStage=Stage.BLOCKS;
         return publish(result,work,bytes);
     }
     private synchronized void summarizeChunkNotReady(){

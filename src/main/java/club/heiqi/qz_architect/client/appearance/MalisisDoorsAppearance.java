@@ -55,6 +55,7 @@ public final class MalisisDoorsAppearance {
         for (String name : names) {
             AppearanceStates.registry().register(name, "malisisdoors:states", null, MalisisDoorsAppearance::state);
             AppearanceSnapshots.registry().register(name, "malisisdoors:snapshot", null, MalisisDoorsSnapshot::extract);
+            MalisisDoorsAppearanceTransform.register(name);
         }
         snapshotsInstalled = true;
     }

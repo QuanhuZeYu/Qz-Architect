@@ -99,12 +99,8 @@ final class CreativeMaterialSupply implements JobScheduler.Job {
     private JobStep finish(String failure){
         finished=true;page=null;
         if(!failure.isEmpty()&&moved==0){reply.accept(Outcome.failed(failure));return JobStep.DONE;}
-        String message=failure;
-        if(unavailable)message=append(message,"部分物品暂缺精确重建能力，已保留材料缺口");
-        if(unresolved>0)message=append(message,"仍有 "+unresolved+" 项内容尚未解算");
-        reply.accept(Outcome.ok(new Materials.Result(fixed.id,message.isEmpty()?Materials.Code.OK:Materials.Code.PARTIAL,
-            moved,requested,data.container(fixed.id).revision(),message)));
+        reply.accept(Outcome.ok(new Materials.Result(fixed.id,failure.isEmpty()&&!unavailable&&unresolved==0?Materials.Code.OK:Materials.Code.PARTIAL,
+            moved,requested,data.container(fixed.id).revision(),unresolved,unavailable,failure)));
         return JobStep.DONE;
     }
-    private static String append(String message,String detail){return message.isEmpty()?detail:message+"；"+detail;}
 }

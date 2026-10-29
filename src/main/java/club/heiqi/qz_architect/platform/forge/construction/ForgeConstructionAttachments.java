@@ -77,7 +77,6 @@ final class ForgeConstructionAttachments implements AutoCloseable {
             return false;
         }finally{indexNanos+=System.nanoTime()-started;}
     }
-    String progress(){return "顺序整理附件索引 "+source.position()+" / "+reader.attachmentCount();}
     String diagnostic(){return "attachmentIndexRows="+source.position()+" attachmentGroupedRows="+indexedRows
         +" attachmentIndexNs="+indexNanos+" attachmentUnitRows="+unitRows;}
 

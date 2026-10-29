@@ -9,12 +9,13 @@ import net.minecraft.tileentity.TileEntityChest;
 import net.minecraft.world.WorldServer;
 import net.minecraftforge.common.util.ForgeDirection;
 import club.heiqi.qz_architect.core.construction.ConstructionCapability;
+import club.heiqi.qz_architect.core.construction.ConstructionStatus.Mode;
 import club.heiqi.qz_architect.core.construction.ConstructionCapability.Action;
 import club.heiqi.qz_architect.core.construction.ConstructionCapability.Placement;
 import club.heiqi.qz_architect.core.construction.ConstructionCapability.Outcome;
 import club.heiqi.qz_architect.core.construction.ConstructionCapability.Disposition;
-import club.heiqi.qz_architect.core.construction.ScanJob.Actual;
-import club.heiqi.qz_architect.core.construction.ScanJob.Target;
+import club.heiqi.qz_architect.core.construction.ConstructionData.Actual;
+import club.heiqi.qz_architect.core.construction.ConstructionData.Target;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.platform.forge.content.ForgeVanillaStateCodec;
 
@@ -22,10 +23,10 @@ import club.heiqi.qz_architect.platform.forge.content.ForgeVanillaStateCodec;
 public final class ForgeConstructionWorld implements ConstructionCapability.Source {
     private final Thread host=Thread.currentThread();
     private final ForgeMetadataStorage metadataStorage = new ForgeMetadataStorage();
-    private final InstanceFacts fixed;private final WorldServer world;private final ForgeConstructionChunks chunks;private final long cellBytes;private boolean closed;
-    public ForgeConstructionWorld(InstanceFacts fixed,WorldServer world){
+    private final InstanceFacts fixed;private final Mode mode;private final WorldServer world;private final ForgeConstructionChunks chunks;private final long cellBytes;private boolean closed;
+    public ForgeConstructionWorld(InstanceFacts fixed,WorldServer world,Mode mode){
         if(world==null||world.isRemote||world.provider.dimensionId!=fixed.dimension)throw new IllegalArgumentException("建造实例世界不符");
-        this.fixed=fixed;this.world=world;this.chunks=new ForgeConstructionChunks(world);
+        this.fixed=fixed;this.mode=java.util.Objects.requireNonNull(mode);this.world=world;this.chunks=new ForgeConstructionChunks(world);
         long longest=0;for(Object block:Block.blockRegistry){String name=(String)Block.blockRegistry.getNameForObject(block);if(name!=null)longest=Math.max(longest,name.length());}
         this.cellBytes=Math.addExact(Math.addExact(224L,Math.multiplyExact(longest,2L)),ForgeVanillaStateCodec.maximumStateBytes());
     }
@@ -66,8 +67,8 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
     private static Outcome unchanged(String reason){return new Outcome(Disposition.UNCHANGED,false,Collections.emptyList(),Collections.emptyList(),reason);}
     @Override public Outcome execute(Action action)throws IOException{
         requireHost();if(world.captureBlockSnapshots)return unchanged("世界正在捕获其他动作，未发起写入");
-        if(action.force&&fixed.type!=InstanceFacts.Type.CREATIVE)throw new IOException("生存实例不得执行强制覆盖");
-        boolean survival=fixed.type==InstanceFacts.Type.SURVIVAL,allSatisfied=true,allAir=true;
+        if(action.force&&mode!=Mode.CREATIVE)throw new IOException("生存实例不得执行强制覆盖");
+        boolean survival=mode==Mode.SURVIVAL,allSatisfied=true,allAir=true;
         List<int[]> positions=new ArrayList<>();List<Block> blocks=new ArrayList<>();
         int[] metadata=new int[action.placements.size()];int prepared=0;
         for(Placement member:action.placements){

@@ -5,6 +5,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.UUID;
+import club.heiqi.qz_architect.core.construction.ConstructionStatus.State;
+import club.heiqi.qz_architect.core.construction.ConstructionStatus.Stage;
+import club.heiqi.qz_architect.core.construction.ConstructionStatus.Diagnostic;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -19,7 +23,6 @@ import club.heiqi.qz_architect.core.job.JobStep;
  * 两批资料共用一个后台所有者：宿主执行 A 时准备 B，A 提交后优先确认 A。
  * stop 请求取消，后台清理结束后发布终态，已写世界保留实际结果。 */
 public final class CreativeRestoreJob implements JobScheduler.Job {
-    public enum State { RUNNING, COMPLETE, COMPLETE_WITH_ERRORS, CANCELLED, FAILED }
     public interface Operation {
         void apply() throws IOException;
         /** 0方块、1最终TE、2实体、3光照、4通知、5核验、6类型预检。 */
@@ -46,12 +49,13 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         /** 与所有 Completion、close 共用串行后台槽，同阶段可前瞻，跨阶段等待旧批确认。
          * 非空 Next 的资料与结果提交归本批 Completion 负责。 */
         Next next(long available,long limit,long workNanos) throws IOException;
-        String detail();
+        Stage stage();
         /** 后台收尾完成后读取的终态效率数据。 */
         default String diagnostics(){return "";}
         /** 动作总量随流式发现增长，错误在此汇总计数，具体上下文归平台日志记录。 */
         long total();
         long errors();
+        Diagnostic firstProblem();
         void problem(Throwable error);
         void cancel();
         void close() throws IOException;
@@ -71,6 +75,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         RestoreWorkerLane.Ticket<Boolean> acknowledging;
         void clear(){operations=Collections.emptyList();completion=null;reading=null;acknowledging=null;}
     }
+    public final UUID instance;
     private final Backend backend;
     private final WorldAccess world;
     private final JobScheduler scheduler;
@@ -84,7 +89,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
     private volatile State state=State.RUNNING;
     private volatile boolean stopped,detached;
     private volatile long completed,total;
-    private volatile String detail="准备原始恢复资料";
+    private volatile Stage stage=Stage.PREPARING;
     private volatile Throwable failure;
     private Batch active,preparing,acknowledging;
     private RestoreWorkerLane.Ticket<Long> opening;
@@ -93,9 +98,9 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
     private int pipelinePeakSlots;
     private boolean prepared,exhausted,closing,worldDirty,flushing;
 
-    public CreativeRestoreJob(Backend backend,WorldAccess world,ExecutorService worker,JobScheduler scheduler,
+    public CreativeRestoreJob(UUID instance,Backend backend,WorldAccess world,ExecutorService worker,JobScheduler scheduler,
         SnapshotBudget budget,Consumer<CreativeRestoreJob> listener,ConstructionMeasurement measurement,LongSupplier readBudget){
-        this.backend=Objects.requireNonNull(backend);this.world=Objects.requireNonNull(world);
+        this.instance=Objects.requireNonNull(instance);this.backend=Objects.requireNonNull(backend);this.world=Objects.requireNonNull(world);
         this.scheduler=Objects.requireNonNull(scheduler);this.budget=Objects.requireNonNull(budget);
         this.listener=Objects.requireNonNull(listener);this.measurement=Objects.requireNonNull(measurement);
         this.readBudget=Objects.requireNonNull(readBudget);
@@ -105,38 +110,45 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
     /** 进度单位是已尝试的世界动作，包含更新和核验；total 随来源读取累计。 */
     public long completed(){return completed;}
     public long total(){return total;}
-    public String detail(){long errors=backend.errors();return state==State.RUNNING&&errors>0?detail+"；已记录错误："+errors:detail;}
+    public boolean settled(){return closedCompletion.isDone();}
+    public ConstructionStatus status(){
+        List<Diagnostic> diagnostics=new ArrayList<>(2);Diagnostic first=backend.firstProblem();
+        if(first!=null)diagnostics.add(first);
+        if(failure!=null)diagnostics.add(Diagnostic.exception(Diagnostic.Kind.FAILURE,"",failure));
+        return new ConstructionStatus(instance,ConstructionStatus.Mode.CREATIVE,state,state==State.STOPPING?Stage.CLOSING:stage,completed,total,
+            ConstructionStatus.Statistics.creative(backend.errors()),diagnostics);
+    }
     public Throwable failure(){return failure;}
     /** 宿主等待后台时仍观察热开关与流式来源进度。 */
     public void refreshMeasurement(){
         measurement.stamp();
         if(state==State.RUNNING&&!detached&&!closing&&backgroundPending()){
-            String progress=backend.detail();long errors=backend.errors();
-            if(!progress.equals(detail)||reportedErrors!=errors){detail=progress;reportedErrors=errors;listener.accept(this);}
+            Stage progress=backend.stage();long errors=backend.errors();
+            if(progress!=stage||reportedErrors!=errors){stage=progress;reportedErrors=errors;listener.accept(this);}
         }
     }
-    public void stop(){if(state!=State.RUNNING)return;stopped=true;backend.cancel();scheduler.wake(this);}
+    public void stop(){if(!state.canStop())return;stopped=true;state=State.STOPPING;stage=Stage.CLOSING;backend.cancel();listener.accept(this);scheduler.wake(this);}
     private long workNanos(){return Math.max(1,readBudget.getAsLong());}
     @Override public JobStep advance(long deadline){
         if(Thread.currentThread()!=host)throw new IllegalStateException("创造恢复只能在服务器宿主线程推进");
         long started=measurement.stamp();
         try{
-            long beforeCompleted=completed,beforeTotal=total;String beforeDetail=detail;
+            long beforeCompleted=completed,beforeTotal=total;Stage beforeStage=stage;State beforeState=state;
             JobStep step;
             do{step=advanceOne(deadline);}while(step==JobStep.CONTINUE&&System.nanoTime()<deadline);
             long errors=backend.errors();
-            if(state==State.RUNNING&&!detached&&(beforeCompleted!=completed||beforeTotal!=total||!beforeDetail.equals(detail)||reportedErrors!=errors)){
+            if(!settled()&&!detached&&(beforeCompleted!=completed||beforeTotal!=total||beforeStage!=stage||beforeState!=state||reportedErrors!=errors)){
                 reportedErrors=errors;listener.accept(this);
             }
             return step;
         }finally{
             try{if((!stopped&&failure==null)||!backgroundPending())flushWorld(deadline);}
-            finally{measurement.host(started);if(state!=State.RUNNING)measurement.finish(state.name(),diagnostics());}
+            finally{measurement.host(started);if(settled())measurement.finish(state.name(),diagnostics());}
         }
     }
     private boolean flushWorld(long deadline){
         if(!worldDirty){flushing=false;return true;}
-        if(state!=State.RUNNING||closing||detached){worldDirty=false;flushing=false;return true;}
+        if(!state.busy()||closing||detached){worldDirty=false;flushing=false;return true;}
         flushing=true;if(System.nanoTime()>=deadline)return false;
         try{if(!world.flush(deadline))return false;worldDirty=false;flushing=false;return true;}
         catch(IOException|RuntimeException error){
@@ -157,7 +169,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         }
         if(preparing!=null&&preparing.reading!=null&&preparing.reading.result.isDone()){
             Batch batch=preparing;RestoreWorkerLane.Ticket<Next> ticket=batch.reading;batch.reading=null;
-            Next next=receive(ticket);total=backend.total();detail=backend.detail();batch.minimum=Math.max(1,next.minimum);
+            Next next=receive(ticket);total=backend.total();stage=backend.stage();batch.minimum=Math.max(1,next.minimum);
             if(!next.operations.isEmpty()){
                 if(next.completion==null||next.bytes<0||next.bytes>batch.held)throw new IllegalStateException("创造恢复批次交接额度或确认责任非法");
                 batch.operations=next.operations;batch.completion=next.completion;
@@ -171,7 +183,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         }
     }
     private JobStep advanceOne(long deadline){
-        if(state!=State.RUNNING||detached)return JobStep.DONE;
+        if(settled()||detached)return JobStep.DONE;
         try{
             if(cleanup!=null){
                 if(!cleanup.result.isDone())return JobStep.WAIT;
@@ -258,7 +270,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
     }
     private JobStep beginClose(){
         if(closing)return JobStep.WAIT;
-        closing=true;budget.forget(this);
+        closing=true;state=State.STOPPING;stage=Stage.CLOSING;listener.accept(this);budget.forget(this);
         try{world.close();}catch(IOException|RuntimeException error){record(error);}
         cleanup=lane.submit(()->{backend.close();return null;},value->false,2,false,true);
         return cleanup.result.isDone()?JobStep.CONTINUE:JobStep.WAIT;
@@ -267,14 +279,13 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         releaseAll();budget.forget(this);budget.releaseSession(this);
         if(failure==null&&!stopped&&completed!=total)record(new IOException("恢复清单未完整执行"));
         state=failure!=null?State.FAILED:stopped?State.CANCELLED:backend.errors()>0?State.COMPLETE_WITH_ERRORS:State.COMPLETE;
-        detail=state==State.COMPLETE?"复原完成":state==State.COMPLETE_WITH_ERRORS?"恢复遍历结束；已记录错误："+backend.errors()+"，保留已恢复现场":state==State.CANCELLED?"已取消，保留已恢复现场":"恢复失败："+failure.getMessage();
-        closedCompletion.complete(null);listener.accept(this);return JobStep.DONE;
+        stage=Stage.FINISHED;complete();listener.accept(this);return JobStep.DONE;
     }
     /** 停机时由宿主立即释放世界，所有票据结束后通过完成回调排尾关闭后台资源。 */
     public CompletableFuture<Void> close(){
         if(Thread.currentThread()!=host)throw new IllegalStateException("创造恢复关闭必须在宿主线程");
-        if(detached||state!=State.RUNNING)return closedCompletion;
-        long started=measurement.stamp();detached=true;stopped=true;backend.cancel();
+        if(detached||settled())return closedCompletion;
+        long started=measurement.stamp();detached=true;stopped=true;state=State.STOPPING;stage=Stage.CLOSING;backend.cancel();
         try{world.close();}catch(IOException|RuntimeException error){record(error);}
         List<RestoreWorkerLane.Ticket<?>> tickets=new ArrayList<>();
         if(opening!=null)tickets.add(opening);
@@ -298,9 +309,10 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
     }
     private void finishDetached(){
         releaseAll();budget.forget(this);budget.releaseSession(this);
-        state=failure==null?State.CANCELLED:State.FAILED;detail="服务器停机，恢复资源已收尾";
-        try{measurement.finish(state.name(),diagnostics());}finally{closedCompletion.complete(null);}
+        state=failure==null?State.CANCELLED:State.FAILED;stage=Stage.FINISHED;
+        try{measurement.finish(state.name(),diagnostics());}finally{complete();}
     }
+    private void complete(){if(failure==null)closedCompletion.complete(null);else closedCompletion.completeExceptionally(failure);}
     private void release(Batch batch){batch.clear();if(batch.held!=0){budget.release(batch.held);batch.held=0;}}
     private void releaseAll(){
         if(active!=null){release(active);active=null;}
@@ -309,5 +321,8 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         if(openingHeld!=0){budget.release(openingHeld);openingHeld=0;}opening=null;cleanup=null;
     }
     private String diagnostics(){return backend.diagnostics()+" pipelinePeakSlots="+pipelinePeakSlots+" prefetchBatches="+prefetchBatches+" hostWhileBackgroundSteps="+hostWhileBackgroundSteps;}
-    private synchronized void record(Throwable error){if(failure==null)failure=error;else if(failure!=error)failure.addSuppressed(error);}
+    private synchronized void record(Throwable error){
+        if(failure==null)failure=error;else if(failure!=error)failure.addSuppressed(error);
+        if(state.busy()){state=State.STOPPING;stage=Stage.CLOSING;}
+    }
 }

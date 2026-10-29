@@ -5,6 +5,8 @@ import java.util.Map;
 import club.heiqi.qz_architect.content.vanilla.VanillaBlockState;
 import club.heiqi.qz_architect.content.vanilla.VanillaBlockState.Kind;
 import club.heiqi.qz_architect.content.vanilla.VanillaContracts;
+import club.heiqi.qz_architect.content.vanilla.VanillaSpatialState;
+import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 
@@ -19,7 +21,21 @@ public final class ForgeVanillaStateCodec {
     /** 完整来源在 Forge 边界解释，SOURCE 记录与捕获来源共用姿态入口。 */
     public static SemanticValue decodeSpatial(String identity,int metadata){return ForgeSpatialStateCodec.decode(identity,metadata);}
     public static int encodeSpatial(String identity,SemanticValue state){return ForgeSpatialStateCodec.encode(identity,state);}
-    public static int transformSpatial(String identity,int metadata,club.heiqi.qz_architect.core.space.SpatialTransform transform){return ForgeSpatialStateCodec.transform(identity,metadata,transform);}
+    public static int transformSpatial(String identity,int metadata,SpatialTransform transform){return ForgeSpatialStateCodec.transform(identity,metadata,transform);}
+    public static int[] companionOffset(String identity,int metadata){
+        return VanillaSpatialState.companionOffset(identity,decodeSpatial(identity,metadata));
+    }
+    /** 两个消费域共用成员完整性与编码裁决；负值要求整格保留来源姿态。 */
+    public static int targetSpatial(String identity,int metadata,SpatialTransform transform,
+        String adjacentIdentity,int adjacentMetadata){
+        if(transform.isTranslation())return metadata;
+        int target=transformSpatial(identity,metadata,transform);
+        if(target<0||companionOffset(identity,metadata)==null)return target;
+        if(!identity.equals(adjacentIdentity))return -1;
+        SemanticValue state=decodeSpatial(identity,metadata),other=decodeSpatial(adjacentIdentity,adjacentMetadata);
+        return VanillaSpatialState.matchesCompanion(identity,state,other)
+            &&transformSpatial(adjacentIdentity,adjacentMetadata,transform)>=0?target:-1;
+    }
     private static Map<Kind,SemanticValue[]> states(){
         Map<Kind,SemanticValue[]> result=new EnumMap<>(Kind.class);
         for(Kind kind:Kind.values()){

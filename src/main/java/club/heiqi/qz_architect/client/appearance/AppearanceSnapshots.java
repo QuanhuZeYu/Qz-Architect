@@ -12,14 +12,20 @@ public final class AppearanceSnapshots {
     private static final ContentRegistry<Capability> REGISTRY = new ContentRegistry<>("appearance-snapshot");
     private AppearanceSnapshots() { }
     public static ContentRegistry<Capability> registry() { return REGISTRY; }
-    public static long revision() { return REGISTRY.revision(); }
+    /** 共享外观资料与网格沿同一能力版本失效；各职责的注册版本都只递增。 */
+    public static long revision() { return Math.addExact(REGISTRY.revision(), Math.addExact(AppearanceStates.revision(), AppearanceTransforms.revision())); }
+    public static ContentRegistry<Capability> snapshot() { return REGISTRY.snapshot(); }
     public static SemanticValue snapshot(ContentReader reader, long x, long y, long z, ContentRecord record) throws IOException {
-        Capability capability = REGISTRY.find(record.contract);
+        return snapshot(snapshot(), reader, x, y, z, record);
+    }
+    /** 后台一轮来源读取使用调用方持有的稳定注册快照。 */
+    public static SemanticValue snapshot(ContentRegistry<Capability> capabilities, ContentReader reader, long x, long y, long z, ContentRecord record) throws IOException {
+        Capability capability = capabilities.find(record.contract);
         SemanticValue source = null;
         if ("forge:block_source".equals(record.contract)) {
             source = record.value;
             SemanticValue identity = field(source, "identity");
-            capability = identity != null && identity.type == SemanticValue.Type.TEXT ? REGISTRY.find(identity.text()) : null;
+            capability = identity != null && identity.type == SemanticValue.Type.TEXT ? capabilities.find(identity.text()) : null;
         } else if (capability != null) {
             final SemanticValue[] saved = { null };
             reader.readAttachments(x, y, z, attachment -> {

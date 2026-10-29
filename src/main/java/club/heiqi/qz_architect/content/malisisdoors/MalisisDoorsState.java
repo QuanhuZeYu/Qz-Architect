@@ -32,6 +32,16 @@ public final class MalisisDoorsState {
         }
         return result;
     }
+    /** 普通门与定制门只关联来源中实际存在的另一半，组成判断供预览与复原共用。 */
+    public static int[] companionOffset(String contract,SemanticValue state) {
+        Definition definition=MalisisDoorsContracts.contract(contract);
+        if(state==null||definition==null||(definition.family!=Family.DOOR&&definition.family!=Family.CUSTOM_DOOR))return null;
+        return new int[]{0,"upper".equals(text(state,"role"))?-1:1,0};
+    }
+    public static boolean matchesCompanion(SemanticValue state,SemanticValue other) {
+        String role=text(state,"role"),adjacent=text(other,"role");
+        return ("upper".equals(role)&&"lower".equals(adjacent))||("lower".equals(role)&&"upper".equals(adjacent));
+    }
     public static String text(SemanticValue state,String key) {
         SemanticValue value=field(state,key);
         return value!=null && value.type==SemanticValue.Type.TEXT?value.text():null;

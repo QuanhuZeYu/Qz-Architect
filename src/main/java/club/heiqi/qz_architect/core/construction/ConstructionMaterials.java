@@ -8,10 +8,10 @@ import club.heiqi.qz_architect.core.instance.MaterialContainer;
 
 /** 内部结算直接使用权威容器，玩家存取由容器锁管理；按平台明确用量结算，未知结果由作业保留预扣并单列。 */
 public final class ConstructionMaterials implements BuildJob.Materials {
-    private final MaterialContainer container;private final Function<ScanJob.Material,MaterialContainer.Key> identities;
-    public ConstructionMaterials(MaterialContainer container,Function<ScanJob.Material,MaterialContainer.Key> identities){this.container=Objects.requireNonNull(container);this.identities=Objects.requireNonNull(identities);}
-    private Map<String,MaterialContainer.Entry> collect(Iterable<ScanJob.Material> items){
-        Map<String,MaterialContainer.Entry> totals=new LinkedHashMap<>();for(ScanJob.Material item:items){MaterialContainer.Key key=identities.apply(item);MaterialContainer.Entry prior=totals.get(key.key);if(prior!=null&&(!prior.item.identity.equals(key.identity)||prior.item.damage!=key.damage||!java.util.Arrays.equals(prior.item.tag(),key.tag())))throw new IllegalArgumentException("材料精确身份冲突");totals.put(key.key,new MaterialContainer.Entry(key,Math.addExact(prior==null?0:prior.count,item.count)));}return totals;
+    private final MaterialContainer container;private final Function<ConstructionData.Material,MaterialContainer.Key> identities;
+    public ConstructionMaterials(MaterialContainer container,Function<ConstructionData.Material,MaterialContainer.Key> identities){this.container=Objects.requireNonNull(container);this.identities=Objects.requireNonNull(identities);}
+    private Map<String,MaterialContainer.Entry> collect(Iterable<ConstructionData.Material> items){
+        Map<String,MaterialContainer.Entry> totals=new LinkedHashMap<>();for(ConstructionData.Material item:items){MaterialContainer.Key key=identities.apply(item);MaterialContainer.Entry prior=totals.get(key.key);if(prior!=null&&(!prior.item.identity.equals(key.identity)||prior.item.damage!=key.damage||!java.util.Arrays.equals(prior.item.tag(),key.tag())))throw new IllegalArgumentException("材料精确身份冲突");totals.put(key.key,new MaterialContainer.Entry(key,Math.addExact(prior==null?0:prior.count,item.count)));}return totals;
     }
     @Override public boolean available(ConstructionCapability.Action action){
         Map<String,MaterialContainer.Entry> need=collect(action.materials);Math.addExact(container.revision(),need.size());

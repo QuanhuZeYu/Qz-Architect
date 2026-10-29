@@ -1,13 +1,15 @@
 package club.heiqi.qz_architect.client.ui;
 
+import club.heiqi.qz_architect.core.library.BlueprintSummary;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import club.heiqi.qz_architect.core.construction.ConstructionStatus;
 import java.util.UUID;
 import club.heiqi.qz_architect.client.ClientRuntime;
 import club.heiqi.qz_architect.client.ToolController;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession;
-import club.heiqi.qz_architect.storage.png.PngCardReader;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.edit.SceneEditState;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
@@ -17,10 +19,10 @@ import net.minecraft.world.World;
 
 /** 页面会话持有异步查询与动作；回执按页面、世界和查询代核验，失效后丢弃。 */
 final class LibraryBrowser implements AutoCloseable {
-    final Signal<List<PngCardReader.Summary>> cards;
+    final Signal<List<BlueprintSummary>> cards;
     final Signal<List<InstanceFacts>> instances;
-    private final Signal<List<SingleplayerSession.RestoreStatus>> restores;
-    final Signal<PngCardReader.Summary> selected;
+    private final Signal<Map<UUID,ConstructionStatus>> constructions;
+    final Signal<BlueprintSummary> selected;
     final Signal<UUID> selectedInstance, removeConfirm;
     final Signal<Boolean> ready, loading, operating;
     final Signal<String> queryProblem, actionProblem, notice;
@@ -47,7 +49,7 @@ final class LibraryBrowser implements AutoCloseable {
         this.client=client; this.target=target.clone(); this.look=look.clone();
         Minecraft mc=Minecraft.getMinecraft(); world=mc.theWorld; player=mc.thePlayer; dimension=player.dimension; session=client.session();
         cards=page.domain().signal(Collections.emptyList()); instances=page.domain().signal(Collections.emptyList());
-        restores=page.domain().signal(Collections.emptyList());
+        constructions=page.domain().signal(Collections.emptyMap());
         selected=page.domain().signal(null); selectedInstance=page.domain().signal(null); removeConfirm=page.domain().signal(null);
         ready=page.domain().signal(false); loading=page.domain().signal(false); operating=page.domain().signal(false);
         queryProblem=page.domain().signal(""); actionProblem=page.domain().signal(""); notice=page.domain().signal(""); sessionProblem=page.domain().signal("");
@@ -65,7 +67,7 @@ final class LibraryBrowser implements AutoCloseable {
 
     void poll() {
         if(!current())return;
-        if(session!=null)restores.set(session.restores());
+        if(session!=null)constructions.set(session.constructions());
         boolean wasReady=ready.get(); ready.set(session!=null && session.ready()); sessionProblem.set(session==null?"":session.problem());
         if(session!=null && instanceSnapshot!=session.instances()) {
             instanceSnapshot=session.instances(); instances.set(instanceSnapshot);
@@ -101,8 +103,8 @@ final class LibraryBrowser implements AutoCloseable {
                 if(version!=queryVersion)return;
                 loading.set(false);
                 if(result.success()) {
-                    PngCardReader.Summary previous=selected.get(), replacement=null;
-                    if(previous!=null)for(PngCardReader.Summary card:result.value.cards)if(card.identity.id.equals(previous.identity.id)){replacement=card;break;}
+                    BlueprintSummary previous=selected.get(), replacement=null;
+                    if(previous!=null)for(BlueprintSummary card:result.value.cards)if(card.identity.id.equals(previous.identity.id)){replacement=card;break;}
                     cards.set(result.value.cards); next.set(result.value.next); cardPage.set(index); selected.set(replacement);
                     // 仅保存后的回读接纳服务端规范化名称；普通刷新保留未保存草稿。
                     if(synchronizeName && replacement!=null)name.reset(replacement.name);
@@ -112,19 +114,19 @@ final class LibraryBrowser implements AutoCloseable {
         } catch(IllegalStateException error) { inFlight=false; loading.set(false); queryProblem.set(error.getMessage()); }
     }
 
-    void select(PngCardReader.Summary card) {
+    void select(BlueprintSummary card) {
         if(!actionable() || loading.get())return;
-        PngCardReader.Summary previous=selected.get();
+        BlueprintSummary previous=selected.get();
         selected.set(card); deleteConfirm.set(null); actionProblem.set(""); notice.set("");
         if(card==null || previous==null || !previous.identity.equals(card.identity))name.reset(card==null?"":card.name);
     }
     boolean canRename() {
-        PngCardReader.Summary card=selected.get(); SceneEditState.Snapshot draft=name.snapshot().get();
+        BlueprintSummary card=selected.get(); SceneEditState.Snapshot draft=name.snapshot().get();
         return actionable() && !loading.get() && card!=null && !draft.composing && !draft.text.trim().isEmpty() && !draft.text.equals(card.name);
     }
     void rename() {
         if(!canRename())return;
-        PngCardReader.Summary card=selected.get(); String draft=name.text().get();
+        BlueprintSummary card=selected.get(); String draft=name.text().get();
         operating.set(true); actionProblem.set(""); notice.set("library_saving");
         try {
             session.renameBlueprint(card.identity,draft,result->client.post(()->{
@@ -144,7 +146,7 @@ final class LibraryBrowser implements AutoCloseable {
     void cancelDelete() { if(!operating.get())deleteConfirm.set(null); }
     void delete() {
         if(!actionable() || loading.get() || !deleting())return;
-        PngCardReader.Summary card=selected.get();
+        BlueprintSummary card=selected.get();
         operating.set(true); actionProblem.set(""); notice.set("library_deleting");
         try {
             session.deleteBlueprint(card.identity,result->client.post(()->{
@@ -171,7 +173,7 @@ final class LibraryBrowser implements AutoCloseable {
         if(page>=0 && (page==0 || page*32<instances.get().size())) { instancePage.set(page); selectedInstance.set(null); removeConfirm.set(null); }
     }
     void place() {
-        PngCardReader.Summary card=selected.get();
+        BlueprintSummary card=selected.get();
         if(!actionable() || loading.get() || card==null)return;
         operating.set(true); actionProblem.set(""); notice.set("placing");
         try {
@@ -186,9 +188,8 @@ final class LibraryBrowser implements AutoCloseable {
     boolean currentDimension(){InstanceFacts facts=instance();return facts!=null&&facts.dimension==dimension;}
     boolean canRemove(){
         InstanceFacts facts=instance();
-        if(!actionable()||facts==null||facts.constructionBusy())return false;
-        for(SingleplayerSession.RestoreStatus status:restores.get())if(status.instance.equals(facts.id)&&"RUNNING".equals(status.state))return false;
-        return true;
+        if(!actionable()||facts==null)return false;
+        ConstructionStatus status=constructions.get().get(facts.id);return status==null||!status.busy();
     }
     void remove() {
         UUID id=selectedInstance.get();

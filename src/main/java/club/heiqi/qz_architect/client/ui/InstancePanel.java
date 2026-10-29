@@ -6,7 +6,7 @@ import java.util.UUID;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.space.SpatialTransform.Axis;
-import club.heiqi.qz_architect.core.tool.SingleplayerSession;
+import club.heiqi.qz_architect.core.construction.ConstructionStatus;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.control.SceneDialog;
 import club.heiqi.uilib.ui.scene.control.SceneCommand;
@@ -61,7 +61,7 @@ final class InstancePanel implements AutoCloseable {
         club.heiqi.uilib.ui.reactive.Owner factsOwner=page.scope().child();root.own(factsOwner);
         // 回读与作业事实变化主动驱动材料页；桌面和游戏宿主沿同一信号闭环。
         page.domain().effect(factsOwner,()->{
-            selected.get();model.facts.get();model.restore.get();supply.snapshot.get();
+            selected.get();model.facts.get();model.construction.get();supply.snapshot.get();
             port.post(()->{if(!closed&&!closing)pollMaterials();});
         });
         root.bind((runtime,node,bindingOwner)->new BindingActivation(){
@@ -86,7 +86,7 @@ final class InstancePanel implements AutoCloseable {
             SceneNode pair=PanelStyle.row(4);directions.add(pair);
             direction(pair,axis,false);direction(pair,axis,true);
         }
-        ui.text(order,()->model.running()||model.constructionBusy()?text.text("order_locked"):"",true);
+        ui.text(order,()->model.constructionBusy()?text.text("order_locked"):"",true);
         SceneNode restore=ui.card(body);ui.text(restore,()->text.text(model.creative.get()?"restore_title":"survival_title"),false);
         ui.text(restore,()->text.text(!model.creative.get()?"survival_summary":model.originalOrientation()?"restore_summary":"restore_semantic_summary"),true);
         ui.label(restore,"restore_close_hint",true);
@@ -109,26 +109,26 @@ final class InstancePanel implements AutoCloseable {
         SceneNode identity=ui.section(body,"instance_detail",null);
         ui.text(identity,()->{InstanceFacts f=model.facts.get();return f==null?"":text.text("instance",PanelStyle.shortId(f.id),f.dimension);},true);
         SceneNode removal=ui.section(body,"interaction_remove_title","interaction_remove_hint");
-        ui.text(removal,()->model.running()||model.constructionBusy()?text.text("interaction_remove_stop_first"):"",true);
+        ui.text(removal,()->model.constructionBusy()?text.text("interaction_remove_stop_first"):"",true);
         button(ui.actions(removal),"interaction_remove",PanelStyle.ActionStyle.DANGER,model::canRemove,model::askRemove);
         return container;
     }
     private void footer(SceneNode panel){
         SceneNode footer=ui.footer(panel),status=ui.actions(footer);
-        status.bind(NodeBinding.value(()->!PanelStyle.shortViewport(page)||selected.get()!=Section.MATERIALS||model.restore.get()!=null,SceneNode::visible));
-        ui.text(status,()->{SingleplayerSession.RestoreStatus restore=model.restore.get();return restore==null?text.text("restore_idle"):
-            text.text("state_"+restore.state.toLowerCase(Locale.ROOT));},false).size(Size.natural(),Size.natural());
-        ui.text(status,()->{SingleplayerSession.RestoreStatus restore=model.restore.get();return restore==null?"":text.text("restore_progress",restore.completed,restore.total);},true)
+        status.bind(NodeBinding.value(()->!PanelStyle.shortViewport(page)||selected.get()!=Section.MATERIALS||model.construction.get()!=null,SceneNode::visible));
+        ui.text(status,()->{ConstructionStatus restore=model.construction.get();return restore==null?text.text("restore_idle"):
+            text.text("state_"+restore.state.name().toLowerCase(Locale.ROOT));},false).size(Size.natural(),Size.natural());
+        ui.text(status,()->{ConstructionStatus restore=model.construction.get();return restore==null?"":text.text("restore_progress",restore.completed,restore.total);},true)
             .size(Size.natural(),Size.natural());
         SceneNode feedback=PanelStyle.column();
         SceneNode viewport=SceneScrollArea.create(page,feedback).node();footer.add(viewport);
         viewport.bind(NodeBinding.value(()->Math.max(1,Math.min(PanelStyle.em(page)*4,page.viewportHeight().get()/6)),
             (node,height)->node.size(Size.fill(1),Size.natural().bounds(0,height))));
         ui.text(feedback,()->{String key=model.notice.get();return key.isEmpty()?"":text.text(key);},true);
-        ui.text(feedback,()->{SingleplayerSession.RestoreStatus restore=model.restore.get();return restore==null?"":restore.detail;},true);
+        ui.text(feedback,()->{ConstructionStatus restore=model.construction.get();return ConstructionText.detail(text,restore);},true);
         ui.text(feedback,model::feedback,false);
-        viewport.bind(NodeBinding.value(()->{SingleplayerSession.RestoreStatus restore=model.restore.get();
-            return !model.notice.get().isEmpty()||restore!=null&&!restore.detail.isEmpty()||!model.feedback().isEmpty();},SceneNode::visible));
+        viewport.bind(NodeBinding.value(()->{ConstructionStatus restore=model.construction.get();
+            return !model.notice.get().isEmpty()||restore!=null||!model.feedback().isEmpty();},SceneNode::visible));
         SceneNode actions=ui.actions(footer);
         button(actions,()->text.text(model.creative.get()?"restore_start":"survival_start"),PanelStyle.ActionStyle.PRIMARY,model::canStart,model::askRestore)
             .bind(NodeBinding.value(()->!model.running(),SceneNode::visible));
