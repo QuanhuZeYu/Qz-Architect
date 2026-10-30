@@ -8,6 +8,7 @@ import club.heiqi.qz_architect.core.construction.ConstructionStatus.Stage;
 import club.heiqi.qz_architect.core.construction.ConstructionStatus.Diagnostic;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -45,6 +46,7 @@ public final class BuildJob implements JobScheduler.Job {
     public interface Backend {
         void open()throws IOException;
         long rows();
+        /** skipped/references 是本片增量，total 是最新总量；空片允许原后台按预算续进。 */
         Segment next(long available,long workNanos)throws IOException;
         void cancel();
         void close()throws IOException;
@@ -60,7 +62,7 @@ public final class BuildJob implements JobScheduler.Job {
         default void problem(BuildJob job,Work item,Throwable error){}
     }
     private static final class Batch {
-        long held,minimum=512;
+        long held,minimum=512,readTotal=-1,readSkipped,readReferences;
         Segment segment;
         int cursor;
         RestoreWorkerLane.Ticket<Segment> reading;
@@ -83,11 +85,22 @@ public final class BuildJob implements JobScheduler.Job {
     private boolean opened,exhausted,buildOn,sourceClosed,dirty;
     private long processed,placedActions,satisfiedOnCheck,missing,conflicts,unsupported,problems,references;
     private long usedMaterials,returnedMaterials,uncertainMaterials,batches,prefetchBatches,hostWhileBackgroundSteps;
+    private long readTickets,readSlices,readContinuations,emptyReadSlices;
     private volatile State state=State.RUNNING;
     private CloseReason closeReason=CloseReason.NONE;
     private volatile Throwable failure;
     private boolean detached;
     private Diagnostic firstProblem;
+    private static final int MAX_BLOCKED_GROUPS=32;
+    private final java.util.Map<String,BlockedGroup> blockedGroups=new java.util.LinkedHashMap<>();
+    private long otherBlocked;
+    private static final class BlockedGroup {
+        final ConstructionData.Status status;final String identity,reason;final long x,y,z;long count;
+        BlockedGroup(ConstructionData.Status status,String identity,String reason,ConstructionData.Target target){
+            this.status=status;this.identity=identity;this.reason=reason;x=target.x;y=target.y;z=target.z;
+        }
+        ConstructionIssue snapshot(){return new ConstructionIssue(status,identity,reason,count,x,y,z);}
+    }
 
     public BuildJob(InstanceFacts facts,ConstructionCapability.Source source,Backend backend,Materials materials,
         RoundProgress progress,ExecutorService worker,JobScheduler scheduler,SnapshotBudget budget,Listener listener,
@@ -112,6 +125,11 @@ public final class BuildJob implements JobScheduler.Job {
         return new ConstructionStatus(facts.id,ConstructionStatus.Mode.SURVIVAL,state,stage,processed,current.rows,statistics,diagnostics);
     }
     public long processed(){return processed;}
+    public List<ConstructionIssue> blockedIssues(){
+        List<ConstructionIssue> result=new ArrayList<>(blockedGroups.size());
+        for(BlockedGroup group:blockedGroups.values())result.add(group.snapshot());return Collections.unmodifiableList(result);
+    }
+    public long otherBlocked(){return otherBlocked;}
     public String resultSummary(){return "processed="+processed+" total="+progress.snapshot().rows+" placedActions="+placedActions+" satisfiedOnCheck="+satisfiedOnCheck
         +" missing="+missing+" conflicts="+conflicts+" unsupported="+unsupported+" problems="+problems+" references="+references
         +" usedMaterials="+usedMaterials+" returnedMaterials="+returnedMaterials+" uncertainMaterials="+uncertainMaterials+" closeReason="+closeReason;}
@@ -127,6 +145,18 @@ public final class BuildJob implements JobScheduler.Job {
     public void refreshMeasurement(){measurement.stamp();}
     private <T> T receive(RestoreWorkerLane.Ticket<T> ticket)throws InterruptedException,ExecutionException{
         lane.accepted(ticket);return ticket.result.get();
+    }
+    /** 票据终结后读取后台增量，异常和取消也保留此前已完成片段的分类结果。 */
+    private Segment receiveReading(Batch batch)throws InterruptedException,ExecutionException{
+        RestoreWorkerLane.Ticket<Segment> ticket=batch.reading;batch.reading=null;
+        try{return receive(ticket);}finally{publishReading(batch);}
+    }
+    private void publishReading(Batch batch){
+        if(batch.readTotal<0)return;
+        long nextProcessed=Math.addExact(processed,batch.readSkipped),nextUnsupported=Math.addExact(unsupported,batch.readSkipped);
+        long nextReferences=Math.addExact(references,batch.readReferences);
+        progress.published(batch.readTotal);processed=nextProcessed;unsupported=nextUnsupported;references=nextReferences;
+        batch.readTotal=-1;batch.readSkipped=0;batch.readReferences=0;dirty=true;
     }
     @Override public JobStep advance(long deadline){
         if(Thread.currentThread()!=host)throw new IllegalStateException("生存建造只能在服务器宿主线程推进");
@@ -155,12 +185,9 @@ public final class BuildJob implements JobScheduler.Job {
             }
             if(System.nanoTime()>=deadline)return JobStep.CONTINUE;
             if(preparing!=null&&preparing.reading!=null&&preparing.reading.result.isDone()){
-                RestoreWorkerLane.Ticket<Segment> ticket=preparing.reading;preparing.reading=null;
-                Segment segment=receive(ticket);
+                Segment segment=receiveReading(preparing);
                 if(segment.bytes<0||segment.bytes>preparing.held)throw new IOException("生存建造批次额度无效");
                 budget.release(preparing.held-segment.bytes);preparing.held=segment.bytes;preparing.minimum=Math.max(1,segment.minimum);
-                progress.published(segment.total);processed=Math.addExact(processed,segment.skipped);
-                unsupported=Math.addExact(unsupported,segment.skipped);references=Math.addExact(references,segment.references);dirty=true;
                 if(!segment.rows.isEmpty()){preparing.segment=segment;batches++;}
                 else if(segment.exhausted){exhausted=true;release(preparing);preparing=null;}
             }
@@ -191,19 +218,38 @@ public final class BuildJob implements JobScheduler.Job {
         long maximum=Math.max(preparing.minimum,budget.limit()/2);
         long held=budget.acquire(this,preparing.minimum,maximum);if(held==0)return;
         Batch batch=preparing;batch.held=held;
-        batch.reading=lane.submit(()->backend.next(held,Math.max(1,readBudget.getAsLong())),v->false,1,false,false);
+        // 首批及时交给宿主；后续读取在本批额度内合并，后台时间片和宿主交接边界各负其责。
+        // 增量归本批持有，Future 终结后接收一次；取消后仍保留此前完成片段的分类。
+        final boolean first=batches==0;readTickets++;
+        batch.reading=lane.submit(new Callable<Segment>(){
+            private final List<Work> rows=new ArrayList<>();
+            private long bytes;
+            @Override public Segment call()throws IOException{
+                long available=held-bytes;readSlices++;Segment segment=backend.next(available,Math.max(1,readBudget.getAsLong()));
+                if(segment.bytes<0||segment.bytes>available||!segment.rows.isEmpty()&&segment.bytes==0)throw new IOException("生存建造批次额度无效");
+                if(segment.rows.isEmpty())emptyReadSlices++;
+                long skipped=Math.addExact(batch.readSkipped,segment.skipped),references=Math.addExact(batch.readReferences,segment.references);
+                batch.readTotal=segment.total;batch.readSkipped=skipped;batch.readReferences=references;
+                rows.addAll(segment.rows);bytes=Math.addExact(bytes,segment.bytes);
+                return new Segment(rows,bytes,segment.minimum,segment.exhausted,segment.total,skipped,references);
+            }
+        },segment->{
+            boolean again=state==State.RUNNING&&!segment.exhausted&&Math.max(1,segment.minimum)<=held-segment.bytes
+                &&(!first||segment.rows.isEmpty());
+            if(again)readContinuations++;return again;
+        },1,false,false);
         if(active!=null)prefetchBatches++;
     }
     /** 每项独立核对与结算；现场和放置错误只结束该项，来源读取和核心不变量错误由作业负责。 */
     private boolean advanceConstruction(Work item){
-        if(item.capability==null){blocked(ConstructionData.Status.UNSUPPORTED);return true;}
+        if(item.capability==null){blocked(ConstructionData.Status.UNSUPPORTED,item,"尚无内容安装解释");return true;}
         ConstructionData.Actual current;
         try{if(!source.prepare(item.target))return false;current=source.read(item.target);}
         catch(IOException|RuntimeException error){problem(item,error);return true;}
         ConstructionCapability.Plan plan=item.capability.plan(item.content,current,ConstructionStatus.Mode.SURVIVAL,false);
         if(plan.result.status==ConstructionData.Status.SATISFIED){progress.complete(item.ordinal);satisfiedOnCheck=Math.incrementExact(satisfiedOnCheck);return true;}
-        if(plan.action==null){blocked(plan.result.status);return true;}
-        if(!materials.available(plan.action)){blocked(ConstructionData.Status.NEEDED);return true;}
+        if(plan.action==null){blocked(plan.result.status,item,plan.result.reason);return true;}
+        if(!materials.available(plan.action)){blocked(ConstructionData.Status.NEEDED,item,"材料不足");return true;}
         long debit=quantity(plan.action.materials),started=measurement.stamp();boolean complete=false;
         try{
             materials.debit(plan.action);uncertainMaterials=Math.addExact(uncertainMaterials,debit);ConstructionCapability.Outcome outcome;
@@ -214,7 +260,7 @@ public final class BuildJob implements JobScheduler.Job {
             }
             materials.settle(plan.action,outcome);account(plan.action,outcome);
             complete=outcome.completed;if(complete){progress.complete(item.ordinal);placedActions=Math.incrementExact(placedActions);}
-            else blocked(ConstructionData.Status.CONFLICT);
+            else blocked(ConstructionData.Status.CONFLICT,item,outcome.reason);
         }finally{measurement.operation(started,0,complete,plan.action.placements.size());}
         return true;
     }
@@ -224,11 +270,19 @@ public final class BuildJob implements JobScheduler.Job {
         uncertainMaterials=Math.subtractExact(uncertainMaterials,debit);usedMaterials=Math.addExact(usedMaterials,used);
         returnedMaterials=Math.addExact(returnedMaterials,Math.addExact(Math.subtractExact(debit,used),quantity(outcome.returned)));
     }
-    private void blocked(ConstructionData.Status status){
+    private void blocked(ConstructionData.Status status,Work item,String reason){
+        String identity=bounded(item.target.interpretation==null?item.content.contract:item.target.interpretation.identity,160);
+        reason=bounded(reason,256);String key=status+"\0"+identity+"\0"+reason;
+        BlockedGroup group=blockedGroups.get(key);
+        if(group==null&&blockedGroups.size()<MAX_BLOCKED_GROUPS){group=new BlockedGroup(status,identity,reason,item.target);blockedGroups.put(key,group);}
+        if(group==null)otherBlocked=Math.incrementExact(otherBlocked);else group.count=Math.incrementExact(group.count);
         if(status==ConstructionData.Status.NEEDED)missing=Math.incrementExact(missing);
         else if(status==ConstructionData.Status.CONFLICT)conflicts=Math.incrementExact(conflicts);
         else if(status==ConstructionData.Status.UNSUPPORTED)unsupported=Math.incrementExact(unsupported);
         else throw new IllegalArgumentException("未完成项状态无效");
+    }
+    private static String bounded(String value,int maximum){
+        if(value==null)return "";String text=value.replace('\r',' ').replace('\n',' ');return text.length()>maximum?text.substring(0,maximum):text;
     }
     private void problem(Work item,Throwable error){
         problems=Math.incrementExact(problems);
@@ -245,8 +299,7 @@ public final class BuildJob implements JobScheduler.Job {
         if(opening!=null){if(!opening.result.isDone())return JobStep.WAIT;RestoreWorkerLane.Ticket<Void> ticket=opening;opening=null;try{receive(ticket);}catch(ExecutionException error){if(!(error.getCause() instanceof java.util.concurrent.CancellationException))recordFailure(error.getCause());}catch(java.util.concurrent.CancellationException cancelled){/* 停止后的开读取消。 */}}
         if(preparing!=null&&preparing.reading!=null){
             if(!preparing.reading.result.isDone())return JobStep.WAIT;
-            RestoreWorkerLane.Ticket<Segment> ticket=preparing.reading;preparing.reading=null;
-            try{receive(ticket);}catch(ExecutionException error){if(!(error.getCause() instanceof java.util.concurrent.CancellationException))throw error;}
+            try{receiveReading(preparing);}catch(ExecutionException error){if(!(error.getCause() instanceof java.util.concurrent.CancellationException))throw error;}
             catch(java.util.concurrent.CancellationException cancelled){/* 停止后的预取取消，仍归还整批预留。 */}
         }
         closeSource();
@@ -261,18 +314,31 @@ public final class BuildJob implements JobScheduler.Job {
         if(settled()||detached)return closed;
         stop();detached=true;closeSource();
         if(active!=null){release(active);active=null;}
-        // 来源仅由后台访问，关闭排在已接纳的开读和预取之后；宿主立即交还世界资源。
-        // 预取的额度保留至后台安全排尾，避免资料仍在解码时提前复用共享预算。
-        if(cleanup==null)cleanup=lane.submit(()->{
-            if(opening!=null)shutdownResult(opening);
-            if(preparing!=null&&preparing.reading!=null)shutdownResult(preparing.reading);
-            try{backend.close();}finally{if(preparing!=null){release(preparing);preparing=null;}}
-            return null;
-        },v->false,2,false,true);
+        // 空片会重新排队；先等读取票据终结再排尾，避免 close 在前而续片在后互等。
+        // 宿主立即交还世界资源，预取额度保留到原后台安全退出。
+        if(cleanup==null){
+            CompletableFuture<?> openingResult=opening==null?CompletableFuture.completedFuture(null):opening.result;
+            CompletableFuture<?> readingResult=preparing==null||preparing.reading==null?CompletableFuture.completedFuture(null):preparing.reading.result;
+            CompletableFuture.allOf(openingResult,readingResult).whenComplete((ignored,error)->{
+                cleanup=lane.submit(()->{
+                    try{
+                        if(opening!=null)shutdownResult(opening);
+                        if(preparing!=null&&preparing.reading!=null){shutdownResult(preparing.reading);publishReading(preparing);}
+                    }finally{
+                        try{backend.close();}finally{if(preparing!=null){release(preparing);preparing=null;}}
+                    }
+                    return null;
+                },v->false,2,false,true);
+                finishShutdown();
+            });
+        }else finishShutdown();
+        return closed;
+    }
+    private void finishShutdown(){
         cleanup.result.whenComplete((value,error)->{
             if(error!=null)recordFailure(error);
             finish();measurement.finish(state.name(),diagnostics());
-        });return closed;
+        });
     }
     private void shutdownResult(RestoreWorkerLane.Ticket<?> ticket){
         try{ticket.result.join();}catch(java.util.concurrent.CompletionException error){if(!(error.getCause() instanceof java.util.concurrent.CancellationException))recordFailure(error.getCause());}
@@ -292,5 +358,6 @@ public final class BuildJob implements JobScheduler.Job {
         if(failure==null)closed.complete(null);else closed.completeExceptionally(failure);
     }
     private String diagnostics(){return "mode=SURVIVAL batches="+batches+" prefetchBatches="+prefetchBatches
+        +" readTickets="+readTickets+" readSlices="+readSlices+" readContinuations="+readContinuations+" emptyReadSlices="+emptyReadSlices
         +" hostWhileBackgroundSteps="+hostWhileBackgroundSteps+" "+resultSummary();}
 }

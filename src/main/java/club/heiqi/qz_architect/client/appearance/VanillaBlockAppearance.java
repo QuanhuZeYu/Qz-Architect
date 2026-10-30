@@ -18,7 +18,7 @@ import net.minecraftforge.client.event.TextureStitchEvent;
 import net.minecraftforge.common.MinecraftForge;
 
 /** 模型家族输出单格局部四边形，由自有 backend 绘制。
- * 来源记录的解释范围限于外观；正式语义、建造与转换能力由各自提供者注册。 */
+ * 身份与姿态来自同轮共同内容解释，模型能力只编译几何，不维护另一份安装资格。 */
 public final class VanillaBlockAppearance {
     private static final float GHOST_ALPHA=1.0F;
     public interface Renderer {
@@ -29,8 +29,7 @@ public final class VanillaBlockAppearance {
     public VanillaBlockAppearance(){
         VanillaAppearanceTransform.install();
         // 平台已完成方块注册后装配当前原版身份；第三方经同一入口显式注册或替换。
-        for(Object key:Block.blockRegistry.getKeys()){
-            String identity=key.toString();
+        for(String identity:club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.snapshot().identities()){
             if(identity.startsWith("minecraft:"))registry.register(identity,"qz:vanilla",null,this::vanilla);
         }
     }
@@ -50,12 +49,12 @@ public final class VanillaBlockAppearance {
     public AppearanceMesh compile(PreviewPart part,PreviewPart.Cell cell,boolean terrain){
         String identity=identity(cell.record);
         Renderer renderer=identity==null?null:registry.find(identity);
+        if(renderer==null&&part.blockContent.supports(cell.record)&&part.blockContent.installationIdentity(cell.record).startsWith("minecraft:"))renderer=this::vanilla;
         return renderer==null?null:renderer.compile(part,cell,terrain);
     }
     /** 外观分发与占位诊断共用来源身份，保留完整来源中的真实注册名。 */
     public static String identity(ContentRecord record){
-        if(ContentRecord.ENTRY.equals(record.ref.partition))return record.contract;
-        SemanticValue value=source(record);return value==null?null:text(value,"identity");
+        return club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.identity(record);
     }
     AppearanceMesh vanilla(PreviewPart part,PreviewPart.Cell cell,boolean terrain){
         BlockAccess access=new BlockAccess(part,terrain);
@@ -67,33 +66,18 @@ public final class VanillaBlockAppearance {
         if(!appendModel(context,output,access,state.block,state.metadata))return null;
         return output.build();
     }
-    public boolean opaque(ContentRecord record){
-        BlockAccess.State state=AppearanceStates.resolve(record);
+    public boolean opaque(ContentRecord record){return opaque(null,record);}
+    public boolean opaque(PreviewPart part,ContentRecord record){
+        BlockAccess.State state=part==null?AppearanceStates.resolve(record):AppearanceStates.resolve(part.blockContent,record);
         return state!=null&&state.block!=Blocks.air&&state.block.isOpaqueCube()&&state.block.renderAsNormalBlock();
     }
     static SemanticValue property(SemanticValue value,String key){return value!=null&&value.type==SemanticValue.Type.PROPERTIES?value.propertyValues().get(key):null;}
     private static String text(SemanticValue value,String key){SemanticValue field=property(value,key);return field!=null&&field.type==SemanticValue.Type.TEXT?field.text():null;}
     private static SemanticValue source(ContentRecord record){
-        if(record==null||!"forge:block_source".equals(record.contract))return null;
-        SemanticValue value=ContentRecord.ANNEX.equals(record.ref.partition)?property(record.value,"data"):record.value;
-        return "forge".equals(text(value,"platform"))&&"1.7.10".equals(text(value,"game_version"))?value:null;
+        return club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.source(record);
     }
     static BlockAccess.State state(ContentRecord record){
-        if(record==null)return null;
-        String identity;int metadata=0;
-        if(ContentRecord.ENTRY.equals(record.ref.partition)){
-            identity=record.contract;
-            metadata=ForgeVanillaStateCodec.encode(record);if(metadata<0)return null;
-        }else{
-            SemanticValue value=source(record);if(value==null)return null;
-            identity=text(value,"identity");SemanticValue m=property(value,"metadata");
-            if(m==null||m.type!=SemanticValue.Type.INT||m.bits()<0||m.bits()>15)return null;
-            metadata=(int)m.bits();
-        }
-        if(identity==null||!identity.startsWith("minecraft:"))return null;
-        Block block=Block.getBlockFromName(identity);
-        if(block==null||block==Blocks.air&&!"minecraft:air".equals(identity))return null;
-        return new BlockAccess.State(block,metadata);
+        return record==null?null:AppearanceStates.common(club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.snapshot(),record);
     }
     /** 后台从实际 data 包装提取白名单标量；返回独立快照，原始 NBT 归来源读取层。 */
     public static SemanticValue snapshot(ContentRecord record)throws IOException{

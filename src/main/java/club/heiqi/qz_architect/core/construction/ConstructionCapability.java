@@ -24,11 +24,15 @@ public interface ConstructionCapability extends ConstructionData.Capability {
         public final ConstructionData.Actual expected;
         public final boolean force;
         public final List<ConstructionData.Material> materials;
+        /** 已确认安装完成才产生的容器或副产物；未知结果保留预扣而不生成。 */
+        public final List<ConstructionData.Material> returned;
         public final List<Placement> placements;
         public Action(ConstructionData.Target target,String identity,SemanticValue state,ConstructionData.Actual expected,boolean force,List<ConstructionData.Material> materials){
             this(Collections.singletonList(new Placement(target,identity,state,false,expected)),force,materials);
         }
-        public Action(List<Placement> placements,boolean force,List<ConstructionData.Material> materials){
+        public Action(List<Placement> placements,boolean force,List<ConstructionData.Material> materials){this(placements,force,materials,Collections.emptyList());}
+        public Action(List<Placement> placements,boolean force,List<ConstructionData.Material> materials,List<ConstructionData.Material> returned){
+            this.returned=Collections.unmodifiableList(new ArrayList<>(returned));
             if(placements.isEmpty()||placements.size()>64)throw new IllegalArgumentException("安装动作成员数无效");
             this.placements=Collections.unmodifiableList(new ArrayList<>(placements));Placement first=placements.get(0);
             this.target=first.target;this.identity=first.identity;this.state=first.state;this.expected=first.expected;this.force=force;this.materials=Collections.unmodifiableList(new ArrayList<>(materials));

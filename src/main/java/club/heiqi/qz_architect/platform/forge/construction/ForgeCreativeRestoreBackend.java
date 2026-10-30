@@ -22,11 +22,13 @@ import club.heiqi.qz_architect.core.construction.ConstructionStatus.Diagnostic;
 import club.heiqi.qz_architect.core.construction.ConstructionUnits;
 import club.heiqi.qz_architect.core.construction.ConstructionSliceSpool;
 import club.heiqi.qz_architect.core.content.ContentRecord;
+import club.heiqi.qz_architect.core.content.ContentRegistry;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.library.BlueprintLibrary;
 import club.heiqi.qz_architect.platform.forge.ServerRuntime;
 import club.heiqi.qz_architect.platform.forge.content.NbtSnapshot;
+import club.heiqi.qz_architect.platform.forge.content.VanillaHangingEntityTransform;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.storage.binary.ValueCodec;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
@@ -41,6 +43,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private final ForgeCreativeRestoreWorld world;
     private final ConstructionUnits units;
     private final ForgeSemanticRestore semantics=new ForgeSemanticRestore();
+    private final ContentRegistry<VanillaHangingEntityTransform.Capability> entityTransforms=new ContentRegistry<>("creative-restore:entity-orientation");
     private ForgeConstructionAttachments attachments;
     private ForgeConstructionAttachments.Unit unit;
     private String attachmentDiagnostic="";
@@ -71,6 +74,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
 
     ForgeCreativeRestoreBackend(InstanceFacts facts,BlueprintLibrary library,ForgeCreativeRestoreWorld world){
         this.facts=facts;this.library=library;this.world=world;height=world.height();units=new ConstructionUnits(facts);
+        VanillaHangingEntityTransform.install(entityTransforms);
     }
     private void check(){if(cancelled)throw new java.util.concurrent.CancellationException("创造恢复已取消");}
     @Override public void cancel(){cancelled=true;}
@@ -151,24 +155,15 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         double y=Double.longBitsToDouble(ForgeCreativeRestoreContent.number(record.value,"y",SemanticValue.Type.DOUBLE));
         double z=Double.longBitsToDouble(ForgeCreativeRestoreContent.number(record.value,"z",SemanticValue.Type.DOUBLE));
         double[] target=facts.transform.point(x,y,z);
-        if(!Double.isFinite(target[0])||!Double.isFinite(target[1])||!Double.isFinite(target[2])||target[0]<-30000000||target[0]>=30000000||target[2]<-30000000||target[2]>=30000000||target[1]<0||target[1]>=height)throw new IOException("实体恢复坐标越界");
-        NBTTagList source=tag.getTagList("Pos",6);
-        if(source.tagCount()!=3)throw new IOException("实体原始Pos缺失");
-        // 实体目标点取自独立捕获位置；含 ySize 的来源 PosY 用于计算悬挂锚点的位移。
-        double dx=target[0]-source.func_150309_d(0),dy=target[1]-source.func_150309_d(1),dz=target[2]-source.func_150309_d(2);
-        translateHanging(tag,dx,dy,dz);
-        NBTTagList position=new NBTTagList();for(double coordinate:target)position.appendTag(new NBTTagDouble(coordinate));tag.setTag("Pos",position);
-        // 实体朝向沿用来源，实际位置随实例空间变换。
+        if(tag.getTagList("Pos",6).tagCount()!=3)throw new IOException("实体原始Pos缺失");
         NBTTagList rotation=new NBTTagList();rotation.appendTag(new NBTTagFloat(Float.intBitsToFloat((int)ForgeCreativeRestoreContent.number(record.value,"yaw",SemanticValue.Type.FLOAT))));
         rotation.appendTag(new NBTTagFloat(Float.intBitsToFloat((int)ForgeCreativeRestoreContent.number(record.value,"pitch",SemanticValue.Type.FLOAT))));tag.setTag("Rotation",rotation);
+        // 内容能力解释自身锚点和姿态；未注册实体仅变换独立位置，不猜测同名 Tile 字段的含义。
+        VanillaHangingEntityTransform.Capability capability=entityTransforms.find(tag.getString("id"));
+        if(capability!=null)target=capability.transform(record,tag,new double[]{x,y,z},facts.transform);
+        if(!Double.isFinite(target[0])||!Double.isFinite(target[1])||!Double.isFinite(target[2])||target[0]<-30000000||target[0]>=30000000||target[2]<-30000000||target[2]>=30000000||target[1]<0||target[1]>=height)throw new IOException("实体恢复坐标越界");
+        NBTTagList position=new NBTTagList();for(double coordinate:target)position.appendTag(new NBTTagDouble(coordinate));tag.setTag("Pos",position);
         return new Work(2,(int)Math.floor(target[0]),(int)Math.floor(target[1]),(int)Math.floor(target[2]),"",0,tag,true);
-    }
-    private static void translateHanging(NBTTagCompound tag,double dx,double dy,double dz)throws IOException {
-        if(!tag.hasKey("TileX")&&!tag.hasKey("TileY")&&!tag.hasKey("TileZ"))return;
-        if(!tag.hasKey("TileX",3)||!tag.hasKey("TileY",3)||!tag.hasKey("TileZ",3)||dx!=Math.rint(dx)||dy!=Math.rint(dy)||dz!=Math.rint(dz))throw new IOException("悬挂实体锚点不能可靠平移");
-        tag.setInteger("TileX",Math.toIntExact(Math.addExact(tag.getInteger("TileX"),(long)dx)));
-        tag.setInteger("TileY",Math.toIntExact(Math.addExact(tag.getInteger("TileY"),(long)dy)));
-        tag.setInteger("TileZ",Math.toIntExact(Math.addExact(tag.getInteger("TileZ"),(long)dz)));
     }
 
     private static long charge(long length){return Math.addExact(1024,Math.multiplyExact(length,12));}

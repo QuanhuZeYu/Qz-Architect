@@ -20,7 +20,9 @@ public final class AppearanceTransforms {
         public final ContentRecord record;
         public final SemanticValue data;
         public final String problem;
-        public Result(ContentRecord record,SemanticValue data,String problem){this.record=record;this.data=data;this.problem=problem;}
+        public final club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation content;
+        public Result(ContentRecord record,SemanticValue data,String problem){this(record,data,problem,null);}
+        public Result(ContentRecord record,SemanticValue data,String problem,club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation content){this.record=record;this.data=data;this.problem=problem;this.content=content;}
     }
     public static Result transform(PreviewPart part,PreviewPart.Key key,ContentRecord record,SpatialTransform transform){
         return transform(snapshot(),part,key,record,transform);
@@ -29,6 +31,6 @@ public final class AppearanceTransforms {
     public static Result transform(ContentRegistry<Capability> capabilities,PreviewPart part,PreviewPart.Key key,ContentRecord record,SpatialTransform transform){
         String identity=ForgeAppearanceRecords.identity(record);
         Capability capability=identity==null?null:capabilities.find(identity);
-        return capability==null?new Result(record,part.appearanceData.get(key),null):capability.transform(part,key,record,transform);
+        return capability==null?VanillaAppearanceTransform.transform(part,key,record,transform):capability.transform(part,key,record,transform);
     }
 }

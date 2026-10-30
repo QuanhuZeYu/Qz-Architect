@@ -23,12 +23,15 @@ import club.heiqi.qz_architect.platform.forge.content.ForgeVanillaStateCodec;
 public final class ForgeConstructionWorld implements ConstructionCapability.Source {
     private final Thread host=Thread.currentThread();
     private final ForgeMetadataStorage metadataStorage = new ForgeMetadataStorage();
+    private final club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent content;
     private final InstanceFacts fixed;private final Mode mode;private final WorldServer world;private final ForgeConstructionChunks chunks;private final long cellBytes;private boolean closed;
-    public ForgeConstructionWorld(InstanceFacts fixed,WorldServer world,Mode mode){
+    public ForgeConstructionWorld(InstanceFacts fixed,WorldServer world,Mode mode){this(fixed,world,mode,club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.snapshot());}
+    public ForgeConstructionWorld(InstanceFacts fixed,WorldServer world,Mode mode,club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent content){
+        this.content=content;
         if(world==null||world.isRemote||world.provider.dimensionId!=fixed.dimension)throw new IllegalArgumentException("建造实例世界不符");
         this.fixed=fixed;this.mode=java.util.Objects.requireNonNull(mode);this.world=world;this.chunks=new ForgeConstructionChunks(world);
         long longest=0;for(Object block:Block.blockRegistry){String name=(String)Block.blockRegistry.getNameForObject(block);if(name!=null)longest=Math.max(longest,name.length());}
-        this.cellBytes=Math.addExact(Math.addExact(224L,Math.multiplyExact(longest,2L)),ForgeVanillaStateCodec.maximumStateBytes());
+        this.cellBytes=Math.addExact(Math.addExact(224L,Math.multiplyExact(longest,2L)),content.maximumStateBytes());
     }
     @Override public long maximumCellBytes(){return cellBytes;}
     private void requireHost()throws IOException{if(Thread.currentThread()!=host)throw new IllegalStateException("建造世界访问必须在服务器宿主线程");if(closed)throw new IOException("建造世界用途已关闭");}
@@ -39,19 +42,18 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
     }
     @Override public boolean prepare(Target target)throws IOException{
         requireHost();if(world.captureBlockSnapshots)throw new IOException("世界正在捕获其他动作快照，不能发起建造");
-        int[] p=position(target);int minX=p[0]>>4,maxX=minX,minZ=p[2]>>4,maxZ=minZ;
-        for(Target member:target.members){p=position(member);minX=Math.min(minX,p[0]>>4);maxX=Math.max(maxX,p[0]>>4);minZ=Math.min(minZ,p[2]>>4);maxZ=Math.max(maxZ,p[2]>>4);}
+        int[] p=position(target);int minX=(p[0]-1)>>4,maxX=(p[0]+1)>>4,minZ=(p[2]-1)>>4,maxZ=(p[2]+1)>>4;
+        for(Target member:target.members){p=position(member);minX=Math.min(minX,(p[0]-1)>>4);maxX=Math.max(maxX,(p[0]+1)>>4);minZ=Math.min(minZ,(p[2]-1)>>4);maxZ=Math.max(maxZ,(p[2]+1)>>4);}
         // 相邻格共用有界窗口与已有票据；宿主让出时由作业统一 release。
         chunks.retainChunks(minX,minZ,maxX,maxZ);return true;
     }
     private Actual at(Target target,int[] p)throws IOException{
         Block block=world.getBlock(p[0],p[1],p[2]);String name=(String)Block.blockRegistry.getNameForObject(block);
         if(name==null)throw new IOException("现场方块缺少注册身份");
-        boolean needsSupport=target.content!=null&&target.content.contract.equals("minecraft:bed");
-        boolean support=!needsSupport||p[1]>0&&world.getBlock(p[0],p[1]-1,p[2]).isSideSolid(world,p[0],p[1]-1,p[2],ForgeDirection.UP);
+        boolean support=ForgeBlockInstallation.supported(world,p,target);
         int sourceToken=world.getBlockMetadata(p[0],p[1],p[2]);
         boolean tileEntity=world.getTileEntity(p[0],p[1],p[2])!=null;
-        return new Actual(target,name,ForgeVanillaStateCodec.decode(name,sourceToken),sourceToken,tileEntity,support,Collections.emptyList(),!tileEntity&&(block.isAir(world,p[0],p[1],p[2])||block.isReplaceable(world,p[0],p[1],p[2])));
+        return new Actual(target,name,content.observe(name,sourceToken,world.getTileEntity(p[0],p[1],p[2])), sourceToken,tileEntity,support,Collections.emptyList(),!tileEntity&&(block.isAir(world,p[0],p[1],p[2])||block.isReplaceable(world,p[0],p[1],p[2])));
     }
     @Override public Actual read(Target target)throws IOException{
         requireHost();boolean temporary=false;int[] p=position(target);if(!chunks.holds(p[0],p[2]))temporary=true;
@@ -78,21 +80,21 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             if(survival&&member.identity.equals("minecraft:air")&&!matches(before,member))return unchanged("生存建造保留目标空气格现场，未发起写入");
             Block target=(Block)Block.blockRegistry.getObject(member.identity);
             if(target==null||!member.identity.equals(Block.blockRegistry.getNameForObject(target)))throw new IOException("目标方块注册身份不可用："+member.identity);
-            int encoded=ForgeVanillaStateCodec.encode(member.identity,member.state);
+            int encoded=content.encode(member.identity,member.state);
             if(encoded<0)throw new IOException("宿主版本不能编码目标语义状态："+member.identity);
             metadata[prepared++]=encoded;metadataStorage.require(member.identity,encoded);
             if(target.hasTileEntity(encoded)!=member.tileEntity)throw new IOException("目标状态与平台能力不符");
-            if(member.tileEntity&&!member.identity.equals("minecraft:chest")&&!member.identity.equals("minecraft:trapped_chest"))throw new IOException("该方块实体尚无主体安装能力");
-            if(survival&&member.tileEntity){
+            boolean chest=member.identity.equals("minecraft:chest")||member.identity.equals("minecraft:trapped_chest");
+            if(survival&&chest){
                 // 箱体安装回调会调整相邻箱体朝向；生存安装遇到邻箱时保留整组现场。
                 int[][] neighbors={{p[0]-1,p[2]},{p[0]+1,p[2]},{p[0],p[2]-1},{p[0],p[2]+1}};
                 for(int[] neighbor:neighbors){chunks.acquire(neighbor[0],neighbor[1]);
                     if(world.getBlock(neighbor[0],p[1],neighbor[1])==target)return unchanged("相邻箱体会受安装回调影响，保留现场");}
             }
-            if(member.tileEntity&&before.identity.equals(member.identity)&&!(world.getTileEntity(p[0],p[1],p[2]) instanceof TileEntityChest))return unchanged("箱体现场方块实体类型不支持");
+            if(chest&&before.identity.equals(member.identity)&&!(world.getTileEntity(p[0],p[1],p[2]) instanceof TileEntityChest))return unchanged("箱体现场方块实体类型不支持");
             boolean configuration=member.tileEntity&&before.identity.equals(member.identity)&&before.tileEntity;
             if(!survival&&!action.force&&!matches(before,member)&&!configuration&&!air(before))return unchanged("现场主体冲突，未发起写入");
-            if(member.identity.equals("minecraft:bed")&&!before.solidSupport)return unchanged("床下方缺少支撑，未发起写入");
+            if(!before.solidSupport)return unchanged("目标安装缺少支撑或放置条件，未发起写入");
             blocks.add(target);
         }
         // 宿主的可替换判定包含高草等正常放置空间；旧箱体和不可替换方块仍由整组保留。
@@ -108,12 +110,15 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             if(!survival&&member.tileEntity&&before.identity.equals(member.identity)&&before.tileEntity)written=world.setBlockMetadataWithNotify(p[0],p[1],p[2],metadata[i],0);
             else written=world.setBlock(p[0],p[1],p[2],blocks.get(i),metadata[i],0);
             accepted|=written;mutated|=!same(before,at(member.target,p));
-            if(written&&world.getBlock(p[0],p[1],p[2])==blocks.get(i))world.setBlockMetadataWithNotify(p[0],p[1],p[2],metadata[i],0);
+            if(written&&world.getBlock(p[0],p[1],p[2])==blocks.get(i)){
+                world.setBlockMetadataWithNotify(p[0],p[1],p[2],metadata[i],0);
+                if(member.tileEntity)ForgeBlockInstallation.configure(world.getTileEntity(p[0],p[1],p[2]),member.identity,member.state,metadata[i]);
+            }
         }
         for(int i=0;i<action.placements.size();i++){int[] p=positions.get(i);world.markBlockForUpdate(p[0],p[1],p[2]);world.notifyBlocksOfNeighborChange(p[0],p[1],p[2],blocks.get(i));}
         boolean complete=true,unchanged=true;
         for(int i=0;i<action.placements.size();i++){Placement member=action.placements.get(i);Actual after=at(member.target,positions.get(i));complete&=matches(after,member);unchanged&=same(after,member.expected);}
-        if(complete)return new Outcome(Disposition.APPLIED,true,action.materials,Collections.emptyList(),"");
+        if(complete)return new Outcome(Disposition.APPLIED,true,action.materials,action.returned,"");
         if(!accepted&&!mutated&&unchanged)return unchanged("平台拒绝写入且现场保持原状");
         return new Outcome(Disposition.UNKNOWN,false,Collections.emptyList(),Collections.emptyList(),"安装组结果不明，保留现场，已扣材料不退");
     }

@@ -15,6 +15,8 @@ public final class PreviewPart {
     /** 共享缓存保存模型所需的小型外观字段，完整 TileEntity NBT 归来源读取层。 */
     public final Map<Key, club.heiqi.qz_architect.core.content.SemanticValue> appearanceData;
     public final Map<Key,String> appearanceProblems;
+    public final club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent blockContent;
+    public final Map<Key,club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation> contentStates;
     public static final int ENTITY_EDGE=4,MAX_ENTITIES=64;
     public final List<EntityMark> entities;
     public final String entityReason;
@@ -23,6 +25,12 @@ public final class PreviewPart {
     }
     PreviewPart(Key key,List<Cell> cells,Map<Key,ContentRecord> neighbors,List<EntityMark> entities,String reason,
         Map<Key,club.heiqi.qz_architect.core.content.SemanticValue> appearanceData,Map<Key,String> appearanceProblems){
+        this(key,cells,neighbors,entities,reason,appearanceData,appearanceProblems,club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.snapshot(),Collections.emptyMap());
+    }
+    PreviewPart(Key key,List<Cell> cells,Map<Key,ContentRecord> neighbors,List<EntityMark> entities,String reason,
+        Map<Key,club.heiqi.qz_architect.core.content.SemanticValue> appearanceData,Map<Key,String> appearanceProblems,
+        club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent blockContent,Map<Key,club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation> contentStates){
+        this.blockContent=blockContent;this.contentStates=Collections.unmodifiableMap(contentStates);
         this.key=key;this.cells=Collections.unmodifiableList(cells);this.neighbors=Collections.unmodifiableMap(neighbors);
         this.appearanceData=Collections.unmodifiableMap(appearanceData);
         this.appearanceProblems=Collections.unmodifiableMap(appearanceProblems);

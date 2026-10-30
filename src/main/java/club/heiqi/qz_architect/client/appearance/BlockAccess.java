@@ -30,7 +30,7 @@ final class BlockAccess implements IBlockAccess {
     State resolve(ContentRecord record){
         if(record==null)return null;
         if(resolved.containsKey(record))return resolved.get(record);
-        State state=AppearanceStates.resolve(record);resolved.put(record,state);return state;
+        State state=AppearanceStates.resolve(part.blockContent,record);resolved.put(record,state);return state;
     }
     private State at(int x,int y,int z){
         PreviewPart.Key key=new PreviewPart.Key(x,y,z);

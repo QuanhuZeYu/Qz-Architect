@@ -1,47 +1,43 @@
 package club.heiqi.qz_architect.client.appearance;
 
+import java.io.IOException;
 import club.heiqi.qz_architect.client.PreviewPart;
-import club.heiqi.qz_architect.content.vanilla.VanillaSpatialContracts;
-import club.heiqi.qz_architect.content.vanilla.VanillaSpatialState;
+import club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
-import club.heiqi.qz_architect.platform.forge.content.ForgeVanillaStateCodec;
+import club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent;
 
-/** 原版贡献目标外观；已捕获成员与编码裁决共用复原使用的内容规则。 */
+/** 几何只消费本轮共同内容姿态；不可表达或成员缺失时沿用来源模型。 */
 final class VanillaAppearanceTransform {
     private static boolean installed;
     private VanillaAppearanceTransform(){}
     static synchronized void install(){
         if(installed)return;
-        for(String identity:VanillaSpatialContracts.identities().keySet())
+        for(String identity:ForgeBlockContent.snapshot().identities())
             AppearanceTransforms.registry().register(identity,"qz:vanilla",null,VanillaAppearanceTransform::transform);
         installed=true;
     }
-    private static AppearanceTransforms.Result transform(PreviewPart part,PreviewPart.Key key,ContentRecord record,SpatialTransform transform){
-        SemanticValue data=part.appearanceData.get(key);
-        String identity=ForgeAppearanceRecords.identity(record);int before=metadata(record);
-        if(identity==null||before<0)return new AppearanceTransforms.Result(record,data,null);
-        if("minecraft:piston_extension".equals(identity))
-            return new AppearanceTransforms.Result(record,data,"移动活塞的嵌套状态尚不能确定目标外观");
-        int[] offset=ForgeVanillaStateCodec.companionOffset(identity,before);
-        ContentRecord other=offset==null?null:part.neighbors.get(new PreviewPart.Key(
-            Math.addExact(key.x,offset[0]),Math.addExact(key.y,offset[1]),Math.addExact(key.z,offset[2])));
-        int after=ForgeVanillaStateCodec.targetSpatial(identity,before,transform,ForgeAppearanceRecords.identity(other),metadata(other));
-        if("minecraft:skull".equals(identity)&&(before&7)==1&&after>=0){
-            SemanticValue rotation=AppearanceSnapshots.field(data,"Rot");
-            if(rotation==null||rotation.type!=SemanticValue.Type.BYTE||(rotation.bits()&255)>15)after=-1;
-            else {
-                SemanticValue heading=SemanticValue.properties(SemanticValue.property("heading_half_degrees",SemanticValue.intValue((int)(rotation.bits()&255)*45)));
-                SemanticValue next=VanillaSpatialState.transform(heading,transform);
-                if(next==null||next.propertyValues().get("heading_half_degrees").bits()%45!=0)after=-1;
-                else data=ForgeAppearanceRecords.replace(data,"Rot",SemanticValue.byteValue((byte)(next.propertyValues().get("heading_half_degrees").bits()/45)));
+    static AppearanceTransforms.Result transform(PreviewPart part,PreviewPart.Key key,ContentRecord record,SpatialTransform transform){
+        SemanticValue data=part.appearanceData.get(key);ForgeBlockContent content=part.blockContent;
+        if(!content.supports(record))return new AppearanceTransforms.Result(record,data,null);
+        try{
+            Interpretation before=part.contentStates.get(key);if(before==null)before=content.interpret(record,SpatialTransform.identity(1,1,1));
+            Interpretation after=content.transform(before,transform);boolean complete=true;
+            if(before.hasCompanion){
+                PreviewPart.Key adjacent=new PreviewPart.Key(Math.addExact(key.x,before.companionX),Math.addExact(key.y,before.companionY),Math.addExact(key.z,before.companionZ));
+                ContentRecord other=part.neighbors.get(adjacent);Interpretation member=part.contentStates.get(adjacent);
+                if(member==null&&other!=null)member=content.interpret(other,SpatialTransform.identity(1,1,1));
+                complete=before.matchesCompanion(member,adjacent.x-key.x,adjacent.y-key.y,adjacent.z-key.z)&&content.transform(member,transform).state!=null;
             }
-        }
-        // 缺失成员或不可表达的姿态整体沿用来源，在目标格位重新生成静态模型。
-        return new AppearanceTransforms.Result(ForgeAppearanceRecords.source(record,identity,after<0?before:after),data,null);
-    }
-    private static int metadata(ContentRecord record){
-        return record!=null&&ContentRecord.ENTRY.equals(record.ref.partition)?ForgeVanillaStateCodec.encode(record):ForgeAppearanceRecords.metadata(record);
+            int metadata=complete?content.encode(after.identity,after.state):-1;
+            Interpretation target=metadata<0?before:after;
+            if(metadata<0)metadata=content.metadata(record);
+            if(metadata<0)return new AppearanceTransforms.Result(record,data,null,before);
+            if("minecraft:piston_extension".equals(before.identity))return new AppearanceTransforms.Result(record,data,"移动活塞的嵌套状态尚不能确定目标外观",target);
+            if(data!=null&&target.state!=null){SemanticValue rotation=target.state.propertyValues().get("skull_rotation");
+                if(rotation!=null)data=ForgeAppearanceRecords.replace(data,"Rot",SemanticValue.byteValue((byte)rotation.bits()));}
+            return new AppearanceTransforms.Result(ForgeAppearanceRecords.source(record,target.identity,metadata),data,null,target);
+        }catch(IOException error){throw new IllegalArgumentException("共同外观姿态解释失败："+record.contract,error);}
     }
 }

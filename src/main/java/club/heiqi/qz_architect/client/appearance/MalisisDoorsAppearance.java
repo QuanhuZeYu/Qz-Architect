@@ -37,7 +37,7 @@ public final class MalisisDoorsAppearance {
             }
             VanillaBlockAppearance.Renderer previous = registry.find(name);
             registry.register(name, "malisisdoors:appearance", previous == null ? null : "qz:vanilla", (part, cell, terrain) -> {
-                BlockAccess.State state = AppearanceStates.resolve(cell.record);
+                BlockAccess.State state = AppearanceStates.resolve(part.blockContent,cell.record);
                 if (state == null) return null;
                 String identity = Block.blockRegistry.getNameForObject(state.block);
                 Definition definition = MalisisDoorsContracts.source(identity);

@@ -57,11 +57,13 @@ final class MaterialDemandComputation {
     }
     private void cell(long x, long y, long z, RecordRef ref) throws IOException {
         check();
-        if (ContentRecord.SOURCE.equals(ref.partition)) { unresolved = Math.incrementExact(unresolved); return; }
-        if (ContentRecord.ENTRY.equals(ref.partition)) {
+        // 完整来源与正式主体由同一内容能力解算；分区只决定资料组织，不决定可安装性。
+        if (ContentRecord.ENTRY.equals(ref.partition) || ContentRecord.SOURCE.equals(ref.partition)) {
             Resolution resolution = entries.get(ref);
             if (resolution == null) {
-                resolution = resolver.resolve(new Unit(body.record(ref), Collections.emptyList()));
+                ContentRecord record=body.record(ref);
+                if(resolver.positionDependent(record)){accept(resolver.resolveAt(body,x,y,z,new Unit(record,Collections.emptyList())));return;}
+                resolution = resolver.resolve(new Unit(record, Collections.emptyList()));
                 long bytes = 64;
                 for (MaterialDemand.Row row : resolution.rows) bytes = Math.addExact(bytes, row.memoryBytes());
                 if (entries.size() >= 256 || cacheBytes + bytes > 1024 * 1024) { entries.clear(); cacheBytes = 0; }
@@ -87,7 +89,7 @@ final class MaterialDemandComputation {
         List<Member> members = new ArrayList<>(parts.size());
         for (SemanticValue part : parts) members.add(new Member(coordinate(part, "x"), coordinate(part, "y"), coordinate(part, "z"),
             field(part, "role", SemanticValue.Type.TEXT).text(), body.record(RecordRefs.read(field(part, "content", SemanticValue.Type.PROPERTIES)))));
-        accept(resolver.resolve(new Unit(group, members)));
+        accept(resolver.resolveAt(body,x,y,z,new Unit(group, members)));
     }
     private static boolean before(SemanticValue a, SemanticValue b) throws IOException {
         for (String axis : new String[] { "x", "y", "z" }) {

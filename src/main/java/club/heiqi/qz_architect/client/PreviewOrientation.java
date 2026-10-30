@@ -30,16 +30,18 @@ final class PreviewOrientation {
         Map<PreviewPart.Key,ContentRecord> neighbors=new HashMap<>();
         Map<PreviewPart.Key,SemanticValue> data=new HashMap<>();
         Map<PreviewPart.Key,String> problems=new HashMap<>();
+        Map<PreviewPart.Key,club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation> contentStates=new HashMap<>();
         for(Map.Entry<PreviewPart.Key,ContentRecord> entry:source.neighbors.entrySet()){
             PreviewPart.Key key=entry.getKey(),next=key(key.x,key.y,key.z);
             AppearanceTransforms.Result result=AppearanceTransforms.transform(transforms,source,key,entry.getValue(),orientation);
             neighbors.put(next,result.record);
+            if(result.content!=null)contentStates.put(next,result.content);
             if(result.data!=null)data.put(next,result.data);
             String problem=source.appearanceProblems.get(key);
             if(problem==null)problem=result.problem;
             if(problem!=null)problems.put(next,problem);
         }
-        target=new PreviewPart(source.key,new ArrayList<>(),neighbors,source.entities,source.entityReason,data,problems);
+        target=new PreviewPart(source.key,new ArrayList<>(),neighbors,source.entities,source.entityReason,data,problems,source.blockContent,contentStates);
     }
 
     PreviewPart.Key key(long x,long y,long z){

@@ -11,15 +11,12 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
-import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsMaterialDemand;
-import club.heiqi.qz_architect.content.vanilla.VanillaMaterialDemand;
+import club.heiqi.qz_architect.platform.forge.content.ForgeBlockMaterialDemand;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.qz_architect.core.material.MaterialDemandResolver;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession.Outcome;
 import club.heiqi.qz_architect.content.vanilla.InventoryMaterialDemand;
-import club.heiqi.qz_architect.platform.forge.content.MalisisDoorsMaterialItems;
-import club.heiqi.qz_architect.platform.forge.content.VanillaMaterialItems;
 import club.heiqi.qz_architect.storage.material.MaterialDemandCache;
 
 /** 宿主冻结授权后的内容身份和材料职责；材料工作者独占查询、缓存失效与关闭。 */
@@ -30,6 +27,7 @@ final class MaterialDemandService implements AutoCloseable {
     private final Consumer<Runnable> post;
     private final BooleanSupplier active;
     private final MaterialDemandResolver resolver = new MaterialDemandResolver();
+    private final ForgeBlockMaterialDemand blocks = new ForgeBlockMaterialDemand();
     private final Path directory;
     private MaterialDemandCache cache;
     private final AtomicLong contentRevision = new AtomicLong();
@@ -40,8 +38,7 @@ final class MaterialDemandService implements AutoCloseable {
     private volatile boolean closed;
     MaterialDemandService(Path directory, SessionWorker worker, Consumer<Runnable> post, BooleanSupplier active) {
         this.directory = directory; this.worker = worker; this.post = post; this.active = active;
-        VanillaMaterialDemand.register(resolver, VanillaMaterialItems.snapshot());
-        MalisisDoorsMaterialDemand.register(resolver, MalisisDoorsMaterialItems.snapshot());
+        blocks.refresh(resolver);
         InventoryMaterialDemand.register(resolver, club.heiqi.qz_architect.platform.forge.content.ForgeInventoryMaterialItems::resolve);
         // 创造复原来源附件承载主体凭据，材料需求由主体解释。
         resolver.register(club.heiqi.qz_architect.core.content.ContentRecord.ANNEX, "forge:creative_block_source", "qz:forge", null,
@@ -50,9 +47,17 @@ final class MaterialDemandService implements AutoCloseable {
     }
     private MaterialDemandCache newCache() {
         return new MaterialDemandCache(directory,
-            () -> !closed && active.getAsBoolean() && readingRevision == contentRevision.get(), resolver::revision);
+            () -> !closed && active.getAsBoolean() && readingRevision == contentRevision.get() && blocks.current(), resolver::revision);
     }
-    MaterialDemandResolver resolver() { return resolver; }
+    private void refreshBlocks(){
+        if(blocks.current())return;
+        blocks.refresh(resolver);
+        // 外部 provider 可接管所有默认入口；共同版本变化仍须让旧材料行和在途查询失效。
+        synchronized(invalidations){
+            contentRevision.incrementAndGet();invalidations.clear();invalidateAll=true;queueInvalidation();
+        }
+    }
+    MaterialDemandResolver resolver() { refreshBlocks(); return resolver; }
     long contentRevision() { return contentRevision.get(); }
     void page(Path card, BlueprintIdentity identity, String query, String cursor, Consumer<Outcome<MaterialDemand.Page>> reply) {
         if (query != null && query.length() > 4096 || cursor != null && cursor.length() > 256)
@@ -78,6 +83,7 @@ final class MaterialDemandService implements AutoCloseable {
     private <T> void read(BlueprintIdentity identity, Query<T> query, Consumer<Outcome<T>> reply) {
         if (closed) throw new IllegalArgumentException("材料查询会话已关闭");
         if (pending >= MAX_PENDING) { reply.accept(Outcome.failed("材料查询正在处理，请稍后重试")); return; }
+        refreshBlocks();
         MaterialDemandResolver.Snapshot fixed = resolver.snapshot();
         long version = contentRevision.get(); pending++;
         try { worker.execute(() -> {
@@ -95,7 +101,7 @@ final class MaterialDemandService implements AutoCloseable {
             Outcome<T> outcome = result;
             post.accept(() -> {
                 pending--;
-                if (!closed && active.getAsBoolean()) reply.accept(fixed.revision != resolver.revision()
+                if (!closed && active.getAsBoolean()) reply.accept(!blocks.current() || fixed.revision != resolver.revision()
                     ? Outcome.failed("材料注册能力已变化，请刷新") : version != contentRevision.get()
                     ? Outcome.failed("蓝图内容已变化，请刷新材料需求") : outcome);
             });

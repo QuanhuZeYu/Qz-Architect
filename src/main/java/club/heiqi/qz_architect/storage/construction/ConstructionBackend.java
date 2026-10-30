@@ -13,6 +13,7 @@ import club.heiqi.qz_architect.core.content.RecordRef;
 import club.heiqi.qz_architect.core.construction.BuildJob;
 import club.heiqi.qz_architect.core.construction.ConstructionCapability;
 import club.heiqi.qz_architect.core.construction.ConstructionOrder;
+import club.heiqi.qz_architect.core.construction.ConstructionTargets;
 import club.heiqi.qz_architect.core.construction.ConstructionData;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.ContentRegistry;
@@ -29,8 +30,13 @@ public final class ConstructionBackend implements BuildJob.Backend {
     private final BlueprintLibrary library;
     private final ContentRegistry<ConstructionData.Capability> registry;
     private final ConstructionOrder order;
-    private final long cellBytes;
+    private final long worldWorkBytes;
     private final Set<String> supportingAttachments;
+    private final ConstructionData.Interpreter interpreter;
+    private final java.util.function.Consumer<String> contentLog;
+    private final java.util.Map<String,Long> contentGaps=new java.util.LinkedHashMap<>();
+    private long explained,otherGaps;
+    private boolean reported;
     private BodyReader body;
     private Path card;
     private BasicFileAttributes version;
@@ -42,7 +48,14 @@ public final class ConstructionBackend implements BuildJob.Backend {
     private boolean bodyDone,exhausted;
     private volatile boolean cancelled;
     public ConstructionBackend(InstanceFacts facts,BlueprintLibrary library,ContentRegistry<ConstructionData.Capability> registry,long cellBytes,Set<String> supportingAttachments){
-        this.facts=facts;this.library=library;this.registry=registry;this.cellBytes=cellBytes;this.supportingAttachments=Collections.unmodifiableSet(new java.util.HashSet<>(supportingAttachments));order=new ConstructionOrder(facts);
+        this(facts,library,registry,cellBytes,supportingAttachments,null,message->{});
+    }
+    public ConstructionBackend(InstanceFacts facts,BlueprintLibrary library,ContentRegistry<ConstructionData.Capability> registry,long cellBytes,Set<String> supportingAttachments,ConstructionData.Interpreter interpreter,java.util.function.Consumer<String> contentLog){
+        this.interpreter=interpreter;this.contentLog=contentLog;
+        if(cellBytes<=0)throw new IllegalArgumentException("现场值的内存上界必须为正数");
+        // read 持有根与组成现场；execute 的 before 与写后 at 复核可同时驻留，再预留两个现场值。
+        worldWorkBytes=Math.multiplyExact(cellBytes,ConstructionTargets.MAX_MEMBERS+3L);
+        this.facts=facts;this.library=library;this.registry=registry;this.supportingAttachments=Collections.unmodifiableSet(new java.util.HashSet<>(supportingAttachments));order=new ConstructionOrder(facts);
     }
     private void active(){if(cancelled)throw new java.util.concurrent.CancellationException("实例后台已停止");}
     @Override public void cancel(){cancelled=true;}
@@ -76,15 +89,27 @@ public final class ConstructionBackend implements BuildJob.Backend {
         while(selected.size()<MAXIMUM_ROWS){
             active();if(!candidates())break;
             ConstructionData.Target candidate=candidates.get(cursor);
-            ConstructionData.Prepared prepared=ConstructionPreparation.prepare(body,Collections.singletonList(candidate),available-bytes,cellBytes);
-            minimum=prepared.minimum;if(prepared.targets.isEmpty())break;
+            // 每片只预留一份现场工作集，解码瞬时也不能借用它；空片不持有这份成本。
+            long remaining=Math.max(0,available-bytes-worldWorkBytes);
+            ConstructionData.Prepared prepared=ConstructionPreparation.prepare(body,Collections.singletonList(candidate),remaining,ConstructionPreparation.TARGET_BYTES,interpreter,facts.transform);
+            minimum=Math.addExact(worldWorkBytes,prepared.minimum);if(prepared.targets.isEmpty())break;
             ConstructionData.Target target=prepared.targets.get(0);ContentRecord content=target.content;
-            ConstructionData.Capability capability=content.ref.partition.equals(ContentRecord.ENTRY)?registry.find(content.contract):null;
+            ConstructionData.Interpretation interpretation=target.interpretation;
+            ConstructionData.Capability capability=registry.find(interpretation==null?content.contract:interpretation.identity);
+            if(interpretation!=null){
+                String problem=interpretation.problem;
+                if(problem.isEmpty()&&interpretation.hasCompanion&&target.members.size()!=2)problem="安装组成缺少实际捕获成员";
+                if(problem.isEmpty())explained=Math.incrementExact(explained);
+                else {String key=interpretation.identity+" / "+problem;
+                    if(contentGaps.containsKey(key)||contentGaps.size()<32)contentGaps.put(key,Math.incrementExact(contentGaps.getOrDefault(key,0L)));
+                    else otherGaps=Math.incrementExact(otherGaps);}
+            }
             selected.add(new BuildJob.Work(ordinal,target,content,capability instanceof ConstructionCapability?(ConstructionCapability)capability:null,prepared.bytes));ordinal=Math.incrementExact(ordinal);
             bytes=Math.addExact(bytes,prepared.bytes);cursor++;
             if(System.nanoTime()>=deadline)break;
         }
         if(bodyDone&&ordinal!=bodyRows)throw new IOException("生存建造格位没有覆盖完整蓝图");
+        if(!selected.isEmpty())bytes=Math.addExact(bytes,worldWorkBytes);
         unchanged();return new BuildJob.Segment(selected,bytes,minimum,false,rows,0,0);
     }
     private BuildJob.Segment supplementary(long available,long deadline)throws IOException{
@@ -103,6 +128,9 @@ public final class ConstructionBackend implements BuildJob.Backend {
         unchanged();return new BuildJob.Segment(Collections.emptyList(),0,minimum,exhausted,rows,skipped,references);
     }
     @Override public void close()throws IOException{
-        candidates=Collections.emptyList();cursor=0;if(body!=null)try{body.close();}finally{body=null;}
+        candidates=Collections.emptyList();cursor=0;
+        try{if(body!=null)body.close();}finally{body=null;
+            if(!reported&&interpreter!=null){reported=true;contentLog.accept("instance="+facts.id+" observed="+ordinal+" explained="+explained+" gaps="+contentGaps+" otherGaps="+otherGaps);}
+        }
     }
 }

@@ -30,6 +30,10 @@ public final class ContentRegistry<T> {
         return copy;
     }
     public long revision() { return revision; }
+    /** 刷新默认能力前查询职责所有者，保留扩展显式接管的提供者。 */
+    public String provider(String identity) {
+        Registration<T> registration=registrations.get(identity);return registration==null?null:registration.provider;
+    }
     public T find(String identity) {
         Registration<T> registration = registrations.get(identity);
         return registration == null ? null : registration.capability;

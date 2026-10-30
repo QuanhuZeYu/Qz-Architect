@@ -116,7 +116,7 @@ public final class PreviewBackend {
                     "预览单格外观失败 session="+session.id+" cell="+key+" contract="+cell.record.contract,error);
                 problem="单格外观解释失败，详情见日志";
             }
-            opaque.put(key,model==null||appearance.opaque(target.record));
+            opaque.put(key,model==null||appearance.opaque(orientation.target,target.record));
             if(model==null){
                 String identity=club.heiqi.qz_architect.client.appearance.VanillaBlockAppearance.identity(target.record);
                 if(identity==null)identity=target.record.contract;

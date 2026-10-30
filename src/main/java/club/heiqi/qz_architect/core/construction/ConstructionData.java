@@ -22,14 +22,57 @@ public final class ConstructionData {
         public Result(Status status,Material material,String reason) {this.status=status;this.material=material;this.reason=reason;}
         public static Result of(Status status,String reason) {return new Result(status,null,reason);}
     }
+    /** 内容提供者共同解释来源与正式记录；返回值只含语义，不含宿主编码或来源正文。 */
+    public interface Interpreter {
+        Interpretation interpret(ContentRecord record,club.heiqi.qz_architect.core.space.SpatialTransform transform) throws IOException;
+        default String sourceContract(ContentRecord record){return null;}
+        default boolean requiresSource(ContentRecord record){return sourceContract(record)!=null;}
+        default Interpretation interpret(ContentRecord record,ContentRecord sourceContext,club.heiqi.qz_architect.core.space.SpatialTransform transform)throws IOException{return interpret(record,transform);}
+        default long maximumInterpretationBytes(){return 16384;}
+    }
+    public static final class Interpretation {
+        public final String identity,role,problem;
+        public final SemanticValue state;
+        public final boolean tileEntity,dependent,hasCompanion;
+        public final int companionX,companionY,companionZ;
+        public final List<Material> materials,returned;
+        public Interpretation(String identity,SemanticValue state,boolean tileEntity,List<Material> materials,List<Material> returned,
+            String role,int[] companion,boolean dependent,String problem){
+            this.identity=Objects.requireNonNull(identity);this.state=state;this.tileEntity=tileEntity;
+            this.materials=java.util.Collections.unmodifiableList(new ArrayList<>(materials));
+            this.returned=java.util.Collections.unmodifiableList(new ArrayList<>(returned));
+            this.role=role==null?"":role;this.hasCompanion=companion!=null;
+            this.companionX=companion==null?0:companion[0];this.companionY=companion==null?0:companion[1];this.companionZ=companion==null?0:companion[2];
+            this.dependent=dependent;this.problem=problem==null?"":problem;
+        }
+        public boolean primary(){return !"upper".equals(role)&&!"head".equals(role);}
+        public boolean matchesCompanion(Interpretation other){
+            if(other==null||!hasCompanion||!other.hasCompanion||!identity.equals(other.identity))return false;
+            if(("head".equals(role)&&"foot".equals(other.role))||("foot".equals(role)&&"head".equals(other.role)))
+                return Objects.equals(state.propertyValues().get("facing"),other.state.propertyValues().get("facing"));
+            return ("upper".equals(role)&&"lower".equals(other.role))||("lower".equals(role)&&"upper".equals(other.role));
+        }
+        /** 备料和施工按实际捕获坐标相互指认，缺件不视为空需求。 */
+        public boolean matchesCompanion(Interpretation other,long dx,long dy,long dz){
+            return matchesCompanion(other)&&dx==companionX&&dy==companionY&&dz==companionZ
+                &&-dx==other.companionX&&-dy==other.companionY&&-dz==other.companionZ;
+        }
+        public long memoryBytes(){long bytes=192L+identity.length()*2L+role.length()*2L+(problem==null?0:problem.length()*2L);
+            if(state!=null)bytes=Math.addExact(bytes,state.memoryBytes());
+            for(Material material:materials)bytes=Math.addExact(bytes,64L+material.identity.length()*2L);
+            for(Material material:returned)bytes=Math.addExact(bytes,64L+material.identity.length()*2L);return bytes;}
+    }
     public interface Capability { Result compare(ContentRecord target,Actual actual,Mode mode); }
     public static final class Target {
         public final long x,y,z; public final RecordRef ref;
         /** 持有解析内容、来源坐标与实际捕获的格位成员，供安装与现场复核共享。 */
         public final ContentRecord content;public final List<Target> members;public final long semanticBytes;
+        public final Interpretation interpretation;
         public Target(long x,long y,long z,RecordRef ref){this(x,y,z,ref,null,java.util.Collections.emptyList());}
         public Target(long x,long y,long z,RecordRef ref,ContentRecord content,List<Target> members){this(x,y,z,ref,content,members,0);}
-        public Target(long x,long y,long z,RecordRef ref,ContentRecord content,List<Target> members,long semanticBytes){
+        public Target(long x,long y,long z,RecordRef ref,ContentRecord content,List<Target> members,long semanticBytes){this(x,y,z,ref,content,members,semanticBytes,null);}
+        public Target(long x,long y,long z,RecordRef ref,ContentRecord content,List<Target> members,long semanticBytes,Interpretation interpretation){
+            this.interpretation=interpretation;
             if(members.size()>64)throw new IllegalArgumentException("安装组成员超限");
             this.x=x;this.y=y;this.z=z;this.ref=Objects.requireNonNull(ref);this.content=content;this.members=java.util.Collections.unmodifiableList(new ArrayList<>(members));this.semanticBytes=semanticBytes;
         }

@@ -83,6 +83,10 @@ final class SurvivalBuildService {
     }
     private static void reportResult(UUID instance,BuildJob job){
         ServerRuntime.LOG.info("[construction-result] instance="+instance+" round="+job.progress.snapshot().round+" "+job.resultSummary());
+        for(club.heiqi.qz_architect.core.construction.ConstructionIssue issue:job.blockedIssues())
+            ServerRuntime.LOG.info("[construction-blocked] instance="+instance+" round="+job.progress.snapshot().round
+                +" status="+issue.status+" identity="+issue.identity+" count="+issue.count+" first="+issue.x+","+issue.y+","+issue.z+" reason="+issue.reason);
+        if(job.otherBlocked()>0)ServerRuntime.LOG.info("[construction-blocked] instance="+instance+" other="+job.otherBlocked());
         if(job.failure()!=null)ServerRuntime.LOG.error("生存建造失败 instance="+instance,job.failure());
     }
     CompletableFuture<Void> close(){

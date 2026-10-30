@@ -159,11 +159,13 @@ public final class BodyReader implements ContentReader {
         if (cacheLimit != 0 && found.ref.partition.equals(ContentRecord.ENTRY)) cache.put(id, found);
         return found;
     }
-    @Override public ContentRecord record(RecordRef ref) throws IOException {
-        ContentRecord found = record(ref.id);
-        if (!found.ref.equals(ref)) throw new IOException("引用目标分区不匹配");
-        // 先核对引用分区，再校验组合；组合成员引用主体记录。
-        if (ref.partition.equals(ContentRecord.COMPOSITE)) validateComposite(found);
+    @Override public ContentRecord record(RecordRef ref) throws IOException {return record(ref,true);}
+    /** 预算准入先读取根结构及成员引用，暂不解码成员；准入后仍调用正式 record 完成引用正文校验。 */
+    public ContentRecord recordForBudget(RecordRef ref)throws IOException{return record(ref,false);}
+    private ContentRecord record(RecordRef ref,boolean decodeMembers)throws IOException{
+        ContentRecord found=record(ref.id);
+        if(!found.ref.equals(ref))throw new IOException("引用目标分区不匹配");
+        if(ref.partition.equals(ContentRecord.COMPOSITE))validateComposite(found,decodeMembers);
         return found;
     }
     @Override public void readAttachments(long x, long y, long z, RecordConsumer receiver) throws IOException {
@@ -180,6 +182,18 @@ public final class BodyReader implements ContentReader {
         private long link;
         private AttachmentCursor(long x, long y, long z, long link) {
             this.x = x; this.y = y; this.z = z; this.link = link;
+        }
+        /** 只推进索引与记录引用，正文解码前可据此预留工作集；桶链和坐标沿用同一验证。 */
+        public boolean advanceReferences(long maxVisitedRows,AttachmentScanConsumer receiver)throws IOException{
+            if(maxVisitedRows<0)throw new IllegalArgumentException("附加资料访问上限不能为负");
+            java.util.Objects.requireNonNull(receiver);
+            for(long visited=0;link!=0&&visited<maxVisitedRows;visited++){
+                SpatialRow row=spatialRow(attachmentRows,attachmentCount,link-1);
+                if(SpillSpatialIndex.bucket(row.x,row.y,row.z)!=SpillSpatialIndex.bucket(x,y,z))throw new IOException("附加索引桶归属错误");
+                link=row.next;
+                if(row.x==x&&row.y==y&&row.z==z)receiver.accept(row.x,row.y,row.z,row.id);
+            }
+            return link==0;
         }
         /** 返回是否已读完桶链；所有访问行均计入本次额度。 */
         public boolean advance(long maxVisitedRows, ContentReader.RecordConsumer receiver) throws IOException {
@@ -492,7 +506,7 @@ public final class BodyReader implements ContentReader {
         catch (IllegalArgumentException e) { throw new IOException("实体来源UUID错误",e); }
         return new double[] {x,y,z};
     }
-    private void validateComposite(ContentRecord group) throws IOException {
+    private void validateComposite(ContentRecord group,boolean decodeMembers) throws IOException {
         java.util.List<club.heiqi.qz_architect.core.content.SemanticValue> parts = field(group.value,"parts",
             club.heiqi.qz_architect.core.content.SemanticValue.Type.LIST).list();
         if (parts.isEmpty() || parts.size() > 64) throw new IOException("组合实际组成数量错误");
@@ -503,7 +517,7 @@ public final class BodyReader implements ContentReader {
             field(part,"role",club.heiqi.qz_architect.core.content.SemanticValue.Type.TEXT);
             RecordRef ref=club.heiqi.qz_architect.core.content.RecordRefs.read(field(part,"content",club.heiqi.qz_architect.core.content.SemanticValue.Type.PROPERTIES));
             if (!ref.partition.equals(ContentRecord.ENTRY) && !ref.partition.equals(ContentRecord.SOURCE)) throw new IOException("实际组成必须引用主体内容");
-            record(ref);
+            if(decodeMembers)record(ref);
             long px=p[0]/BodyWriter.PAGE_SIZE,py=p[1]/BodyWriter.PAGE_SIZE,pz=p[2]/BodyWriter.PAGE_SIZE;
             if (page == null || page.x != px || page.y != py || page.z != pz) {
                 page=find(px,py,pz); refs=cells(page,false);

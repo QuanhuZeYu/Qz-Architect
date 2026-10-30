@@ -23,6 +23,7 @@ public final class PreviewPlanner {
         CacheKey ck=new CacheKey(lease.cacheVersion(),key,AppearanceSnapshots.revision());
         PreviewPart found=cache.get(ck); if(found!=null && lease.valid()) return found;
         ContentRegistry<AppearanceSnapshots.Capability> snapshots=AppearanceSnapshots.snapshot();
+        club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent content=club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.snapshot();
         PreviewPart result=lease.read(reader->{
             long x=key.x*PreviewPart.EDGE,y=key.y*PreviewPart.EDGE,z=key.z*PreviewPart.EDGE;
             long ex=x+Math.min(PreviewPart.EDGE,reader.sizeX()-x)-1;
@@ -31,6 +32,7 @@ public final class PreviewPlanner {
             List<PreviewPart.Cell> cells=new ArrayList<>(); Map<PreviewPart.Key,ContentRecord> halo=new HashMap<>();
             Map<PreviewPart.Key,SemanticValue> appearanceData=new HashMap<>();
             Map<PreviewPart.Key,String> appearanceProblems=new HashMap<>();
+            Map<PreviewPart.Key,club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation> contentStates=new HashMap<>();
             // 第一层供跨分区面遮挡判断，第二层供这些邻格自身的模型解释读取邻居。
             reader.readCells(Math.max(0,x-2),Math.max(0,y-2),Math.max(0,z-2),
                 Math.min(reader.sizeX()-1,ex+2),Math.min(reader.sizeY()-1,ey+2),Math.min(reader.sizeZ()-1,ez+2),(cx,cy,cz,record)->{
@@ -38,6 +40,7 @@ public final class PreviewPlanner {
                 PreviewPart.Key position=new PreviewPart.Key(cx,cy,cz);
                 // 邻域与实际格位使用同一主体解释，跨局部的床、箱子和楼梯才能正确连接。
                 try{
+                    contentStates.put(position,club.heiqi.qz_architect.core.construction.ConstructionTargets.interpret(reader,cx,cy,cz,local,content,club.heiqi.qz_architect.core.space.SpatialTransform.identity(1,1,1)));
                     SemanticValue visual=AppearanceSnapshots.snapshot(snapshots,reader,cx,cy,cz,local);
                     if(visual!=null)appearanceData.put(position,visual);
                 }catch(IOException|RuntimeException error){
@@ -52,7 +55,7 @@ public final class PreviewPlanner {
                     cells.add(new PreviewPart.Cell(cx,cy,cz,local));
                 }
             });
-            AppearanceNeighborhood.extend(snapshots,reader,halo,appearanceData,appearanceProblems);
+            AppearanceNeighborhood.extend(snapshots,reader,halo,appearanceData,appearanceProblems,content,contentStates);
             List<PreviewPart.EntityMark> entities=new ArrayList<>();
             // 实体按小区域查询，每次查询使用独立数量和索引访问预算。
             boolean complete=true;
@@ -62,7 +65,7 @@ public final class PreviewPlanner {
                         complete &= reader.readEntitiesUntil(ix,iy,iz,Math.min(ex+1,ix+PreviewPart.ENTITY_EDGE),
                             Math.min(ey+1,iy+PreviewPart.ENTITY_EDGE),Math.min(ez+1,iz+PreviewPart.ENTITY_EDGE),
                             PreviewPart.MAX_ENTITIES,4096,record->{entities.add(entity(record));return true;});
-            return new PreviewPart(key,cells,halo,entities,complete?null:"该局部实体外观达到数量或索引访问预算，部分实体尚未显示",appearanceData,appearanceProblems);
+            return new PreviewPart(key,cells,halo,entities,complete?null:"该局部实体外观达到数量或索引访问预算，部分实体尚未显示",appearanceData,appearanceProblems,content,contentStates);
         });
         cache.put(ck,result);return result;
     }

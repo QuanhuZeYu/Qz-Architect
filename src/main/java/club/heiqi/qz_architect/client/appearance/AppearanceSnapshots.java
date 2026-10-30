@@ -13,7 +13,7 @@ public final class AppearanceSnapshots {
     private AppearanceSnapshots() { }
     public static ContentRegistry<Capability> registry() { return REGISTRY; }
     /** 共享外观资料与网格沿同一能力版本失效；各职责的注册版本都只递增。 */
-    public static long revision() { return Math.addExact(REGISTRY.revision(), Math.addExact(AppearanceStates.revision(), AppearanceTransforms.revision())); }
+    public static long revision() { return Math.addExact(club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.currentRevision(),Math.addExact(REGISTRY.revision(), Math.addExact(AppearanceStates.revision(), AppearanceTransforms.revision()))); }
     public static ContentRegistry<Capability> snapshot() { return REGISTRY.snapshot(); }
     public static SemanticValue snapshot(ContentReader reader, long x, long y, long z, ContentRecord record) throws IOException {
         return snapshot(snapshot(), reader, x, y, z, record);
