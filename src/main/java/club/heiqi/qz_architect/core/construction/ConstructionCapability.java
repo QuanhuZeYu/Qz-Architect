@@ -55,6 +55,7 @@ public interface ConstructionCapability extends ConstructionData.Capability {
     /** 所有方法由宿主调用；prepare 返回 false 时保留推进位置，等待平台回调唤醒。 */
     interface Source extends ConstructionData.Source {
         boolean prepare(ConstructionData.Target target) throws IOException;
+        default boolean prepare(ConstructionData.Target target,long deadline)throws IOException{return prepare(target);}
         Outcome execute(Action action) throws IOException;
         void release();
     }

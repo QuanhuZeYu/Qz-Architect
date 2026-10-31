@@ -38,6 +38,8 @@ final class MaterialPreparationView {
         query.add(SceneSelect.create(page,()->filters,model.filter,model::filter,()->text.text("preparation_filter_all"),page.theme())
             .bind(NodeBinding.value(()->PanelStyle.em(page)*10,(self,width)->self.size(Size.fixed(width),Size.natural()))));
         ui.text(node,()->model.unresolved.get()>0?text.text("materials_partial",model.unresolved.get()):"",true);
+        ui.text(node,()->{MaterialPreparation.Page value=model.snapshot.get();return value==null||value.complete?"":text.text("preparation_progress",
+            value.processedCells,value.totalCells,value.processedExtras,value.totalExtras,value.processedMergeRows);},true);
         ui.text(node,()->!model.available()?text.text("materials_unavailable"):!model.problem.get().isEmpty()?model.problem.get():
             model.loading.get()?text.text("preparation_loading"):model.known.get()&&model.rows.get().isEmpty()?text.text("materials_no_match"):"",true);
         grid=new MaterialGridView<>(page,model.rows,item->item.key);
@@ -66,23 +68,26 @@ final class MaterialPreparationView {
         SceneTooltip.attach(page,open,()->SceneTooltip.Content.text(port.materialTooltip(row.get().material)+"\n"+row.get().material.identity+"\n"+
             MaterialBackpackView.details(text,row.get().material.damage,row.get().material.dataBytes()>0,key)));
         SceneNode actions=ui.actions(card);
-        SceneNode load=ui.retainedButton(actions,()->text.text(row.get().missing==0?"preparation_ready":"preparation_load"),PanelStyle.ActionStyle.PRIMARY,
+        SceneNode load=ui.retainedButton(actions,()->text.text(!row.get().complete?"preparation_counting":row.get().missing==0?"preparation_ready":"preparation_load"),PanelStyle.ActionStyle.PRIMARY,
             ()->model.loadable(row.get())>0&&!supply.locked(),SceneCommand.of(()->model.canTransfer()&&model.loadable(row.get())>0,()->model.replenish(row.get(),row.get().missing)));
         grid.track(key,"load",load);
         SceneTooltip.attach(page,load,()->SceneTooltip.Content.text(text.text(supply.creative()?"supply_create_hint":"supply_replenish_hint")));
         grid.track(key,"more",ui.button(actions,()->text.text("preparation_more"),PanelStyle.ActionStyle.QUIET,SceneCommand.of(()->true,()->choose.accept(row.get()))));
         return holder;
     }
-    static String state(MaterialPreparation.Item item){return item.missing==0?"preparation_ready":item.available>0?"preparation_can_load":"preparation_missing";}
+    static String state(MaterialPreparation.Item item){return !item.complete?"preparation_counting":item.missing==0?"preparation_ready":item.available>0?"preparation_can_load":"preparation_missing";}
     static void metrics(PanelStyle ui,PanelText text,SceneNode parent,ReadableSignal<MaterialPreparation.Item> item){
         SceneNode first=PanelStyle.row(8),second=PanelStyle.row(8);parent.add(first).add(second);
-        metric(ui,text,first,"preparation_required",()->item.get().material.count);
+        metric(ui,text,first,()->item.get().complete?"preparation_required":"preparation_counted",()->item.get().material.count);
         metric(ui,text,first,"preparation_stored",()->item.get().stored);
         metric(ui,text,second,"preparation_available",()->item.get().available);
-        metric(ui,text,second,"preparation_shortage",()->item.get().missing);
+        metric(ui,text,second,()->item.get().complete?"preparation_shortage":"preparation_missing_counted",()->item.get().missing);
     }
     private static void metric(PanelStyle ui,PanelText text,SceneNode parent,String label,ReadableSignal<Long> value){
-        SceneNode cell=PanelStyle.cell(parent);ui.text(cell,()->text.text("preparation_metric",text.text(label),value.get()),false);
+        metric(ui,text,parent,()->label,value);
+    }
+    private static void metric(PanelStyle ui,PanelText text,SceneNode parent,ReadableSignal<String> label,ReadableSignal<Long> value){
+        SceneNode cell=PanelStyle.cell(parent);ui.text(cell,()->text.text("preparation_metric",text.text(label.get()),value.get()),false);
     }
     static String feedback(PanelText text,MaterialSupplyModel supply,String key){
         if(!key.equals(supply.operationKey.get()))return "";

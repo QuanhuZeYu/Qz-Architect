@@ -37,6 +37,7 @@ public final class ClientRuntime {
     private club.heiqi.qz_architect.core.tool.SingleplayerSession singleplayer;
     private final ToolController toolController=new ToolController(this);
     private final Map<java.util.UUID,Integer> worldPreviews=new LinkedHashMap<>();
+    private final List<PreviewSession> visiblePreviews=new ArrayList<>();
     private List<club.heiqi.qz_architect.core.instance.InstanceFacts> instanceSnapshot=java.util.Collections.emptyList();
     private boolean worldDirty=true;
     private int worldDimension=Integer.MIN_VALUE;
@@ -158,6 +159,7 @@ public final class ClientRuntime {
     private void invalidatePreviews(){for(PreviewSession preview:sessions.values())preview.invalidate();}
     /** 注册版本是变化信号；每个客户端机会只比较标量，变化时统一释放旧网格。 */
     private void refreshAppearanceCapabilities(){
+        club.heiqi.qz_architect.client.appearance.MalisisDoorsResources.publish();
         long revision=backend.appearanceRevision();
         if(revision==appearanceRevision)return;
         appearanceRevision=revision;invalidatePreviews();
@@ -166,8 +168,21 @@ public final class ClientRuntime {
     public club.heiqi.uilib.ui.reactive.ReadableSignal<Integer> previewRevision(){return previewRevision;}
     public String previewProblem(java.util.UUID instance){
         previewRevision.get();Integer id=worldPreviews.get(instance);PreviewSession preview=id==null?null:sessions.get(id);
-        return preview!=null&&preview.failed?preview.status:"";
+        if(preview==null)return "";if(preview.failed)return preview.status;
+        StringBuilder text=new StringBuilder();
+        if(preview.workset.limited())text.append("图形工作集已达容量，已保留近处结果");
+        java.util.Set<String> seen=new java.util.LinkedHashSet<>();
+        for(PreviewBackend.Mesh mesh:preview.meshes.values())for(PreviewBackend.Problem issue:mesh.reasons.values()){
+            String line=issue.identity+"："+issue.reason;if(!seen.add(line))continue;
+            if(text.length()>0)text.append("\n");text.append(line);if(seen.size()>=3)return text.toString();
+        }
+        return text.toString();
     }
+    public boolean previewFailed(java.util.UUID instance){
+        previewRevision.get();Integer id=worldPreviews.get(instance);PreviewSession preview=id==null?null:sessions.get(id);
+        return preview!=null&&preview.failed;
+    }
+    private void previewChanged(){previewRevision.set(previewRevision.get()+1);}
     public void retryPreview(java.util.UUID instance){
         if(singleplayer==null||!singleplayer.ready())throw new IllegalStateException("单人会话已关闭");
         Integer id=worldPreviews.get(instance);PreviewSession preview=id==null?null:sessions.get(id);
@@ -191,6 +206,8 @@ public final class ClientRuntime {
     private int acquiringLeases,retiringLeaseCount;
     private boolean closingLeases;
     private final java.util.ArrayDeque<SharedContentAccess.Lease> retiringLeases=new java.util.ArrayDeque<>();
+    // 全客户端共享几何容量；各活跃用途公平分配，避免每个实例各自无限扩容。
+    private static final int RESIDENT_SECTIONS=256,RESIDENT_FACES=262144;
     private double distance=96;
     private long budgetNanos=2_000_000;
     public final Path imports;
@@ -201,7 +218,7 @@ public final class ClientRuntime {
         content=new SharedContentAccess(directory.resolve("qz-architect/cards"));
         worker=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<>(16),r->{
             Thread thread=new Thread(r,"Qz-Architect preview reader");thread.setDaemon(true);return thread;});
-        preparation=new PreviewPreparation(worker,this::post,planner,backend,this::previewFailed);
+        preparation=new PreviewPreparation(worker,this::post,planner,backend,this::previewFailed,this::previewChanged);
         appearanceRevision=backend.appearanceRevision();
         club.heiqi.qz_architect.client.ui.ToolText.install(resourcesRevision());
         ((IReloadableResourceManager)Minecraft.getMinecraft().getResourceManager()).registerReloadListener(reload);
@@ -238,7 +255,7 @@ public final class ClientRuntime {
     }
     public PreviewSession session(int id){PreviewSession s=sessions.get(id);if(s==null)throw new IllegalArgumentException("不存在的预览会话");return s;}
     public void close(int id){worldDirty=true;PreviewSession s=sessions.remove(id);if(s!=null){
-        s.closed=true;s.invalidate();if(s.lease!=null){retireLease(s.lease);s.lease=null;}
+        visiblePreviews.remove(s);s.closed=true;s.invalidate();if(s.lease!=null){retireLease(s.lease);s.lease=null;}
         preparation.discardObsolete();
     }
         if(sessions.isEmpty()){backend.close();cacheClearPending=true;submitCacheClear();}
@@ -282,9 +299,20 @@ public final class ClientRuntime {
             s.active=s.distanceSquared(mc.thePlayer.posX,mc.thePlayer.posY,mc.thePlayer.posZ)<=distance*distance;
             if(!s.active&&s.lease!=null){s.invalidate();retireLease(s.lease);s.lease=null;s.status="展示距离外";}
         }
+        List<PreviewSession> list=new ArrayList<>(sessions.values());
+        int active=0;for(PreviewSession s:list)if(s.active&&!s.failed&&s.transform!=null)active++;
+        int index=0;EntityLivingBase eye=mc.renderViewEntity;visiblePreviews.clear();
+        if(active>0&&eye!=null)for(PreviewSession s:list)if(s.active&&!s.failed&&s.transform!=null){
+            int slots=RESIDENT_SECTIONS/active+(index++<RESIDENT_SECTIONS%active?1:0);
+            int previous=s.meshes.size();boolean wasLimited=s.workset.limited();
+            s.workset.update(s,backend,eye.posX,eye.posY,eye.posZ,eye.rotationYaw,eye.rotationPitch,
+                Math.min(distance,mc.gameSettings.renderDistanceChunks*16.0),slots,RESIDENT_FACES/active,deadline);
+            if(slots>0)visiblePreviews.add(s);
+            else if(s.lease!=null){retireLease(s.lease);s.lease=null;s.status="预览容量已分配给其他用途";}
+            if(previous!=s.meshes.size()||wasLimited!=s.workset.limited())previewChanged();
+        }
         preparation.discardObsolete();
         if(System.nanoTime()>=deadline)return;
-        List<PreviewSession> list=new ArrayList<>(sessions.values());
         if(!list.isEmpty())java.util.Collections.rotate(list,-Math.floorMod(roundRobin++,list.size()));
         fillPreparation(list,deadline);
         preparation.advance(deadline,()->{
@@ -297,7 +325,7 @@ public final class ClientRuntime {
         // 在途租约和局部槽位各自背压，在当前预算内按空位补充。
         for(PreviewSession s:list){
             if(System.nanoTime()>=deadline)break;
-            if(s.closed||!s.active||s.lease!=null||s.failed||s.opening||(s.transform==null&&s.openingAnchor==null))continue;
+            if(s.closed||!s.active||s.lease!=null||s.failed||s.opening||(s.transform!=null&&!s.workset.enabled())||(s.transform==null&&s.openingAnchor==null))continue;
             if(s.transform==null)acquire(s,s.openingAnchor[0],s.openingAnchor[1],s.openingAnchor[2]);
             else acquire(s,s.transform.anchor(SpatialTransform.Axis.X),s.transform.anchor(SpatialTransform.Axis.Y),s.transform.anchor(SpatialTransform.Axis.Z));
         }
@@ -309,7 +337,7 @@ public final class ClientRuntime {
                 if(!preparation.hasRoom()||System.nanoTime()>=deadline)break;
                 if(s.closed||!s.active||s.failed||s.lease==null||!s.lease.valid())continue;
                 PreviewPart.Key key=s.nextPart();
-                if(key!=null&&preparation.request(s,key)){s.partRequested();added=true;}
+                if(key!=null){boolean requested=preparation.request(s,key);s.partRequested();if(requested)added=true;}
             }
         }while(added&&preparation.hasRoom()&&System.nanoTime()<deadline);
         preparation.dispatch();
@@ -333,7 +361,7 @@ public final class ClientRuntime {
         double t=event.partialTicks;
         backend.selection(eye.lastTickPosX+(eye.posX-eye.lastTickPosX)*t,
             eye.lastTickPosY+(eye.posY-eye.lastTickPosY)*t,eye.lastTickPosZ+(eye.posZ-eye.lastTickPosZ)*t);
-        backend.render(sessions.values(),eye.lastTickPosX+(eye.posX-eye.lastTickPosX)*t,
+        backend.render(visiblePreviews,eye.lastTickPosX+(eye.posX-eye.lastTickPosX)*t,
             eye.lastTickPosY+(eye.posY-eye.lastTickPosY)*t,eye.lastTickPosZ+(eye.posZ-eye.lastTickPosZ)*t,budgetNanos);
     }
     public String inspect(int id){PreviewSession s=session(id);return s.id+" "+s.status+" mode="+s.mode+" opacity="+s.opacity+"，"+preparation.inspect()+"，"+backend.inspect();}

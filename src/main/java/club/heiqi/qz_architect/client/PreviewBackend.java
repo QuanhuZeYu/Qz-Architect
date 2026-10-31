@@ -31,7 +31,8 @@ public final class PreviewBackend {
     }
     /** 模型与资料能力共用网格代次，来源缓存只依赖资料能力版本。 */
     long appearanceRevision(){return Math.addExact(appearance.registry().revision(),
-        club.heiqi.qz_architect.client.appearance.AppearanceSnapshots.revision());}
+        Math.addExact(club.heiqi.qz_architect.client.appearance.AppearanceSnapshots.revision(),
+             club.heiqi.qz_architect.client.appearance.MalisisDoorsResources.revision()));}
     Builder begin(PreviewOrientation part,PreviewSession session){return new Builder(part,session);}
     /** 客户端每 cell、占位格或合并矩形让出；单 cell 材质解析不可抢占，预算是协作式截止。 */
     public final class Builder {
@@ -47,11 +48,12 @@ public final class PreviewBackend {
         private final PreviewFaceOcclusion occlusion=new PreviewFaceOcclusion(opaque);
         private java.util.Iterator<Map.Entry<PreviewPart.Key,club.heiqi.qz_architect.core.content.ContentRecord>> halo;
         private final Map<String,Problem> reasons=new LinkedHashMap<>();
-        private int cursor,entityCursor;
+        private int cursor,entityCursor,pruneCursor,retainedFaces;
+        private final int faceLimit;private boolean pruned;
         private PreviewSection section;
         private boolean ready;
         private Builder(PreviewOrientation part,PreviewSession session){
-            this.orientation=part;this.part=part.source;this.session=session;terrain=session.mode==PreviewSession.Mode.TERRAIN;
+            this.orientation=part;this.part=part.source;this.session=session;terrain=session.mode==PreviewSession.Mode.TERRAIN;faceLimit=Math.max(6,session.workset.faceBudget());
         }
         public boolean advance(long deadlineNanos){
             if(ready)return true;
@@ -61,7 +63,7 @@ public final class PreviewBackend {
             }
             while(entityCursor<part.entities.size()){
                 if(System.nanoTime()>=deadlineNanos)return false;
-                entity(part.entities.get(entityCursor++));
+                entity(orientation.target.entities.get(entityCursor++));
             }
             // 邻域也经过实际外观解释；未知内容成为占位后，跨分区边界同样提供遮挡。
             if(halo==null)halo=part.neighbors.entrySet().iterator();
@@ -74,6 +76,15 @@ public final class PreviewBackend {
             if(placeholders!=null){
                 if(!placeholders.advance(faces,occlusion,deadlineNanos))return false;
                 placeholders=null;
+            }
+            // 地形模式不按完成事实过滤；按预算压实内部面，避免常驻不可见顶点。
+            if(terrain&&!pruned){
+                while(pruneCursor<faces.size()){
+                    if(System.nanoTime()>=deadlineNanos)return false;
+                    Face face=faces.get(pruneCursor++);if(occlusion.neighbor(face)==null)faces.set(retainedFaces++,face);
+                }
+                while(faces.size()>retainedFaces){if(System.nanoTime()>=deadlineNanos)return false;faces.remove(faces.size()-1);}
+                pruned=true;
             }
             if(section==null){if(System.nanoTime()>=deadlineNanos)return false;section=new PreviewSection(part.key,faces,occlusion);}
             ready=section.build(deadlineNanos);return ready;
@@ -98,7 +109,7 @@ public final class PreviewBackend {
             // 实体以带缺能力原因的小盒和方向条呈现。
             for(int side=0;side<12;side++){
                 double[] vertices=club.heiqi.qz_architect.client.appearance.EntityAppearance.face(entity,side);
-                orientation.sourceEntityVertex(vertices,entity.x,entity.y,entity.z);
+                orientation.sourceEntityVertex(vertices);
                 faces.add(new Face(vertices,null,true,null,entity.id));
             }
         }
@@ -108,13 +119,14 @@ public final class PreviewBackend {
             String problem=orientation.target.appearanceProblems.get(new PreviewPart.Key(target.x,target.y,target.z));
             String stage=part.appearanceProblems.containsKey(key)?"source":problem==null?"model":"transform";
             club.heiqi.qz_architect.client.appearance.AppearanceMesh model=null;
+            if(problem==null&&faces.size()>=faceLimit)problem="当前图形工作集容量不足，局部以占位显示";
             if(problem==null)try{
                 model=appearance.compile(orientation.target,target,terrain);
+                if(model!=null&&model.getQuadCount()>faceLimit-faces.size()){model=null;problem="单格外观超过当前图形工作集容量，保留语义并显示占位";}
+            }catch(club.heiqi.qz_architect.client.appearance.VanillaBlockAppearance.Unavailable unavailable){
+                problem=unavailable.getMessage();
             }catch(RuntimeException|LinkageError error){
-                // 提供者失败时记录单格上下文，并以占位继续准备其余蓝图。
-                org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").error(
-                    "预览单格外观失败 session="+session.id+" cell="+key+" contract="+cell.record.contract,error);
-                problem="单格外观解释失败，详情见日志";
+                throw new IllegalStateException("预览单格外观失败 session="+session.id+" cell="+key+" contract="+cell.record.contract,error);
             }
             opaque.put(key,model==null||appearance.opaque(orientation.target,target.record));
             if(model==null){
@@ -171,29 +183,49 @@ public final class PreviewBackend {
     private int drawCalls,prepareCursor,totalSections,culledSections;
     public String inspect(){return "分区draw="+drawCalls+"，可见分区="+(totalSections-culledSections)+"/"+totalSections
         +"，视锥剔除="+culledSections+"，视锥内候选面="+candidateFaces+"，提交面="+submittedFaces+"，本帧绘制ns="+renderNanos+"，最长绘制ns="+maxRenderNanos;}
-    void close(){batch.close();}
+    void close(){batch.close();drawCommands.clear();previousCandidates.clear();frustum.ready=false;}
+    boolean partVisible(club.heiqi.qz_architect.core.space.SpatialTransform transform,PreviewPart.Key key,long sx,long sy,long sz,double margin){
+        if(!frustum.ready)return true;
+        double[] a=transform.point(key.x*PreviewPart.EDGE,key.y*PreviewPart.EDGE,key.z*PreviewPart.EDGE);
+        double[] b=transform.point(Math.min(sx,(key.x+1)*PreviewPart.EDGE),Math.min(sy,(key.y+1)*PreviewPart.EDGE),Math.min(sz,(key.z+1)*PreviewPart.EDGE));
+        return frustum.intersects(Math.min(a[0],b[0])-cameraX-margin,Math.min(a[1],b[1])-cameraY-margin,Math.min(a[2],b[2])-cameraZ-margin,
+            Math.max(a[0],b[0])-cameraX+margin,Math.max(a[1],b[1])-cameraY+margin,Math.max(a[2],b[2])-cameraZ+margin);
+    }
+    private final List<Mesh> previousCandidates=new ArrayList<>();
+    private long sortedX=Long.MIN_VALUE,sortedY,sortedZ;
+    private long viewRevision;private int viewWidth,viewHeight;private float viewFov;
+    long viewRevision(){return viewRevision;}
     public void render(Collection<PreviewSession> sessions,double cx,double cy,double cz,long budgetNanos){
         long start=System.nanoTime(),deadline=start+budgetNanos;drawCalls=totalSections=culledSections=0;candidateFaces=submittedFaces=0;
         renderingSessions=sessions;cameraX=cx;cameraY=cy;cameraZ=cz;commands.clear();
         try{
             double scanPhase=((start-scanEpoch)%4_000_000_000L)/4_000_000_000.0;
+            Minecraft mc=Minecraft.getMinecraft();
+            if(!frustum.ready||viewWidth!=mc.displayWidth||viewHeight!=mc.displayHeight||viewFov!=mc.gameSettings.fovSetting){
+                viewWidth=mc.displayWidth;viewHeight=mc.displayHeight;viewFov=mc.gameSettings.fovSetting;viewRevision++;
+            }
             frustum.capture();
+            boolean moved=false;
             for(PreviewSession s:sessions)if(s.active&&s.transform!=null&&s.opacity>0){
                 s.syncOrientation();
                 s.bounds.update(s.transform,s.sx,s.sy,s.sz);
                 s.scanPosition=s.bounds.scanPosition(s.construction.axis.ordinal(),s.construction.reverse,scanPhase);
                 for(Mesh mesh:s.meshes.values()){
-                    totalSections++;mesh.section.prepare(s,cx,cy,cz);
+                    totalSections++;moved|=mesh.section.prepare(s,cx,cy,cz);
                     // 可见分区参与排序、上传与绘制；重返视野后接续有界推进。
                     if(!mesh.section.visible(frustum,cx,cy,cz)){culledSections++;continue;}
                     candidateFaces+=mesh.section.faceCount();commands.add(mesh);
                 }
             }
             preparationDeadline=deadline;
-            for(int index=0;index<commands.size();index++)drawCommands.add(commands.get(index));
-            sortCommands();state.run(sceneDraw);
+            long x=(long)Math.floor(cx),y=(long)Math.floor(cy),z=(long)Math.floor(cz);
+            if(moved||x!=sortedX||y!=sortedY||z!=sortedZ||!commands.equals(previousCandidates)){
+                drawCommands.clear();drawCommands.addAll(commands);sortCommands();
+                previousCandidates.clear();previousCandidates.addAll(commands);sortedX=x;sortedY=y;sortedZ=z;
+            }
+            state.run(sceneDraw);
         }finally{
-            renderingSessions=null;commands.clear();drawCommands.clear();renderNanos=System.nanoTime()-start;maxRenderNanos=Math.max(maxRenderNanos,renderNanos);
+            renderingSessions=null;commands.clear();renderNanos=System.nanoTime()-start;maxRenderNanos=Math.max(maxRenderNanos,renderNanos);
         }
     }
     /** 原地最小堆输出远到近顺序，复用列表存储。 */

@@ -28,7 +28,7 @@ public final class ForgeConstructionFactory {
             +(facts.construction.reverse?"-":"+")+" chunkSlices="+facts.construction.chunkSlices;
         ConstructionMeasurement measurement=new ConstructionMeasurement(ArchitectDiagnostics::efficiencyEnabled,
             ArchitectDiagnostics::efficiencyRevision,message->ServerRuntime.LOG.info("[construction-efficiency] "+message),context);
-        return new BuildJob(facts,source,new ConstructionBackend(facts,library,content.construction(facts.transform),source.maximumCellBytes(),java.util.Collections.singleton("forge:creative_block_source"),content,message->ServerRuntime.LOG.info("[construction-content] "+message)),
+        return new BuildJob(facts,source,new ConstructionBackend(facts,library,content.construction(facts.transform),source.maximumCellBytes(),java.util.Collections.singleton("forge:creative_block_source"),content.semantics(),message->ServerRuntime.LOG.info("[construction-content] "+message)),
             stock,progress,worker,scheduler,budget,listener,measurement,ForgeJobDriver::budgetNanos);
     }
 }

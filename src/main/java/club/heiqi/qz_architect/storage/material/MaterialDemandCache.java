@@ -12,10 +12,13 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
@@ -23,96 +26,194 @@ import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.qz_architect.core.material.MaterialDemandResolver;
 
-/** 材料工作者独占调用。首次解算边读边校验，结果保存为有序小行文件供后续分页。
- * 内容身份、注册版本和文件属性共同约束缓存；LRU 淘汰后的游标明确失败，调用方重新读取首页。 */
+/** 材料工作者独占缓存和 reader。同内容的查询共享一次扫描与归并，各自只保留有界材料窗口或结果页。 */
 public final class MaterialDemandCache implements AutoCloseable {
     private static final int MAX_CONTENTS = 4;
     private final Path directory;
     private final BooleanSupplier active;
     private final LongSupplier revision;
     private final Map<BlueprintIdentity, Entry> entries = new LinkedHashMap<>(8, 0.75f, true);
+    private long publication;
+    private boolean closed;
     public MaterialDemandCache(Path directory, BooleanSupplier active, LongSupplier revision) {
         this.directory = directory; this.active = active; this.revision = revision;
     }
-    public MaterialDemand.Page page(Path card, BlueprintIdentity identity, MaterialDemandResolver.Snapshot resolver,
-        String query, String cursor) throws IOException {
-        check(resolver.revision);
-        if (query == null) query = "";
-        if (query.length() > 4096) throw new IllegalArgumentException("材料查询过长");
-        query = query.trim().toLowerCase(Locale.ROOT);
-        Cursor next = Cursor.parse(cursor, query);
-        Stamp stamp = Stamp.read(card);
-        Entry entry = entries.get(identity);
-        if (entry != null && (!entry.stamp.equals(stamp) || entry.revision != resolver.revision)) {
-            entries.remove(identity); Files.deleteIfExists(entry.rows); entry = null;
-        }
-        if (next != null && (entry == null || !entry.id.equals(next.id)
-            || !next.proof.equals(digest(entry.secret + ":" + digest(query) + ":" + next.offset)))) throw stale();
-        if (entry == null) {
-            Files.createDirectories(directory);
-            while (entries.size() >= MAX_CONTENTS) {
-                Iterator<Entry> oldest = entries.values().iterator(); Entry removed = oldest.next(); oldest.remove(); Files.deleteIfExists(removed.rows);
-            }
-            MaterialDemandComputation.Result result = MaterialDemandComputation.compute(card, identity, directory, resolver,
-                () -> active.getAsBoolean() && revision.getAsLong() == resolver.revision);
-            boolean retained = false;
-            try {
-                check(resolver.revision);
-                if (!stamp.equals(Stamp.read(card))) throw new IOException("蓝图文件在材料解算期间发生变化，请刷新");
-                entry = new Entry(result.rows, result.unresolved, resolver.revision, stamp);
-                entries.put(identity, entry); retained = true;
-            } finally { if (!retained) Files.deleteIfExists(result.rows); }
-        }
-        MaterialDemand.Page result = read(entry, query, next == null ? 0 : next.offset);
-        check(resolver.revision);
-        if (!stamp.equals(Stamp.read(card))) { entries.remove(identity); Files.deleteIfExists(entry.rows); throw stale(); }
-        return result;
+    /** partial 不发游标，窗口内 count 为下界；最终页读取也服从同一工作片预算。 */
+    public Query page(Path card, BlueprintIdentity identity, MaterialDemandResolver.Snapshot resolver,
+            String query, String cursor, boolean exactOnly) throws IOException {
+        query = normalize(query); Cursor next = Cursor.parse(cursor, query);
+        Entry entry = entry(card, identity, resolver, next != null);
+        if (next != null && (!entry.done || !entry.id.equals(next.id)
+                || !next.proof.equals(digest(entry.secret + ":" + digest(query) + ":" + next.offset)))) throw stale();
+        Query result = new Query(entry, query, next == null ? 0 : next.offset, exactOnly, null);
+        entry.users.add(result); return result;
     }
-    /** 只保留背包候选的精确需求；扫描复用分页缓存，内存随候选数量有界。 */
-    public MaterialDemand.Page matching(Path card, BlueprintIdentity identity, MaterialDemandResolver.Snapshot resolver,
-        List<MaterialDemand.Row> candidates) throws IOException {
+    /** 自动补料只在整个缓存和候选扫描都精确完成后回执。 */
+    public Query matching(Path card, BlueprintIdentity identity, MaterialDemandResolver.Snapshot resolver,
+            List<MaterialDemand.Row> candidates) throws IOException {
         if (candidates.size() > club.heiqi.qz_architect.core.instance.Materials.MAX_SOURCES)
             throw new IllegalArgumentException("补充材料候选超限");
-        java.util.TreeSet<MaterialDemand.Row> wanted = new java.util.TreeSet<>(MaterialDemand.Row::compareItem);
-        wanted.addAll(candidates);
-        List<MaterialDemand.Row> matched = new ArrayList<>();
-        String cursor = null;
-        MaterialDemand.Page page;
-        do {
-            page = page(card, identity, resolver, "", cursor);
-            for (MaterialDemand.Row row : page.rows) if (wanted.contains(row)) matched.add(row);
-            cursor = page.nextCursor;
-        } while (page.more);
-        return new MaterialDemand.Page(matched, false, null, page.unresolved);
-    }
-    private MaterialDemand.Page read(Entry entry, String query, long offset) throws IOException {
-        List<MaterialDemand.Row> rows = new ArrayList<>(MaterialDemand.MAX_ROWS);
+        TreeSet<MaterialDemand.Row> wanted = new TreeSet<>(MaterialDemand.Row::compareItem);
         long bytes = 0;
-        try (RandomAccessFile file = new RandomAccessFile(entry.rows.toFile(), "r")) {
-            if (offset < 0 || offset > file.length()) throw stale();
-            file.seek(offset);
-            while (true) {
-                check(entry.revision); long position = file.getFilePointer();
-                MaterialDemand.Row row = MaterialDemandRows.read(file);
-                if (row == null) return new MaterialDemand.Page(rows, false, null, entry.unresolved);
-                if (!row.identity.toLowerCase(Locale.ROOT).contains(query)) continue;
-                if (rows.size() == MaterialDemand.MAX_ROWS || !rows.isEmpty() && bytes + row.memoryBytes() > MaterialDemand.MAX_PAGE_BYTES)
-                    return new MaterialDemand.Page(rows, true, entry.id + ":" + digest(query) + ":" + position
-                        + ":" + digest(entry.secret + ":" + digest(query) + ":" + position), entry.unresolved);
-                rows.add(row); bytes += row.memoryBytes();
+        for (MaterialDemand.Row candidate : candidates) if (wanted.add(candidate)) bytes = Math.addExact(bytes, candidate.memoryBytes());
+        if (bytes > MaterialDemand.MAX_PAGE_BYTES) throw new IllegalArgumentException("补充材料候选资料超出额度");
+        Entry entry = entry(card, identity, resolver, false);
+        Query result = new Query(entry, "", 0, true, wanted); entry.users.add(result); return result;
+    }
+    /** 同内容至多推进一次计算；多个读页共享本片的时间与工作量额度。调用顺序由调度方轮换。 */
+    public void advance(List<Query> queries, long deadline, int maximumWork) throws IOException {
+        if (queries.isEmpty()) return;
+        Entry entry = queries.get(0).entry;
+        for (Query query : queries) if (query.closed || query.entry != entry) throw new IllegalArgumentException("材料工作片内容不一致或已结束");
+        check(entry.resolverRevision);
+        if (entry.invalid) throw stale();
+        if (!entry.stamp.equals(Stamp.read(entry.card))) { invalidate(entry.identity.id); throw stale(); }
+        MaterialDemandWork work = new MaterialDemandWork(deadline, maximumWork);
+        if (!entry.done) {
+            entry.computation.advance(work);
+            if (entry.computation.complete()) {
+                MaterialDemandRows.Run run = entry.computation.takeResult(); entry.rows = run.path; entry.done = true;
+                entry.computation.close();
             }
+        }
+        for (Query query : queries) if (entry.done && work.available()) query.read(work);
+        check(entry.resolverRevision);
+        if (!entry.stamp.equals(Stamp.read(entry.card))) { invalidate(entry.identity.id); throw stale(); }
+    }
+    private Entry entry(Path card, BlueprintIdentity identity, MaterialDemandResolver.Snapshot resolver, boolean requireExisting) throws IOException {
+        check(resolver.revision); Stamp stamp = Stamp.read(card); Entry entry = entries.get(identity);
+        if (entry != null && (!entry.stamp.equals(stamp) || entry.resolverRevision != resolver.revision)) {
+            entries.remove(identity); entry.dispose(); entry = null;
+        }
+        if (entry == null) {
+            if (requireExisting) throw stale();
+            while (entries.size() >= MAX_CONTENTS) {
+                Entry removed = null;
+                for (Entry candidate : entries.values()) if (candidate.users.isEmpty()) { removed = candidate; break; }
+                if (removed == null) throw new IOException("材料并发内容已达上限，请稍后重试");
+                entries.remove(removed.identity); removed.dispose();
+            }
+            Files.createDirectories(directory);
+            MaterialDemandComputation computation = MaterialDemandComputation.open(card, identity, directory, resolver,
+                () -> active.getAsBoolean() && revision.getAsLong() == resolver.revision);
+            entry = new Entry(card, identity, computation, resolver.revision, stamp); entries.put(identity, entry);
+        }
+        return entry;
+    }
+    public final class Query implements AutoCloseable {
+        private final Entry entry;
+        private final String query;
+        private final long offset;
+        private final boolean exactOnly;
+        private final Set<MaterialDemand.Row> wanted;
+        private final List<MaterialDemand.Row> rows = new ArrayList<>(MaterialDemand.MAX_ROWS);
+        private MaterialDemandRows.Preview preview;
+        private RandomAccessFile reader;
+        private long bytes, scannedRows, seenGeneration = -1, seenRows = -1;
+        private String next;
+        private boolean finished, publishedFinal, closed;
+        private Query(Entry entry, String query, long offset, boolean exactOnly, Set<MaterialDemand.Row> wanted) {
+            this.entry = entry; this.query = query; this.offset = offset; this.exactOnly = exactOnly; this.wanted = wanted;
+            if (!entry.done && !exactOnly) preview = entry.computation.observe(query);
+        }
+        private void read(MaterialDemandWork work) throws IOException {
+            if (finished) return;
+            if (reader == null) {
+                reader = new RandomAccessFile(entry.rows.toFile(), "r");
+                if (offset < 0 || offset > reader.length()) throw stale();
+                reader.seek(offset);
+            }
+            while (work.take()) {
+                check(entry.resolverRevision); long position = reader.getFilePointer();
+                MaterialDemand.Row row = MaterialDemandRows.read(reader); scannedRows++;
+                if (row == null) { finished = true; break; }
+                if (wanted != null ? !wanted.contains(row) : !row.identity.toLowerCase(Locale.ROOT).contains(query)) continue;
+                if (wanted == null && (rows.size() == MaterialDemand.MAX_ROWS || !rows.isEmpty() && bytes + row.memoryBytes() > MaterialDemand.MAX_PAGE_BYTES)) {
+                    next = entry.id + ":" + digest(query) + ":" + position + ":" + digest(entry.secret + ":" + digest(query) + ":" + position);
+                    finished = true; break;
+                }
+                rows.add(row); bytes = Math.addExact(bytes, row.memoryBytes());
+            }
+            if (finished) { reader.close(); reader = null; }
+        }
+        /** 没有变化或仅等待精确结果时返回 null；final 只发布一次。 */
+        public MaterialDemand.Page poll() {
+            if (closed || entry.invalid) throw stale();
+            if (publishedFinal || exactOnly && !finished) return null;
+            MaterialDemandComputation computation = entry.computation;
+            if (!finished && seenGeneration == computation.generation && seenRows == scannedRows) return null;
+            seenGeneration = computation.generation; seenRows = scannedRows;
+            List<MaterialDemand.Row> snapshot = finished || preview == null ? rows : preview.snapshot();
+            if (finished) publishedFinal = true;
+            publication = Math.incrementExact(publication);
+            return new MaterialDemand.Page(snapshot, finished && next != null, finished ? next : null, computation.unresolved,
+                finished, publication, computation.processedCells, computation.totalCells, computation.processedExtras,
+                computation.totalExtras, computation.processedMergeRows());
+        }
+        private void closeResources() throws IOException {
+            if (closed) return;
+            closed = true; IOException failure = null;
+            if (reader != null) try { reader.close(); } catch (IOException error) { failure = error; }
+            reader = null; entry.computation.release(preview); preview = null; rows.clear();
+            if (failure != null) throw failure;
+        }
+        @Override public void close() throws IOException {
+            if (closed) return;
+            IOException failure = null;
+            try { closeResources(); } catch (IOException error) { failure = error; }
+            entry.users.remove(this);
+            // 最后一位订阅者取消未完成的内容时，reader、run 和部分材料窗口一起释放。
+            if (entry.users.isEmpty() && !entry.done) {
+                entries.remove(entry.identity);
+                try { entry.dispose(); } catch (IOException error) { if (failure == null) failure = error; else failure.addSuppressed(error); }
+            }
+            if (failure != null) throw failure;
+        }
+    }
+    private final class Entry {
+        final UUID id = UUID.randomUUID(), secret = UUID.randomUUID();
+        final Path card;
+        final BlueprintIdentity identity;
+        final MaterialDemandComputation computation;
+        final long resolverRevision;
+        final Stamp stamp;
+        final Set<Query> users = new LinkedHashSet<>();
+        Path rows;
+        boolean done, invalid;
+        Entry(Path card, BlueprintIdentity identity, MaterialDemandComputation computation, long resolverRevision, Stamp stamp) {
+            this.card = card; this.identity = identity; this.computation = computation; this.resolverRevision = resolverRevision; this.stamp = stamp;
+        }
+        void dispose() throws IOException {
+            if (invalid) return;
+            invalid = true; IOException failure = null;
+            for (Query query : users) try { query.closeResources(); }
+            catch (IOException error) { if (failure == null) failure = error; else failure.addSuppressed(error); }
+            users.clear();
+            try { computation.close(); } catch (IOException error) { if (failure == null) failure = error; else failure.addSuppressed(error); }
+            if (rows != null) try { Files.deleteIfExists(rows); }
+            catch (IOException error) { if (failure == null) failure = error; else failure.addSuppressed(error); }
+            rows = null; if (failure != null) throw failure;
         }
     }
     public void invalidate(UUID content) throws IOException {
-        Iterator<Map.Entry<BlueprintIdentity, Entry>> iterator = entries.entrySet().iterator();
+        Iterator<Map.Entry<BlueprintIdentity, Entry>> iterator = entries.entrySet().iterator(); IOException failure = null;
         while (iterator.hasNext()) {
             Map.Entry<BlueprintIdentity, Entry> entry = iterator.next();
-            if (entry.getKey().id.equals(content)) { iterator.remove(); Files.deleteIfExists(entry.getValue().rows); }
+            if (entry.getKey().id.equals(content)) {
+                iterator.remove();
+                try { entry.getValue().dispose(); } catch (IOException error) { if (failure == null) failure = error; else failure.addSuppressed(error); }
+            }
         }
+        if (failure != null) throw failure;
     }
     private void check(long fixedRevision) throws IOException {
-        if (!active.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new IOException("材料查询会话已关闭");
+        if (closed || !active.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new IOException("材料查询会话已关闭或内容已变化");
         if (revision.getAsLong() != fixedRevision) throw new IOException("材料注册能力已变化，请刷新");
+    }
+    private static String normalize(String query) {
+        if (query == null) return "";
+        if (query.length() > 4096) throw new IllegalArgumentException("材料查询过长");
+        return query.trim().toLowerCase(Locale.ROOT);
     }
     private static IllegalArgumentException stale() { return new IllegalArgumentException("材料分页已失效，请重新读取首页"); }
     private static String digest(String query) {
@@ -129,15 +230,6 @@ public final class MaterialDemandCache implements AutoCloseable {
             if (parts.length != 4 || !parts[1].equals(digest(query))) throw stale();
             try { return new Cursor(UUID.fromString(parts[0]), Long.parseLong(parts[2]), parts[3]); }
             catch (IllegalArgumentException invalid) { throw stale(); }
-        }
-    }
-    private static final class Entry {
-        final UUID id = UUID.randomUUID(), secret = UUID.randomUUID();
-        final Path rows;
-        final long unresolved, revision;
-        final Stamp stamp;
-        Entry(Path rows, long unresolved, long revision, Stamp stamp) {
-            this.rows = rows; this.unresolved = unresolved; this.revision = revision; this.stamp = stamp;
         }
     }
     private static final class Stamp {
@@ -158,8 +250,8 @@ public final class MaterialDemandCache implements AutoCloseable {
         @Override public int hashCode() { return Objects.hash(key, size, modified, created); }
     }
     @Override public void close() throws IOException {
-        IOException failure = null;
-        for (Entry entry : entries.values()) try { Files.deleteIfExists(entry.rows); }
+        closed = true; IOException failure = null;
+        for (Entry entry : entries.values()) try { entry.dispose(); }
         catch (IOException error) { if (failure == null) failure = error; else failure.addSuppressed(error); }
         entries.clear(); if (failure != null) throw failure;
     }

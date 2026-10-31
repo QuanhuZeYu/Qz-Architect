@@ -24,6 +24,8 @@ import club.heiqi.qz_architect.core.job.JobStep;
  * stop 请求取消，后台清理结束后发布终态，已写世界保留实际结果。 */
 public final class CreativeRestoreJob implements JobScheduler.Job {
     public interface Operation {
+        /** 准备阶段尚无世界写入；返回 false 保留动作，下一次宿主机会继续。 */
+        default boolean prepare(long deadline)throws IOException{return true;}
         void apply() throws IOException;
         /** 0方块、1最终TE、2实体、3光照、4通知、5核验、6类型预检。 */
         default int phase(){return -1;}
@@ -31,6 +33,11 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
     /** 本批所有 apply 和世界 flush 完成后，由原后台所有者分片确认。
      * 返回 true 前释放本批资料，核心随后归还本批快照额度。 */
     public interface Completion { boolean complete(long workNanos) throws IOException; }
+    /** 仅用于尚未发生宿主写入的预期能力缺口；写入期间的异常不能降格成该结果。 */
+    public static final class CapabilityGap extends IOException {
+        public CapabilityGap(String message){super(message);}
+        public CapabilityGap(String message,Throwable cause){super(message,cause);}
+    }
     public static final class Next {
         public final List<Operation> operations;
         public final long minimum,bytes;
@@ -64,6 +71,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         /** 宿主在截止时间内提交已执行的世界动作，返回 false 时暂停接收新动作，下次继续提交。 */
         boolean flush(long deadline) throws IOException;
         void close() throws IOException;
+        default void shutdown()throws IOException{close();}
     }
     /** 批次的预留覆盖未发布的 partial、就绪动作、宿主执行和后台确认的完整生命周期。 */
     private static final class Batch {
@@ -222,10 +230,17 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
             fillPreparation();
             if(System.nanoTime()>=deadline)return JobStep.CONTINUE;
             if(active!=null&&active.cursor<active.operations.size()){
-                Operation operation=active.operations.get(active.cursor++);long started=measurement.stamp();boolean success=false;
+                Operation operation=active.operations.get(active.cursor);
+                try{if(!operation.prepare(deadline))return JobStep.CONTINUE;}
+                catch(CapabilityGap gap){active.cursor++;completed=Math.incrementExact(completed);backend.problem(gap);return JobStep.CONTINUE;}
+                catch(IOException|RuntimeException error){record(new IOException("恢复动作准备失败 phase="+operation.phase(),error));backend.cancel();return JobStep.CONTINUE;}
+                active.cursor++;long started=measurement.stamp();boolean success=false;
                 if(backgroundPending())hostWhileBackgroundSteps++;
                 try{worldDirty=true;operation.apply();success=true;}
-                catch(IOException|RuntimeException error){backend.problem(error);}
+                catch(IOException|RuntimeException error){
+                    IOException unknown=new IOException("恢复动作结果未知，停止后续动作 phase="+operation.phase(),error);
+                    backend.problem(unknown);record(unknown);backend.cancel();
+                }
                 finally{completed=Math.incrementExact(completed);measurement.operation(started,operation.phase(),success);}
                 return JobStep.CONTINUE;
             }
@@ -281,12 +296,35 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         state=failure!=null?State.FAILED:stopped?State.CANCELLED:backend.errors()>0?State.COMPLETE_WITH_ERRORS:State.COMPLETE;
         stage=Stage.FINISHED;complete();listener.accept(this);return JobStep.DONE;
     }
-    /** 停机时由宿主立即释放世界，所有票据结束后通过完成回调排尾关闭后台资源。 */
+    private boolean hostClosed,detachedCleanup;
+    /** 常规会话关闭仍有宿主机会；调用方继续 closeHost(deadline)，不能先停止宿主驱动。 */
     public CompletableFuture<Void> close(){
         if(Thread.currentThread()!=host)throw new IllegalStateException("创造恢复关闭必须在宿主线程");
         if(detached||settled())return closedCompletion;
-        long started=measurement.stamp();detached=true;stopped=true;state=State.STOPPING;stage=Stage.CLOSING;backend.cancel();
+        detached=true;stopped=true;state=State.STOPPING;stage=Stage.CLOSING;backend.cancel();budget.forget(this);
+        return closedCompletion;
+    }
+    public boolean closeHost(long deadline){
+        if(Thread.currentThread()!=host)throw new IllegalStateException("创造恢复关闭推进必须在宿主线程");
+        close();if(hostClosed||settled())return true;
+        if(System.nanoTime()>=deadline)return false;
+        long started=measurement.stamp();
+        try{if(!world.flush(deadline))return false;}
+        catch(IOException|RuntimeException error){record(new IOException("关闭时提交世界更新失败",error));}
+        finally{measurement.host(started);}
         try{world.close();}catch(IOException|RuntimeException error){record(error);}
+        hostClosed=true;worldDirty=false;flushing=false;startDetachedCleanup();return true;
+    }
+    /** 最终宿主停止没有下一tick，只收尾已有单元，后台文件仍通过原所有者排尾。 */
+    public CompletableFuture<Void> shutdown(){
+        if(Thread.currentThread()!=host)throw new IllegalStateException("创造恢复停机必须在宿主线程");
+        close();if(hostClosed||settled())return closedCompletion;long started=measurement.stamp();
+        try{world.shutdown();}catch(IOException|RuntimeException error){record(error);}
+        finally{measurement.host(started);}
+        hostClosed=true;worldDirty=false;flushing=false;startDetachedCleanup();return closedCompletion;
+    }
+    private void startDetachedCleanup(){
+        if(detachedCleanup)return;detachedCleanup=true;
         List<RestoreWorkerLane.Ticket<?>> tickets=new ArrayList<>();
         if(opening!=null)tickets.add(opening);
         if(preparing!=null&&preparing.reading!=null)tickets.add(preparing.reading);
@@ -305,7 +343,6 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
             RestoreWorkerLane.Ticket<Void> tail=lane.submit(()->{backend.close();return null;},value->false,2,false,true);
             tail.result.whenComplete((value,failed)->{lane.accepted(tail);if(failed!=null)record(failed);finishDetached();});
         });
-        measurement.host(started);return closedCompletion;
     }
     private void finishDetached(){
         releaseAll();budget.forget(this);budget.releaseSession(this);

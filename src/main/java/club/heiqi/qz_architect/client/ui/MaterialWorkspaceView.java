@@ -23,7 +23,7 @@ final class MaterialWorkspaceView {
         this.page=page;this.model=model;mode=page.domain().signal(Auxiliary.DETAIL);auxiliary=page.domain().signal(false);
         node=PanelStyle.full(PanelStyle.column()).gap(6);
         SceneNode actions=ui.actions(node);
-        SceneNode replenish=ui.button(actions,()->text.text("supply_replenish"),PanelStyle.ActionStyle.PRIMARY,SceneCommand.of(supply::canTransfer,supply::replenish));
+        SceneNode replenish=ui.button(actions,()->text.text("supply_replenish"),PanelStyle.ActionStyle.PRIMARY,SceneCommand.of(model::canTransfer,supply::replenish));
         SceneTooltip.attach(page,replenish,()->SceneTooltip.Content.text(text.text(supply.creative()?"supply_create_all_hint":"supply_replenish_hint")));
         ui.button(actions,()->text.text("refresh"),PanelStyle.ActionStyle.STANDARD,SceneCommand.of(()->supply.canRead()||model.canRead(),()->{
             if(supply.canRead())supply.refresh();if(model.canRead())model.refresh();

@@ -3,7 +3,7 @@
 	"modList": [{
 		"modid": "${modId}",
 		"name": "${modName}",
-		"description": "Minecraft 1.7.10 蓝图模组。当前重构增量提供开发配置下的服务端捕获、PNG 卡片存储与文件检查入口。",
+		"description": "Minecraft 1.7.10 蓝图模组，提供选区捕获、PNG 蓝图库、实例变换与预览、材料管理及服务端建造。",
 		"version": "${modVersion}",
 		"mcversion": "${minecraftVersion}",
 		"url": "",

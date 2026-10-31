@@ -79,8 +79,6 @@ public final class MalisisDoorsAppearance {
         PreviewPart part, PreviewPart.Cell cell, boolean terrain) {
         MalisisDoorsModelContext context = new MalisisDoorsModelContext(identity, state, part, cell, terrain, models);
         AppearanceMesh.Builder output = AppearanceMesh.builder();
-        try {
-            return MalisisDoorsDoorModels.append(context, output) || MalisisDoorsSpecialModels.append(context, output) ? output.build() : null;
-        } catch (MalisisDoorsModelContext.ModelUnavailable unavailable) { return null; }
+        return MalisisDoorsDoorModels.append(context, output) || MalisisDoorsSpecialModels.append(context, output) ? output.build() : null;
     }
 }

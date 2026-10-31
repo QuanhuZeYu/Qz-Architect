@@ -53,7 +53,10 @@ public final class CaptureJob implements JobScheduler.Job {
     private final SnapshotBudget budget;
     private static final int MAX_SEGMENTS = 256;
     private final long startedAt = System.nanoTime();
-    private volatile long elapsedNanos, collectNanos, maxCollectNanos, backgroundNanos;
+    private volatile long elapsedNanos, collectNanos, maxCollectNanos, backgroundNanos,finalizeNanos,maxFinalizeNanos,finalizeSteps;
+    private volatile long finalizeRevision;
+    private volatile String finalizeProgress="";
+    private long notifiedFinalizeRevision;
     private volatile long collectedSegments;
     private volatile int segmentPeak,pendingPeak;
     private long overlappedCollects;
@@ -68,6 +71,9 @@ public final class CaptureJob implements JobScheduler.Job {
     private Waiting notifiedWaiting = Waiting.NONE;
     private final AtomicBoolean cancelled = new AtomicBoolean();
     private ContentWriteSession writer;
+    private BlueprintLibrary.Publication publication;
+    private final java.util.function.LongSupplier backgroundBudget;
+    private boolean assemblyFinished;
     private volatile ContentAssembler assembler;
     // 宿主管理队列，写入与收尾共用同一个串行 worker。
     private static final int MAX_PENDING_BATCHES = 2;
@@ -86,9 +92,9 @@ public final class CaptureJob implements JobScheduler.Job {
     private volatile BlueprintIdentity identity;
     private long batches;
     public CaptureJob(CaptureRequest request, Source source, Interpreter interpreter, WriterFactory factory,
-        BlueprintLibrary library, Path temporary, ExecutorService executor, JobScheduler scheduler, SnapshotBudget budget, Listener listener) {
+        BlueprintLibrary library, Path temporary, ExecutorService executor, JobScheduler scheduler, SnapshotBudget budget, Listener listener,java.util.function.LongSupplier backgroundBudget) {
         this.request=request; this.source=source; this.interpreter=interpreter; this.factory=factory;
-        this.library=library; this.temporary=temporary; this.executor=executor; this.scheduler=scheduler; this.budget=budget; this.listener=listener;
+        this.library=library; this.temporary=temporary; this.executor=executor; this.scheduler=scheduler; this.budget=budget; this.listener=listener;this.backgroundBudget=backgroundBudget;
         sampleProgress();
     }
     public State state() { return state; }
@@ -108,17 +114,18 @@ public final class CaptureJob implements JobScheduler.Job {
     /** 宿主每轮发布进度；WAIT 期间继续发布节流窗口内积累的变化。 */
     public void publishProgress() {
         boolean countsChanged=completedCells!=notifiedCells||totalCells!=notifiedTotal||capturedEntities!=notifiedEntities
-            ||startedUnits!=notifiedStartedUnits||completedUnits!=notifiedCompletedUnits;
+            ||startedUnits!=notifiedStartedUnits||completedUnits!=notifiedCompletedUnits||finalizeRevision!=notifiedFinalizeRevision;
         boolean waitingChanged=waiting!=notifiedWaiting;
         if (!countsChanged&&!waitingChanged) return;
         long now=System.nanoTime();
         if (!waitingChanged&&!terminal()&&now-notifiedAt<PROGRESS_INTERVAL_NANOS) return;
         notifiedCells=completedCells; notifiedTotal=totalCells; notifiedEntities=capturedEntities;
-        notifiedStartedUnits=startedUnits;notifiedCompletedUnits=completedUnits;
+        notifiedStartedUnits=startedUnits;notifiedCompletedUnits=completedUnits;notifiedFinalizeRevision=finalizeRevision;
         notifiedWaiting=waiting; notifiedAt=now; listener.changed(this, null);
     }
     public BlueprintIdentity identity() { return identity; }
     public String failureMessage() { return failure == null ? "" : failure.toString(); }
+    public String finalizeProgress(){return finalizeProgress;}
     public boolean terminal() { return state == State.COMPLETE || state == State.CANCELLED || state == State.FAILED; }
     public void cancel() { cancelled.set(true); budget.forget(this); scheduler.wake(this); }
     /** 文件收尾完成信号，涵盖执行器拒绝后转交公共线程池的清理。 */
@@ -132,7 +139,8 @@ public final class CaptureJob implements JobScheduler.Job {
             + "，后台会话=" + budget.sessions() + "/" + budget.sessionLimit() + "，会话等待作业=" + budget.sessionWaiting()
             + "，额度等待作业=" + budget.waiting() + "，蓝图=" + identity + "，错误=" + failureMessage()
             + "，总耗时ns=" + (terminal() ? elapsedNanos : System.nanoTime()-startedAt)
-            + "，采集累计ns=" + collectNanos + "，最长采集ns=" + maxCollectNanos + "，后台处理累计ns=" + backgroundNanos;
+            + "，采集累计ns=" + collectNanos + "，最长采集ns=" + maxCollectNanos + "，后台处理累计ns=" + backgroundNanos
+            + "，尾阶段="+finalizeProgress+"，尾片="+finalizeSteps+"，尾累计ns="+finalizeNanos+"，最长尾片ns="+maxFinalizeNanos;
     }
     public static final class SnapshotSpaceException extends IOException {
         public SnapshotSpaceException(String message) { super(message); }
@@ -219,7 +227,7 @@ public final class CaptureJob implements JobScheduler.Job {
                 // 普通结束先回收全部写批，stop 通过同一串行队列衔接收尾。
                 if (!pending.isEmpty()) { waiting=Waiting.BACKGROUND; return JobStep.WAIT; }
                 finishing=true; waiting=Waiting.FINALIZING;
-                finalizing=submit(() -> finishBackground()); return JobStep.WAIT;
+                finalizing=startFinalizing(); return JobStep.WAIT;
             }
             if (pending.size()>=MAX_PENDING_BATCHES) { waiting=Waiting.BACKGROUND; return JobStep.WAIT; }
             if (!budget.acquireSession(this)) { waiting = Waiting.SESSION; return JobStep.WAIT; }
@@ -320,7 +328,7 @@ public final class CaptureJob implements JobScheduler.Job {
         if (activeTasks.get()!=0||!rejectionCleaned.compareAndSet(false,true)) return;
         // 全部任务退出后，唯一清理者将封口 I/O 转交公共线程池。
         ForkJoinPool.commonPool().execute(() -> {
-            try { finishBackground(); }
+            try { cleanupBackground(); }
             catch (IOException | RuntimeException | Error error) { recordCleanupFailure(error); }
             finally {
                 waiting=Waiting.NONE;
@@ -336,31 +344,56 @@ public final class CaptureJob implements JobScheduler.Job {
             failure.addSuppressed(error);
         }
     }
-    private BlueprintIdentity finishBackground() throws IOException {
-        // 收尾执行一次；正式身份发布后保留成功结果，后续错误补充诊断。
-        if (!backgroundFinished.compareAndSet(false,true)) return identity;
-        BlueprintIdentity published = null;
-        try {
-            if (!cancelled.get()) {
-                if (writer == null) throw new IOException("捕获未产生空间页");
-                assembler.finish(); Path body = writer.finish();
-                if (!cancelled.get()) {
-                    // 进入发布边界后正式文件归库管理，发布成功优先进入 COMPLETE。
-                    stage(State.PUBLISHING);
-                    published = library.publish(body, temporary.resolve("card.png"), request);
-                    identity = published; // 先保存正式身份，后续清理错误作为诊断保留。
+    private Future<BlueprintIdentity> startFinalizing(){
+        java.util.concurrent.CompletableFuture<BlueprintIdentity> result=new java.util.concurrent.CompletableFuture<>();
+        class Slice implements Runnable {
+            @Override public void run(){
+                long started=System.nanoTime();
+                try{
+                    if(finishBackground(System.nanoTime()+Math.max(1,backgroundBudget.getAsLong())))result.complete(identity);
+                    else executor.execute(this); // 排到共享工作者尾部，让其它捕获继续交付。
+                }catch(Throwable error){
+                    if(publication!=null&&publication.publishedIdentity()!=null)identity=publication.publishedIdentity();
+                    recordCleanupFailure(error);cancelled.set(true);
+                    try{cleanupBackground();}catch(IOException|RuntimeException cleanup){recordCleanupFailure(cleanup);}
+                    result.completeExceptionally(error);
+                    if(error instanceof Error)throw (Error)error;
+                }finally{
+                    long elapsed=System.nanoTime()-started;finalizeSteps++;finalizeNanos+=elapsed;maxFinalizeNanos=Math.max(maxFinalizeNanos,elapsed);
+                    scheduler.wake(CaptureJob.this);
                 }
             }
-            return published;
-        } finally {
-            try { if (writer != null) writer.close(); }
-            finally {
-                if (assembler != null) assembler.discard();
-                writer = null; assembler = null;
-                try { deleteTemporary(temporary); }
-                finally { try{budget.releaseSession(this);}finally{closedCompletion.complete(null);} }
-            }
         }
+        result.whenComplete((value,error)->scheduler.wake(this));
+        try{executor.execute(new Slice());}
+        catch(java.util.concurrent.RejectedExecutionException error){recordCleanupFailure(error);cancelled.set(true);rejectCleanup();result.completeExceptionally(error);}
+        return result;
+    }
+    private boolean finishBackground(long deadline)throws IOException{
+        if(cancelled.get()){cleanupBackground();return true;}
+        if(writer==null)throw new IOException("捕获未产生空间页");
+        if(!assemblyFinished){assembler.finish();assemblyFinished=true;}
+        Path body=writer.finish(deadline,()->!cancelled.get());
+        finalizeProgress=writer.finishProgress();finalizeRevision=writer.finishRevision();
+        if(cancelled.get()){cleanupBackground();return true;}
+        if(body==null)return false;
+        if(publication==null){stage(State.PUBLISHING);publication=library.beginPublish(body,request);}
+        BlueprintIdentity published=publication.advance(deadline,()->!cancelled.get());
+        finalizeProgress=publication.progress();finalizeRevision=writer.finishRevision()+publication.revision();
+        if(published!=null){identity=published;cleanupBackground();return true;}
+        if(cancelled.get()){cleanupBackground();return true;}
+        return false;
+    }
+    private void cleanupBackground()throws IOException{
+        if(!backgroundFinished.compareAndSet(false,true))return;
+        IOException failure=null;
+        try{
+            if(publication!=null)try{publication.close();}catch(IOException|RuntimeException error){failure=error instanceof IOException?(IOException)error:new IOException("捕获发布收尾失败",error);}finally{publication=null;}
+            if(writer!=null)try{writer.close();}catch(IOException|RuntimeException error){IOException close=error instanceof IOException?(IOException)error:new IOException("捕获写入收尾失败",error);if(failure==null)failure=close;else failure.addSuppressed(close);}finally{writer=null;}
+            try{if(assembler!=null)assembler.discard();}catch(RuntimeException error){IOException close=new IOException("捕获组装资料释放失败",error);if(failure==null)failure=close;else failure.addSuppressed(close);}finally{assembler=null;}
+            try{deleteTemporary(temporary);}catch(IOException error){if(failure==null)failure=error;else failure.addSuppressed(error);}
+            if(failure!=null)throw failure;
+        }finally{try{budget.releaseSession(this);}finally{closedCompletion.complete(null);}}
     }
     public static void deleteTemporary(Path directory) throws IOException {
         if (!Files.exists(directory)) return;
@@ -378,7 +411,7 @@ public final class CaptureJob implements JobScheduler.Job {
             finishing=true; waiting=Waiting.FINALIZING;
             try {
                 // 收尾排在两个写批之后，共用串行队列保证资源交接顺序。
-                finalizing=submit(() -> finishBackground());
+                finalizing=startFinalizing();
             } catch (java.util.concurrent.RejectedExecutionException error) {
                 recordCleanupFailure(error); rejectCleanup();
             }

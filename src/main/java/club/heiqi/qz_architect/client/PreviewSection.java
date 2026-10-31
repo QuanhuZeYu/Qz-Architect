@@ -63,9 +63,9 @@ final class PreviewSection {
         vertices.flip();occlusion=null;return true;
     }
 
-    void prepare(PreviewSession session,double cx,double cy,double cz){
-        this.session=session;
-        if(transform!=session.transform){
+    boolean prepare(PreviewSession session,double cx,double cy,double cz){
+        this.session=session;boolean moved=transform!=session.transform;
+        if(moved){
             transform=session.transform;basis=transform.basis();
             double[] origin=transform.point(ox,oy,oz);wx=origin[0];wy=origin[1];wz=origin[2];
             matrix.clear();
@@ -91,6 +91,7 @@ final class PreviewSection {
         distance=squared(dx-(basis[0]<0?-half:half),dy-(basis[1]<0?-half:half),dz-(basis[2]<0?-half:half));
         opacity=session.opacity;
         matrix.put(12,(float)(wx-cx));matrix.put(13,(float)(wy-cy));matrix.put(14,(float)(wz-cz));
+        return moved;
     }
     boolean visible(PreviewFrustum frustum,double cx,double cy,double cz){
         return !faces.isEmpty()&&frustum.intersects(worldMinimum[0]-cx,worldMinimum[1]-cy,worldMinimum[2]-cz,

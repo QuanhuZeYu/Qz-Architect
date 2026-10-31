@@ -2,77 +2,128 @@ package club.heiqi.qz_architect.storage.construction;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 import club.heiqi.qz_architect.core.construction.ConstructionTargets;
 import club.heiqi.qz_architect.core.construction.ConstructionData;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.RecordRef;
-import club.heiqi.qz_architect.core.content.RecordRefs;
-import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
 
-/** 解码前按剩余额度准入；入批只持有目标资料，现场工作集由施工后台另行预留。 */
+/** 记录帧先准入解码，再逐条按解释器声明准入投影；现场工作集由施工后台独立预留。 */
 final class ConstructionPreparation {
-    // 64位引用保守计费：Target 96、成员列表及包装96、Work 64、批列表引用与余量64。
-    // 每个组成格都计入一份，实际record与Interpretation另按自身大小计费。
+    // 每个组成格包括Target、成员包装、Work和批列表引用；正文与解释结果另按实际保留值计费。
     static final long TARGET_BYTES=320;
-    private ConstructionPreparation(){}
-    static ConstructionData.Prepared prepare(BodyReader reader,List<ConstructionData.Target> candidates,long available,long targetBytes)throws IOException {
-        return prepare(reader,candidates,available,targetBytes,null,SpatialTransform.identity(1,1,1));
+    ConstructionPreparation(){}
+    private ConstructionData.Target pending;
+    private ContentRecord outer;
+    private ConstructionTargets.GroupSelection group;
+    private boolean groupReady;
+    long retainedBytes(){return group==null?outer==null?0:recordBytes(outer):group.retainedBytes();}
+    void clear(){if(group!=null)group.close();group=null;outer=null;pending=null;groupReady=false;}
+    private static final class NeedsBytes extends IOException {
+        private static final long serialVersionUID=1L;
+        final long minimum;
+        NeedsBytes(long minimum){this.minimum=minimum;}
     }
-    static ConstructionData.Prepared prepare(BodyReader reader,List<ConstructionData.Target> candidates,long available,long targetBytes,
-        ConstructionData.Interpreter interpreter,SpatialTransform transform)throws IOException {
-        List<ConstructionData.Target> selected=new ArrayList<>();long held=0,minimum=targetBytes;
-        long interpretationBound=interpreter==null?0:interpreter.maximumInterpretationBytes();
-        for(ConstructionData.Target candidate:candidates){
-            long semantic=reader.recordMemoryBytes(candidate.ref);minimum=Math.addExact(semantic,Math.addExact(targetBytes,interpretationBound));
-            if(minimum>available-held)break;
-            ContentRecord outer=reader.recordForBudget(candidate.ref);List<RecordRef> memberRefs=new ArrayList<>();List<ConstructionData.Target> memberPositions=new ArrayList<>();
-            if(outer.ref.partition.equals(ContentRecord.COMPOSITE)){
-                // 完整校验会重新解码根；保守覆盖两份根结构，成员正文在其预算检查之后才读取。
-                semantic=Math.addExact(semantic,reader.recordMemoryBytes(candidate.ref));
-                SemanticValue parts=outer.value.propertyValues().get("parts");
-                if(parts==null||parts.type!=SemanticValue.Type.LIST)throw new IOException("组合缺少正式parts列表");
-                // 存储允许比安装器更多的成员；完整校验会读取全部成员，准入也覆盖全部合法引用。
-                for(SemanticValue part:parts.list()){
-                    java.util.Map<String,SemanticValue> fields=part.propertyValues();RecordRef ref=RecordRefs.read(fields.get("content"));memberRefs.add(ref);
-                    memberPositions.add(new ConstructionData.Target(fields.get("x").bits(),fields.get("y").bits(),fields.get("z").bits(),ref));
-                }
-            }else if(interpreter!=null){
-                ConstructionData.Interpretation content=interpreter.interpret(outer,transform);
-                if(content.hasCompanion){long x=Math.addExact(candidate.x,content.companionX),y=Math.addExact(candidate.y,content.companionY),z=Math.addExact(candidate.z,content.companionZ);
-                    if(x>=0&&y>=0&&z>=0&&x<reader.sizeX()&&y<reader.sizeY()&&z<reader.sizeZ())
-                        reader.readCellRefs(x,y,z,x,y,z,(cx,cy,cz,ref)->{if(!ContentRecord.COMPOSITE.equals(ref.partition)){memberRefs.add(ref);memberPositions.add(new ConstructionData.Target(cx,cy,cz,ref));}});
-                }
+    private static void admit(long bytes,long available)throws NeedsBytes{if(bytes>available)throw new NeedsBytes(bytes);}
+    private static final class Allowance {
+        static final Allowance EMPTY=new Allowance(0,0);
+        final long sources,interpretation;
+        Allowance(long sources,long interpretation){this.sources=sources;this.interpretation=interpretation;}
+        long bytes(){return Math.addExact(sources,interpretation);}
+    }
+    /** 来源附件也先按正式帧预留；其真实投影规模由解释器扫描来源记录计算，不使用固定倍数。 */
+    private static Allowance allowance(BodyReader reader,ConstructionData.Target position,ContentRecord record,
+        ConstructionData.Interpreter interpreter,long base,long available)throws IOException{
+        if(interpreter==null)return Allowance.EMPTY;
+        long interpretation=interpreter.interpretationBytes(record);
+        if(interpretation<0)throw new IllegalStateException("内容解释预算不能为负");
+        String contract=interpreter.sourceContract(record);
+        if(contract==null){admit(Math.addExact(base,interpretation),available);return new Allowance(0,interpretation);}
+        final long[] sourceBytes={0};
+        reader.attachments(position.x,position.y,position.z).advanceReferences(Long.MAX_VALUE,(x,y,z,id)->
+            sourceBytes[0]=Math.addExact(sourceBytes[0],reader.recordMemoryBytes(new RecordRef(ContentRecord.ANNEX,id))));
+        admit(Math.addExact(base,Math.addExact(interpretation,sourceBytes[0])),available);
+        final long[] projected={0};
+        reader.readAttachments(position.x,position.y,position.z,source->{
+            if(contract.equals(source.contract)){
+                long bytes=interpreter.interpretationBytes(source);if(bytes<0)throw new IllegalStateException("来源解释预算不能为负");
+                projected[0]=Math.addExact(projected[0],bytes);
             }
-            for(RecordRef ref:memberRefs)semantic=Math.addExact(semantic,reader.recordMemoryBytes(ref));
-            long cells=memberRefs.isEmpty()?1:outer.ref.partition.equals(ContentRecord.COMPOSITE)?1L+memberRefs.size():3;
-            minimum=Math.addExact(semantic,Math.multiplyExact(cells,Math.addExact(targetBytes,interpretationBound)));
-            if(minimum>available-held)break;
-            if(interpreter!=null){
-                long sourceBytes=0;
-                if(!ContentRecord.COMPOSITE.equals(outer.ref.partition)&&interpreter.requiresSource(outer))sourceBytes=Math.addExact(sourceBytes,sourceBytes(reader,candidate));
-                for(ConstructionData.Target member:memberPositions)if(interpreter.requiresSource(reader.record(member.ref)))sourceBytes=Math.addExact(sourceBytes,sourceBytes(reader,member));
-                minimum=Math.addExact(minimum,sourceBytes);if(minimum>available-held)break;
+        });
+        interpretation=Math.addExact(interpretation,projected[0]);
+        admit(Math.addExact(base,Math.addExact(interpretation,sourceBytes[0])),available);
+        return new Allowance(sourceBytes[0],interpretation);
+    }
+    ConstructionData.Prepared prepare(BodyReader reader,ConstructionData.Target candidate,long available,long targetBytes,
+        ConstructionData.Interpreter interpreter,SpatialTransform transform,long deadline)throws IOException{
+        long minimum=targetBytes;
+        try{
+            if(pending!=null&&(pending.x!=candidate.x||pending.y!=candidate.y||pending.z!=candidate.z||!pending.ref.equals(candidate.ref)))throw new IllegalStateException("组成准备前沿尚未消费就切换格位");
+            if(pending==null){
+                minimum=Math.addExact(reader.recordMemoryBytes(candidate.ref),targetBytes);admit(minimum,available);
+                pending=candidate;outer=reader.record(candidate.ref);
+                if(ContentRecord.COMPOSITE.equals(outer.ref.partition)){group=ConstructionTargets.selectGroup(reader,outer,candidate.x,candidate.y,candidate.z);outer=null;}
             }
-            if(ContentRecord.COMPOSITE.equals(outer.ref.partition))outer=reader.record(candidate.ref);
-            ConstructionData.Target target=ConstructionTargets.resolve(reader,candidate,outer,interpreter,transform);
-            long explained=target.interpretation==null?0:target.interpretation.memoryBytes();
-            for(ConstructionData.Target member:target.members)if(member.interpretation!=null&&member.interpretation!=target.interpretation)explained=Math.addExact(explained,member.interpretation.memoryBytes());
-            if(explained>Math.multiplyExact(cells,interpretationBound))throw new IOException("内容解释超出声明的内存上界");
-            // recordMemoryBytes 是解析瞬时上界；批内仅持有实际记录及纯语义结果。
-            semantic=recordBytes(target.content);
-            for(ConstructionData.Target member:target.members)if(member.content!=target.content)semantic=Math.addExact(semantic,recordBytes(member.content));
-            semantic=Math.addExact(semantic,explained);long bytes=Math.addExact(semantic,Math.multiplyExact(cells,targetBytes));
-            selected.add(new ConstructionData.Target(target.x,target.y,target.z,target.ref,target.content,target.members,semantic,target.interpretation));
-            held=Math.addExact(held,bytes);
-        }
-        return new ConstructionData.Prepared(selected,held,minimum);
+            ConstructionData.Target target;long structures,interpretations=0;
+            if(group!=null){
+                if(!groupReady){
+                    groupReady=group.advance(deadline,512,Math.max(1,available-targetBytes));
+                    minimum=Math.addExact(targetBytes,Math.max(group.minimumBytes(),group.retainedBytes()));
+                    admit(minimum,available);
+                    if(!groupReady)return new ConstructionData.Prepared(Collections.emptyList(),Math.addExact(targetBytes,group.retainedBytes()),minimum);
+                }
+                List<ConstructionData.Target> members=group.members();
+                if(members.isEmpty())throw new IllegalStateException("组成组没有可预算的当前叶节点");
+                structures=Math.multiplyExact(1L+members.size(),targetBytes);
+                long base=Math.addExact(group.retainedBytes(),structures),extras=0;admit(base,available);
+                for(ConstructionData.Target member:members){
+                    Allowance next=allowance(reader,member,member.content,interpreter,Math.addExact(base,extras),available);
+                    extras=Math.addExact(extras,next.bytes());interpretations=Math.addExact(interpretations,next.interpretation);
+                }
+                minimum=Math.addExact(base,extras);admit(minimum,available);
+                target=group.result(candidate,interpreter,transform);
+            }else{
+                long semantic=reader.recordMemoryBytes(candidate.ref);structures=targetBytes;
+                Allowance root=allowance(reader,candidate,outer,interpreter,Math.addExact(semantic,structures),available);
+                long extras=root.bytes();interpretations=root.interpretation;
+                if(interpreter!=null){
+                    ConstructionData.Interpretation content=ConstructionTargets.interpret(reader,candidate.x,candidate.y,candidate.z,outer,interpreter,transform);
+                    if(content.memoryBytes()>interpretations)throw new IllegalStateException("内容解释超过逐条声明的内存上界");
+                    if(content.hasCompanion){
+                        long x=Math.addExact(candidate.x,content.companionX),y=Math.addExact(candidate.y,content.companionY),z=Math.addExact(candidate.z,content.companionZ);
+                        if(x>=0&&y>=0&&z>=0&&x<reader.sizeX()&&y<reader.sizeY()&&z<reader.sizeZ()){
+                            RecordRef ref=reader.cellReference(x,y,z);
+                            if(!ContentRecord.COMPOSITE.equals(ref.partition)){
+                                semantic=Math.addExact(semantic,reader.recordMemoryBytes(ref));structures=Math.multiplyExact(3,targetBytes);
+                                long base=Math.addExact(semantic,structures);admit(Math.addExact(base,extras),available);
+                                ContentRecord member=reader.record(ref);ConstructionData.Target position=new ConstructionData.Target(x,y,z,ref);
+                                Allowance next=allowance(reader,position,member,interpreter,Math.addExact(base,extras),available);
+                                extras=Math.addExact(extras,next.bytes());interpretations=Math.addExact(interpretations,next.interpretation);
+                            }
+                        }
+                    }
+                }
+                minimum=Math.addExact(Math.addExact(semantic,structures),extras);admit(minimum,available);
+                target=ConstructionTargets.resolve(reader,candidate,outer,interpreter,transform);
+            }
+            Set<ContentRecord> records=Collections.newSetFromMap(new IdentityHashMap<ContentRecord,Boolean>());
+            Set<ConstructionData.Interpretation> explained=Collections.newSetFromMap(new IdentityHashMap<ConstructionData.Interpretation,Boolean>());
+            records.add(target.content);if(target.interpretation!=null)explained.add(target.interpretation);
+            for(ConstructionData.Target member:target.members){records.add(member.content);if(member.interpretation!=null)explained.add(member.interpretation);}
+            long bytes=structures,explanationBytes=0;
+            for(ContentRecord record:records)bytes=Math.addExact(bytes,recordBytes(record));
+            for(ConstructionData.Interpretation content:explained)explanationBytes=Math.addExact(explanationBytes,content.memoryBytes());
+            if(explanationBytes>interpretations)throw new IllegalStateException("内容解释超过逐条声明的内存上界");
+            bytes=Math.addExact(bytes,explanationBytes);if(bytes>available)throw new IllegalStateException("解码后目标工作集超过预留上界");
+            ConstructionData.Target prepared=new ConstructionData.Target(target.x,target.y,target.z,target.ref,target.content,target.members,bytes,target.interpretation);
+            clear();return new ConstructionData.Prepared(Collections.singletonList(prepared),bytes,minimum);
+        }catch(NeedsBytes needed){clear();return new ConstructionData.Prepared(Collections.emptyList(),0,needed.minimum);}
+        catch(IOException|RuntimeException|Error error){clear();throw error;}
     }
-    private static long sourceBytes(BodyReader reader,ConstructionData.Target target)throws IOException{
-        final long[] bytes={0};reader.attachments(target.x,target.y,target.z).advanceReferences(Long.MAX_VALUE,(x,y,z,id)->
-            bytes[0]=Math.addExact(bytes[0],reader.recordMemoryBytes(new RecordRef(ContentRecord.ANNEX,id))));return bytes[0];
-    }
-    private static long recordBytes(ContentRecord record){return Math.addExact(128L+record.contract.length()*2L,record.value.memoryBytes());}
+    private static long recordBytes(ContentRecord record){return Math.addExact(192L+2L*(record.contract.length()+record.ref.partition.length()),record.value.memoryBytes());}
 }

@@ -34,7 +34,11 @@ public final class MaterialDemand {
         public byte[] data() { return data == null ? null : data.clone(); }
         public int dataBytes() { return data == null ? 0 : data.length; }
         public long memoryBytes() { return 96L + identity.length() * 2L + dataBytes(); }
-        public Row withCount(long quantity) { return new Row(identity, damage, quantity, data); }
+        private Row(Row item, long quantity) {
+            if (quantity <= 0) throw new IllegalArgumentException("材料数量无效");
+            identity = item.identity; damage = item.damage; count = quantity; data = item.data; bindingKey = item.bindingKey;
+        }
+        public Row withCount(long quantity) { return new Row(this, quantity); }
         public int compareItem(Row other) {
             int order = identity.compareTo(other.identity);
             if (order != 0) return order;
@@ -59,24 +63,36 @@ public final class MaterialDemand {
         }
     }
 
-    /** 按 identity 字典序、damage 和平台规范资料升序排列；unresolved 统计全内容未解算单元数。
+    /** 按 identity 字典序、damage 和平台规范资料升序排列。complete 才表示本页及全内容需求已精确解算。
+     * partial 的 count、unresolved 是已统计下界；材料窗口有界，不提供跨修订分页，不能据此承诺备齐。
      * 单格主体按实际格位计数，组合按实际语义组计一次，实体和附加记录各自独立。
-     * query 按注册 identity 忽略大小写做包含筛选；空游标为首页，nextCursor 为 null 表示结束。
-     * 游标绑定同一内容、材料注册版本及 query 的缓存快照，失效通过 Outcome.failed 报告。 */
+     * 同一请求可持续回执，revision 递增；processedMergeRows 是实际归并输入行的累计工作量。
+     * query 按注册 identity 忽略大小写筛选；最终游标绑定内容、注册版本及 query 的稳定缓存快照。 */
     public static final class Page {
         public final List<Row> rows;
         public final boolean more;
         public final String nextCursor;
         public final long unresolved;
+        public final boolean complete;
+        public final long revision, processedCells, totalCells, processedExtras, totalExtras, processedMergeRows;
+        /** 兼容已有精确最终页；进度未知时沿用零值。 */
         public Page(List<Row> rows, boolean more, String nextCursor, long unresolved) {
-            if (rows.size() > MAX_ROWS || unresolved < 0 || more != (nextCursor != null && !nextCursor.isEmpty()))
+            this(rows, more, nextCursor, unresolved, true, 0, 0, 0, 0, 0, 0);
+        }
+        public Page(List<Row> rows, boolean more, String nextCursor, long unresolved, boolean complete, long revision,
+                long processedCells, long totalCells, long processedExtras, long totalExtras, long processedMergeRows) {
+            if (rows.size() > MAX_ROWS || unresolved < 0 || revision < 0 || processedCells < 0 || processedCells > totalCells
+                || processedExtras < 0 || processedExtras > totalExtras || processedMergeRows < 0
+                || !complete && more || more != (nextCursor != null && !nextCursor.isEmpty()))
                 throw new IllegalArgumentException("材料分页状态无效");
             ArrayList<Row> copy = new ArrayList<>(rows);
             for (Row row : copy) Objects.requireNonNull(row);
             this.rows = Collections.unmodifiableList(copy);
             this.more = more;
             this.nextCursor = nextCursor;
-            this.unresolved = unresolved;
+            this.unresolved = unresolved; this.complete = complete; this.revision = revision;
+            this.processedCells = processedCells; this.totalCells = totalCells;
+            this.processedExtras = processedExtras; this.totalExtras = totalExtras; this.processedMergeRows = processedMergeRows;
         }
     }
 }

@@ -138,6 +138,9 @@ final class InstancePage {
         @Override public club.heiqi.uilib.ui.scene.image.ImageService images(){return MinecraftImageServices.shared().images();}
         @Override public ImageSource materialImage(MaterialDemand.Row material){return materialDisplay(material).image;}
         @Override public HorizontalFacing forward(){return forward;}
+        @Override public String previewProblem(UUID instance){return client.previewProblem(instance);}
+        @Override public boolean previewFailed(UUID instance){return client.previewFailed(instance);}
+        @Override public void retryPreview(UUID instance){client.retryPreview(instance);}
         @Override public boolean canGrab(){return current()&&client.toolController().canGrab();}
         @Override public void grab(UUID instance,java.util.function.BooleanSupplier active,java.util.function.Consumer<String> failure){
             Minecraft mc=Minecraft.getMinecraft();GuiScreen origin=mc.currentScreen;

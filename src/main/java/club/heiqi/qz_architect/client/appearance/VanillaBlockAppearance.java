@@ -21,6 +21,11 @@ import net.minecraftforge.common.MinecraftForge;
  * 身份与姿态来自同轮共同内容解释，模型能力只编译几何，不维护另一份安装资格。 */
 public final class VanillaBlockAppearance {
     private static final float GHOST_ALPHA=1.0F;
+    /** 内容或资源能力缺口；与提供者抛出的非预期错误分开处理。 */
+    public static class Unavailable extends RuntimeException {
+        private static final long serialVersionUID=1L;
+        public Unavailable(String message){super(message,null,false,false);}
+    }
     public interface Renderer {
         AppearanceMesh compile(PreviewPart part,PreviewPart.Cell cell,boolean terrain);
     }
@@ -79,6 +84,7 @@ public final class VanillaBlockAppearance {
     static BlockAccess.State state(ContentRecord record){
         return record==null?null:AppearanceStates.common(club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.snapshot(),record);
     }
+    static boolean hasSnapshot(String identity){return "minecraft:skull".equals(identity)||"minecraft:piston_extension".equals(identity)||"minecraft:flower_pot".equals(identity)||"minecraft:powered_comparator".equals(identity)||"minecraft:unpowered_comparator".equals(identity);}
     /** 后台从实际 data 包装提取白名单标量；返回独立快照，原始 NBT 归来源读取层。 */
     public static SemanticValue snapshot(ContentRecord record)throws IOException{
         SemanticValue value=source(record);if(value==null)return null;

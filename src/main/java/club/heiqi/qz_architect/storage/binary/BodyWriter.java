@@ -163,22 +163,20 @@ public final class BodyWriter implements ContentWriteSession {
         records.seek(recordIndexStart * RECORD_INDEX_SIZE);
         records.write(recordIndexes.array(), 0, recordIndexes.position()); recordIndexes.clear();
     }
-    private void validateRecordIndexes() throws IOException {
-        records.seek(0);
-        ByteBuffer indexes = recordIndexes.duplicate();
-        for (long start = 0; start < recordCount;) {
-            int count = (int) Math.min(recordCount - start, recordIndexes.capacity() / RECORD_INDEX_SIZE);
-            int bytes = count * RECORD_INDEX_SIZE;
-            // 每次读取完整目录项，短读仍由 readFully 报错；所有预留槽逐项校验。
-            records.readFully(recordIndexes.array(), 0, bytes);
-            indexes.clear(); indexes.limit(bytes);
-            for (int i = 0; i < count; i++) {
-                long offset = indexes.getLong(); int length = indexes.getInt();
-                if (offset == 0 || length <= 0) throw new IOException("记录预留槽尚未完成：" + (start + i));
-            }
-            start += count;
+    private long validatedRecords;
+    private boolean validateRecordIndexes(long deadline,java.util.function.BooleanSupplier active)throws IOException{
+        ByteBuffer indexes=recordIndexes.duplicate();boolean attempted=false;
+        while(validatedRecords<recordCount){
+            if(!active.getAsBoolean()||Thread.currentThread().isInterrupted()||(attempted&&System.nanoTime()>=deadline))return false;
+            attempted=true;
+            int count=(int)Math.min(recordCount-validatedRecords,recordIndexes.capacity()/RECORD_INDEX_SIZE);
+            records.seek(validatedRecords*RECORD_INDEX_SIZE);records.readFully(recordIndexes.array(),0,count*RECORD_INDEX_SIZE);
+            indexes.clear();indexes.limit(count*RECORD_INDEX_SIZE);
+            for(int i=0;i<count;i++){long offset=indexes.getLong();int length=indexes.getInt();
+                if(offset==0||length<=0)throw new IOException("记录预留槽尚未完成："+(validatedRecords+i));}
+            validatedRecords+=count;
         }
-        recordIndexes.clear();
+        recordIndexes.clear();return true;
     }
     private int frame(byte[] raw) throws IOException {
         if (raw.length > ValueCodec.MAX_BYTES) throw new IOException("记录超过单片段限额");
@@ -193,36 +191,55 @@ public final class BodyWriter implements ContentWriteSession {
         out.write(metadata.array(), 0, BodyFrameHeader.BYTES); out.write(data);
         return header.frameLength();
     }
-    private void copy(Path file) throws IOException {
-        try (InputStream in = Files.newInputStream(file)) {
-            byte[] bytes = new byte[64 * 1024]; int n;
-            while ((n = in.read(bytes)) != -1) out.write(bytes, 0, n);
+    private int finishPhase;
+    private long finishRevision,copiedBytes;
+    @Override public long finishRevision(){return finishRevision+validatedRecords+groups.finishedGroups();}
+    @Override public String finishProgress(){return "组合="+groups.finishedGroups()+"，目录="+validatedRecords+"/"+recordCount+"，复制bytes="+copiedBytes+"，步骤="+finishPhase;}
+    private InputStream copying;
+    private final byte[] copyBuffer=new byte[64*1024];
+    private final long[] directoryOffsets=new long[6];
+    /** 组合、目录校验、索引复制各自保留游标；最终头回填与 sync 是单次提交边界。 */
+    @Override public Path finish(long deadline,java.util.function.BooleanSupplier active)throws IOException{
+        if(finished)return body;
+        writable();
+        boolean attempted=false;
+        while(active.getAsBoolean()&&!Thread.currentThread().isInterrupted()&&(!attempted||System.nanoTime()<deadline)){
+            attempted=true;
+            if(finishPhase==0){
+                if(!groups.finish(this::append,deadline,active))return null;
+                flushRecordIndexes();finishPhase=1;
+            }else if(finishPhase==1){
+                if(!validateRecordIndexes(deadline,active))return null;
+                records.close();pages.close();attachments.close();entities.close();finishPhase=2;
+            }else if(finishPhase<8){
+                int slot=finishPhase-2;
+                if(copying==null){
+                    directoryOffsets[slot]=out.getFilePointer();
+                    Path[] paths={recordsPath,pagesPath,attachments.headsPath,attachments.rowsPath,entities.headsPath,entities.rowsPath};
+                    copying=Files.newInputStream(paths[slot]);
+                }
+                int count=copying.read(copyBuffer);
+                if(count<0){copying.close();copying=null;finishPhase++;}
+                else{out.write(copyBuffer,0,count);copiedBytes+=count;finishRevision++;}
+            }else{
+                out.seek(0);out.writeInt(MAGIC);out.writeInt(PAGE_SIZE);
+                out.writeLong(sx);out.writeLong(sy);out.writeLong(sz);
+                out.writeLong(recordCount);out.writeLong(directoryOffsets[0]);out.writeLong(pageCount);out.writeLong(directoryOffsets[1]);
+                out.writeLong(attachments.count);out.writeLong(directoryOffsets[2]);out.writeLong(directoryOffsets[3]);
+                out.writeLong(entities.count);out.writeLong(directoryOffsets[4]);out.writeLong(directoryOffsets[5]);
+                out.writeLong(ENTITY_BUCKET_SIZE);out.writeLong(SPATIAL_BUCKETS);
+                out.getFD().sync();finished=true;close();return body;
+            }
         }
-    }
-    @Override public Path finish() throws IOException {
-        writable(); groups.finish(this::append);
-        flushRecordIndexes(); validateRecordIndexes();
-        records.close(); pages.close(); attachments.close(); entities.close();
-        long recordIndex = out.getFilePointer(); copy(recordsPath);
-        long pageIndex = out.getFilePointer(); copy(pagesPath);
-        long attachmentHeads = out.getFilePointer(); copy(attachments.headsPath);
-        long attachmentRows = out.getFilePointer(); copy(attachments.rowsPath);
-        long entityHeads = out.getFilePointer(); copy(entities.headsPath);
-        long entityRows = out.getFilePointer(); copy(entities.rowsPath);
-        out.seek(0); out.writeInt(MAGIC); out.writeInt(PAGE_SIZE);
-        out.writeLong(sx); out.writeLong(sy); out.writeLong(sz);
-        out.writeLong(recordCount); out.writeLong(recordIndex); out.writeLong(pageCount); out.writeLong(pageIndex);
-        out.writeLong(attachments.count); out.writeLong(attachmentHeads); out.writeLong(attachmentRows);
-        out.writeLong(entities.count); out.writeLong(entityHeads); out.writeLong(entityRows);
-        out.writeLong(ENTITY_BUCKET_SIZE); out.writeLong(SPATIAL_BUCKETS);
-        out.getFD().sync(); finished = true; close(); return body;
+        return null;
     }
     @Override public void close() throws IOException {
         if (closed) return;
         closed = true;
         deflater.end();
         IOException failure = null;
-        try { flushRecordIndexes(); } catch (IOException e) { failure = e; }
+        if(finishPhase<2)try { flushRecordIndexes(); } catch (IOException e) { failure = e; }
+        if(copying!=null)try{copying.close();}catch(IOException e){if(failure==null)failure=e;else failure.addSuppressed(e);}finally{copying=null;}
         for (java.io.Closeable resource : new java.io.Closeable[] { out, records, pages, entries, groups, entityUuids, attachments, entities })
             try { resource.close(); } catch (IOException e) { if (failure == null) failure=e; else failure.addSuppressed(e); }
         if (failure != null) throw failure;

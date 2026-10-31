@@ -76,8 +76,9 @@ final class MalisisDoorsModelContext {
         }
     }
     /** 缺能力由本适配器捕获并返回空模型，其余异常由上层携上下文报告。 */
-    static final class ModelUnavailable extends RuntimeException {
+    static final class ModelUnavailable extends VanillaBlockAppearance.Unavailable {
         private static final long serialVersionUID = 1L;
-        ModelUnavailable() { super(null, null, false, false); }
+        ModelUnavailable() { super("模型或材质资源暂不可用"); }
+        ModelUnavailable(String message) { super(message); }
     }
 }

@@ -25,19 +25,12 @@ public final class PreviewSession {
     long[] openingAnchor;
     final Map<PreviewPart.Key,PreviewBackend.Mesh> meshes=new LinkedHashMap<>();
     final Set<PreviewPart.Key> completed=new HashSet<>();
-    final Set<String> reportedReasons=new HashSet<>();
+    final Set<String> reportedReasons=new java.util.LinkedHashSet<>();
     final Set<Long> completedEntities=new HashSet<>();
     java.util.UUID instance;
-    // 全图按层顺序准备；局部需求与已生成结构随会话保留，相机负责可见性。
-    private long nextX,nextY,nextZ;
-    PreviewPart.Key nextPart(){
-        syncOrientation();
-        return nextY<partCount(sy)?new PreviewPart.Key(nextX,nextY,nextZ):null;
-    }
-    void partRequested(){
-        if(++nextX>=partCount(sx)){nextX=0;if(++nextZ>=partCount(sz)){nextZ=0;nextY++;}}
-    }
-    private static long partCount(long size){return (size-1)/PreviewPart.EDGE+1;}
+    final PreviewWorkset workset=new PreviewWorkset();
+    PreviewPart.Key nextPart(){syncOrientation();return workset.next(this);}
+    void partRequested(){workset.requested();}
     long completionRevision;
     long generation;
     boolean closed,active,failed;
@@ -59,10 +52,15 @@ public final class PreviewSession {
         this.lease=lease;sx=size[0];sy=size[1];sz=size[2];
         transform=SpatialTransform.identity(sx,sy,sz).move(x,y,z);openingAnchor=null;status="局部准备中";
     }
+    boolean reportReason(String key){
+        if(reportedReasons.contains(key))return false;
+        if(reportedReasons.size()>=128)reportedReasons.remove(reportedReasons.iterator().next());
+        reportedReasons.add(key);return true;
+    }
     public void completed(long x,long y,long z,boolean value){
         PreviewPart.Key key=new PreviewPart.Key(x,y,z);if(value?completed.add(key):completed.remove(key))completionRevision++;
     }
-    void invalidate(){generation++;for(PreviewBackend.Mesh mesh:meshes.values())mesh.close();meshes.clear();nextX=nextY=nextZ=0;}
+    void invalidate(){generation++;for(PreviewBackend.Mesh mesh:meshes.values())mesh.close();meshes.clear();workset.clear();reportedReasons.clear();}
     final PreviewBounds bounds=new PreviewBounds();
     public double distanceSquared(double x,double y,double z){
         if(transform==null)return 0;bounds.update(transform,sx,sy,sz);return bounds.distanceSquared(x,y,z);

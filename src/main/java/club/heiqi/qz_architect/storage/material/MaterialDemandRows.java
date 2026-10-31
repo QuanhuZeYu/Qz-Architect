@@ -15,84 +15,207 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.BooleanSupplier;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 
-/** 有界批次先合并相同物品，再做平衡外部归并；最终文件每个精确身份只有一行。 */
+/** 有界批次与平衡外部归并共用可续进状态；写 run 和归并均逐行消耗工作片预算。 */
 final class MaterialDemandRows implements AutoCloseable {
     private static final int MAX_KEYS = 4096, MAX_KEY_BYTES = 1024 * 1024;
     private final Path directory;
     private final BooleanSupplier active;
-    private final TreeMap<MaterialDemand.Row, Long> batch = new TreeMap<>(MaterialDemandRows::compare);
-    private final List<Path> levels = new ArrayList<>();
+    private final TreeMap<MaterialDemand.Row, Long> batch = new TreeMap<>(MaterialDemand.Row::compareItem);
+    private final List<Run> levels = new ArrayList<>();
     private final Set<Path> temporary = new HashSet<>();
-    private int keyBytes;
+    private final Map<String, Preview> previews = new LinkedHashMap<>();
+    private long keyBytes, processedMergeRows;
+    private boolean flushRequested, finishing, finished, finalMerge;
+    private int carryLevel, finalLevel;
+    private Run carry, result;
+    private Flush flush;
+    private Merge merge;
+
     MaterialDemandRows(Path directory, BooleanSupplier active) { this.directory = directory; this.active = active; }
-    static int compare(MaterialDemand.Row a, MaterialDemand.Row b) {
-        return a.compareItem(b);
-    }
     private void check() throws IOException {
         if (!active.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new IOException("材料汇总用途已结束");
     }
-    void add(MaterialDemand.Row row) throws IOException {
+    /** false 表示本行尚未接纳，调用者先推进 spill，再原样重试这一行。 */
+    boolean add(MaterialDemand.Row row) throws IOException {
         check();
+        if (finishing || hasWork()) throw new IllegalStateException("材料行写入阶段无效");
         Long previous = batch.get(row);
-        if (previous != null) { batch.put(row, Math.addExact(previous, row.count)); return; }
-        int bytes = Math.toIntExact(row.memoryBytes());
-        if (batch.size() == MAX_KEYS || keyBytes + bytes > MAX_KEY_BYTES) flush();
-        batch.put(row, row.count); keyBytes += bytes;
+        long bytes = row.memoryBytes();
+        if (previous == null && !batch.isEmpty() && (batch.size() == MAX_KEYS || keyBytes + bytes > MAX_KEY_BYTES)) {
+            flushRequested = true; return false;
+        }
+        batch.put(row, previous == null ? row.count : Math.addExact(previous, row.count));
+        if (previous == null) keyBytes += bytes;
+        for (Preview preview : previews.values()) preview.add(row, row.count);
+        return true;
+    }
+    Preview observe(String query) {
+        Preview preview = previews.get(query);
+        if (preview == null) {
+            preview = new Preview(query); previews.put(query, preview);
+            // 后订阅只从当前批次补种，先前落盘量不重扫；其数量仍是合法下界。
+            for (Map.Entry<MaterialDemand.Row, Long> entry : batch.entrySet()) preview.add(entry.getKey(), entry.getValue());
+        }
+        preview.users++; return preview;
+    }
+    void release(Preview preview) {
+        if (preview != null && --preview.users == 0) { previews.remove(preview.query); preview.rows.clear(); }
+    }
+    static final class Preview {
+        final String query;
+        final TreeMap<MaterialDemand.Row, Long> rows = new TreeMap<>(MaterialDemand.Row::compareItem);
+        int users;
+        long bytes;
+        Preview(String query) { this.query = query; }
+        void add(MaterialDemand.Row row, long count) {
+            if (!row.identity.toLowerCase(Locale.ROOT).contains(query)) return;
+            Long previous = rows.get(row);
+            if (previous != null) { rows.put(row, Math.addExact(previous, count)); return; }
+            if (rows.size() == MaterialDemand.MAX_ROWS && row.compareItem(rows.lastKey()) > 0) return;
+            rows.put(row, count); bytes += row.memoryBytes();
+            while (rows.size() > MaterialDemand.MAX_ROWS || bytes > MaterialDemand.MAX_PAGE_BYTES) {
+                MaterialDemand.Row last = rows.lastKey(); rows.remove(last); bytes -= last.memoryBytes();
+            }
+        }
+        List<MaterialDemand.Row> snapshot() {
+            List<MaterialDemand.Row> result = new ArrayList<>(rows.size());
+            for (Map.Entry<MaterialDemand.Row, Long> entry : rows.entrySet()) result.add(entry.getKey().withCount(entry.getValue()));
+            return result;
+        }
+    }
+    boolean hasWork() { return flushRequested || flush != null || carry != null || merge != null || finishing && !finished; }
+    void finish() { finishing = true; }
+    boolean finished() { return finished; }
+    long processedMergeRows() { return processedMergeRows; }
+    Run takeResult() {
+        if (!finished || result == null) throw new IllegalStateException("材料最终行尚未完成");
+        Run retained = result; temporary.remove(retained.path); result = null; return retained;
     }
     private Path create() throws IOException {
         Path file = Files.createTempFile(directory, "materials-", ".tmp"); temporary.add(file); return file;
     }
-    private void remove(Path file) throws IOException { Files.delete(file); temporary.remove(file); }
-    private void flush() throws IOException {
-        if (batch.isEmpty()) return;
-        Path run = create();
-        try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(run)))) {
-            for (Map.Entry<MaterialDemand.Row, Long> entry : batch.entrySet()) {
-                check(); MaterialDemand.Row key = entry.getKey();
-                write(out, key.withCount(entry.getValue()));
+    private void remove(Run run) throws IOException { Files.deleteIfExists(run.path); temporary.remove(run.path); }
+    void advance(MaterialDemandWork work) throws IOException {
+        while (hasWork() && work.available()) {
+            check();
+            if (merge != null) {
+                if (!merge.advance(work)) return;
+                Run merged = new Run(merge.path, merge.written);
+                Run left = merge.leftRun, right = merge.rightRun;
+                merge.close(); merge = null; remove(left); remove(right);
+                if (finalMerge) result = merged; else { carry = merged; carryLevel++; }
+                continue;
+            }
+            if (flush != null) {
+                if (!flush.advance(work)) return;
+                carry = new Run(flush.path, flush.written); carryLevel = 0;
+                flush.close(); flush = null; batch.clear(); keyBytes = 0; continue;
+            }
+            if (carry != null) {
+                if (carryLevel < levels.size() && levels.get(carryLevel) != null) {
+                    merge = new Merge(levels.get(carryLevel), carry); levels.set(carryLevel, null); carry = null; finalMerge = false;
+                } else {
+                    if (carryLevel == levels.size()) levels.add(carry); else levels.set(carryLevel, carry);
+                    carry = null;
+                }
+                continue;
+            }
+            if (flushRequested) {
+                flushRequested = false;
+                if (!batch.isEmpty()) flush = new Flush();
+                continue;
+            }
+            if (finishing) {
+                if (!batch.isEmpty()) { flushRequested = true; continue; }
+                while (finalLevel < levels.size() && levels.get(finalLevel) == null) finalLevel++;
+                if (finalLevel == levels.size()) {
+                    if (result == null) result = new Run(create(), 0);
+                    levels.clear(); finished = true; continue;
+                }
+                Run next = levels.get(finalLevel); levels.set(finalLevel++, null);
+                if (result == null) result = next;
+                else { merge = new Merge(result, next); result = null; finalMerge = true; }
             }
         }
-        batch.clear(); keyBytes = 0;
-        int level = 0;
-        while (level < levels.size() && levels.get(level) != null) {
-            Path previous = levels.get(level), merged = merge(previous, run);
-            remove(previous); remove(run); levels.set(level, null); run = merged; level++;
-        }
-        if (level == levels.size()) levels.add(run); else levels.set(level, run);
     }
-    Path finish() throws IOException {
-        flush(); Path result = null;
-        for (Path level : levels) if (level != null) {
-            if (result == null) result = level;
-            else { Path previous = result; result = merge(previous, level); remove(previous); remove(level); }
-        }
-        levels.clear();
-        if (result == null) result = create();
-        temporary.remove(result); return result;
+    static final class Run {
+        final Path path;
+        final long rows;
+        Run(Path path, long rows) { this.path = path; this.rows = rows; }
     }
-    private Path merge(Path a, Path b) throws IOException {
-        Path merged = create();
-        try (DataInputStream left = new DataInputStream(new BufferedInputStream(Files.newInputStream(a)));
-             DataInputStream right = new DataInputStream(new BufferedInputStream(Files.newInputStream(b)));
-             DataOutputStream out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(merged)))) {
-            MaterialDemand.Row x = read(left), y = read(right);
-            while (x != null || y != null) {
-                check(); int order = x == null ? 1 : y == null ? -1 : compare(x, y);
+    private final class Flush implements AutoCloseable {
+        final Path path;
+        final DataOutputStream out;
+        final Iterator<Map.Entry<MaterialDemand.Row, Long>> iterator = batch.entrySet().iterator();
+        long written;
+        Flush() throws IOException {
+            path = create(); out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(path)));
+        }
+        boolean advance(MaterialDemandWork work) throws IOException {
+            while (iterator.hasNext()) {
+                if (!work.take()) return false;
+                check(); Map.Entry<MaterialDemand.Row, Long> entry = iterator.next();
+                write(out, entry.getKey().withCount(entry.getValue())); written++;
+            }
+            return true;
+        }
+        @Override public void close() throws IOException { out.close(); }
+    }
+    private final class Merge implements AutoCloseable {
+        final Run leftRun, rightRun;
+        final Path path;
+        DataInputStream left, right;
+        DataOutputStream out;
+        MaterialDemand.Row x, y;
+        boolean loaded;
+        long written;
+        Merge(Run a, Run b) throws IOException {
+            leftRun = a; rightRun = b; path = create();
+            try {
+                left = new DataInputStream(new BufferedInputStream(Files.newInputStream(a.path)));
+                right = new DataInputStream(new BufferedInputStream(Files.newInputStream(b.path)));
+                out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(path)));
+            } catch (IOException | RuntimeException | Error failure) {
+                try { close(); } catch (IOException cleanup) { failure.addSuppressed(cleanup); } throw failure;
+            }
+        }
+        boolean advance(MaterialDemandWork work) throws IOException {
+            while (work.take()) {
+                check();
+                if (!loaded) { x = read(left); y = read(right); loaded = true; }
+                if (x == null && y == null) return true;
+                int order = x == null ? 1 : y == null ? -1 : x.compareItem(y);
                 if (order == 0) {
-                    write(out, x.withCount(Math.addExact(x.count, y.count)));
-                    x = read(left); y = read(right);
-                } else if (order < 0) { write(out, x); x = read(left); }
-                else { write(out, y); y = read(right); }
+                    write(out, x.withCount(Math.addExact(x.count, y.count))); x = read(left); y = read(right);
+                    processedMergeRows = Math.addExact(processedMergeRows, 2);
+                } else if (order < 0) {
+                    write(out, x); x = read(left); processedMergeRows = Math.incrementExact(processedMergeRows);
+                } else {
+                    write(out, y); y = read(right); processedMergeRows = Math.incrementExact(processedMergeRows);
+                }
+                written++;
+                if (x == null && y == null) return true;
             }
+            return false;
         }
-        return merged;
+        @Override public void close() throws IOException {
+            IOException failure = null;
+            if (left != null) try { left.close(); } catch (IOException error) { failure = error; }
+            if (right != null) try { right.close(); } catch (IOException error) { if (failure == null) failure = error; else failure.addSuppressed(error); }
+            if (out != null) try { out.close(); } catch (IOException error) { if (failure == null) failure = error; else failure.addSuppressed(error); }
+            left = null; right = null; out = null; x = null; y = null;
+            if (failure != null) throw failure;
+        }
     }
     private static void write(DataOutput out, MaterialDemand.Row row) throws IOException {
         byte[] bytes = row.identity.getBytes(StandardCharsets.UTF_8);
@@ -117,7 +240,10 @@ final class MaterialDemandRows implements AutoCloseable {
         } catch (CharacterCodingException | IllegalArgumentException failure) { throw new IOException("材料索引行无效", failure); }
     }
     @Override public void close() throws IOException {
-        batch.clear(); levels.clear(); IOException failure = null;
+        IOException failure = null;
+        if (flush != null) try { flush.close(); } catch (IOException error) { failure = error; }
+        if (merge != null) try { merge.close(); } catch (IOException error) { if (failure == null) failure = error; else failure.addSuppressed(error); }
+        flush = null; merge = null; batch.clear(); levels.clear(); previews.clear(); carry = null; result = null;
         for (Path file : temporary) try { Files.deleteIfExists(file); }
         catch (IOException error) { if (failure == null) failure = error; else failure.addSuppressed(error); }
         temporary.clear(); if (failure != null) throw failure;

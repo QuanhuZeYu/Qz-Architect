@@ -25,28 +25,31 @@ final class VanillaContentConstruction implements ConstructionCapability {
     }
     private List<Placement> placements(Actual actual){
         Interpretation root=content(actual.target);List<Placement> placements=new ArrayList<>();
-        if(root.hasCompanion){
-            if(actual.members.size()!=2)return placements;
+        if(!actual.members.isEmpty()){
             for(Actual member:actual.members){Interpretation value=content(member.target);
-                if(value.state==null||!value.problem.isEmpty()||!root.identity.equals(value.identity)||!value.hasCompanion)return Collections.emptyList();
-                long x=Math.addExact(member.target.x,value.companionX),y=Math.addExact(member.target.y,value.companionY),z=Math.addExact(member.target.z,value.companionZ);Actual other=null;
-                for(Actual candidate:actual.members)if(candidate.target.x==x&&candidate.target.y==y&&candidate.target.z==z)other=candidate;
-                if(other==null||!value.matchesCompanion(content(other.target),other.target.x-member.target.x,other.target.y-member.target.y,other.target.z-member.target.z))return Collections.emptyList();
+                if(value.state==null||!value.problem.isEmpty())return Collections.emptyList();
+                if(value.hasCompanion){
+                    long x=Math.addExact(member.target.x,value.companionX),y=Math.addExact(member.target.y,value.companionY),z=Math.addExact(member.target.z,value.companionZ);Actual other=null;
+                    for(Actual candidate:actual.members)if(candidate.target.x==x&&candidate.target.y==y&&candidate.target.z==z)other=candidate;
+                    if(other==null||!value.matchesCompanion(content(other.target),other.target.x-member.target.x,other.target.y-member.target.y,other.target.z-member.target.z))return Collections.emptyList();
+                }
                 placements.add(new Placement(member.target,value.identity,value.state,value.tileEntity,member));
             }
             // 下半/床尾先安装，整组通知发生在全部成员写入之后。
             placements.sort((a,b)->Boolean.compare(!content(a.target).primary(),!content(b.target).primary()));
-        }else if(root.state!=null)placements.add(new Placement(actual.target,root.identity,root.state,root.tileEntity,actual));
+        }else if(root.state!=null&&!root.hasCompanion)placements.add(new Placement(actual.target,root.identity,root.state,root.tileEntity,actual));
         return placements;
     }
     private Plan evaluate(Actual actual,Mode mode,boolean force,boolean planning){
         Interpretation root=content(actual.target);
+        if(!actual.problem.isEmpty())return new Plan(Result.of(Status.UNSUPPORTED,actual.problem),null);
+        for(Actual member:actual.members)if(!member.problem.isEmpty())return new Plan(Result.of(Status.UNSUPPORTED,member.problem),null);
         if(root.state==null)return new Plan(Result.of(Status.UNSUPPORTED,root.problem),null);
         List<Placement> placements=placements(actual);
         if(placements.isEmpty())return new Plan(Result.of(Status.UNSUPPORTED,root.problem.isEmpty()?"安装组成缺少实际捕获且相互对应的成员":root.problem),null);
         boolean satisfied=true,conflict=false;
         for(Placement member:placements){Actual before=member.expected;
-            boolean same=member.identity.equals(before.identity)&&member.state.equals(before.state)&&member.tileEntity==before.tileEntity;
+            boolean same=member.identity.equals(before.identity)&&content(member.target).comparisonState().equals(before.state)&&member.tileEntity==before.tileEntity;
             satisfied&=same;conflict|=!before.solidSupport||!same&&(mode==Mode.SURVIVAL?!before.replaceable:!before.identity.equals("minecraft:air")||before.tileEntity);
         }
         if(satisfied)return new Plan(Result.of(Status.SATISFIED,""),null);

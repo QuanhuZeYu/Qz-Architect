@@ -33,6 +33,7 @@ final class MaterialPreparationModel implements AutoCloseable {
     private long version;
     private Materials.Page stockSnapshot;
     private boolean pending=true,inFlight,closed,contentAvailable,active,scheduled;
+    private SingleplayerSession.Query subscription=SingleplayerSession.Query.NONE;
     MaterialPreparationModel(ScenePageContext page,InstanceInteraction instance,MaterialSupplyModel supply,InstancePort port){
         this.instance=instance;this.supply=supply;this.port=port;session=port.session();
         rows=page.domain().signal(Collections.emptyList());snapshot=page.domain().signal(null);selected=page.domain().signal(null);
@@ -42,9 +43,9 @@ final class MaterialPreparationModel implements AutoCloseable {
     }
     boolean available(){InstanceFacts facts=instance.facts.get();return !closed&&instance.current()&&instance.ready.get()&&facts!=null&&facts.contentAvailable();}
     boolean canRead(){return available()&&!loading.get();}
-    boolean canTransfer(){MaterialPreparation.Page page=snapshot.get();return canRead()&&page!=null&&!page.locked&&supply.canTransfer();}
+    boolean canTransfer(){MaterialPreparation.Page page=snapshot.get();return canRead()&&page!=null&&page.complete&&!page.locked&&supply.canTransfer();}
     /** 同一补料按钮：创造可补整个缺口，生存受背包可用量约束。 */
-    long loadable(MaterialPreparation.Item item){return supply.creative()?item.missing:item.loadable();}
+    long loadable(MaterialPreparation.Item item){return item.complete?(supply.creative()?item.missing:item.loadable()):0;}
     void poll(boolean active){
         if(closed)return;this.active=active;
         InstanceFacts facts=instance.facts.get();BlueprintIdentity current=facts==null?null:facts.content;
@@ -73,7 +74,8 @@ final class MaterialPreparationModel implements AutoCloseable {
     void replenish(MaterialPreparation.Item item,long quantity){if(canTransfer()&&quantity>0&&loadable(item)>0)supply.replenish(item,snapshot.get().containerRevision,quantity);}
     void withdraw(MaterialPreparation.Item item,long quantity){if(canTransfer()&&quantity>0&&item.stored>0)supply.withdraw(item,snapshot.get().containerRevision,quantity);}
     private void request(String value,int page,boolean clear){
-        if(closed)return;requestedCursor=value;requestedIndex=page;version++;pending=true;loading.set(true);problem.set("");
+        if(closed)return;requestedCursor=value;requestedIndex=page;version++;
+        subscription.close();subscription=SingleplayerSession.Query.NONE;inFlight=false;pending=true;loading.set(true);problem.set("");
         if(clear){rows.set(Collections.emptyList());snapshot.set(null);selected.set(null);next.set(null);known.set(false);}
         schedule();
     }
@@ -83,22 +85,26 @@ final class MaterialPreparationModel implements AutoCloseable {
     }
     private void dispatch(){
         long requested=version;int pageIndex=requestedIndex;String pageCursor=requestedCursor;
+        long[] lastRevision={-1};boolean[] partial={false};
         pending=false;inFlight=true;loading.set(true);
-        try{session.materialPreparation(instance.id,query,filter.get(),pageCursor,outcome->port.post(()->{
-            if(closed||!instance.current())return;inFlight=false;
-            if(requested!=version){schedule();return;}
-            loading.set(false);
-            if(!outcome.success()){problem.set(outcome.error);return;}
-            MaterialPreparation.Page page=outcome.value;cursor=pageCursor;rows.set(page.rows);snapshot.set(page);
-            next.set(page.nextCursor);unresolved.set(page.unresolved);index.set(pageIndex);known.set(true);
+        try{subscription=port.materialPreparation(instance.id,query,filter.get(),pageCursor,outcome->port.post(()->{
+            if(closed||!instance.current())return;
+            // 替换时已关闭旧订阅；迟到回执不归还新查询正在持有的在途资格。
+            if(requested!=version)return;
+            if(!outcome.success()){inFlight=false;loading.set(false);problem.set(outcome.error);return;}
+            MaterialPreparation.Page page=outcome.value;if(page.revision<=lastRevision[0])return;lastRevision[0]=page.revision;
+            partial[0]|=!page.complete;inFlight=!page.complete;loading.set(!page.complete);
+            cursor=partial[0]?null:pageCursor;rows.set(page.rows);snapshot.set(page);
+            next.set(page.complete?page.nextCursor:null);unresolved.set(page.unresolved);index.set(partial[0]?0:pageIndex);known.set(page.complete);
+            if(page.complete){requestedCursor=cursor;requestedIndex=index.get();}
             MaterialPreparation.Item selection=selected.get();
             if(selection!=null){
                 MaterialPreparation.Item replacement=null;
                 for(MaterialPreparation.Item item:page.rows)if(item.key.equals(selection.key)){replacement=item;break;}
                 selected.set(replacement);
             }
-            if(page.rows.isEmpty()&&pageIndex>0)request(null,0,true);
+            if(page.complete&&page.rows.isEmpty()&&index.get()>0)request(null,0,true);
         }));}catch(IllegalArgumentException|IllegalStateException failure){inFlight=false;loading.set(false);problem.set(failure.getMessage());}
     }
-    @Override public void close(){if(closed)return;closed=true;version++;rows.set(Collections.emptyList());snapshot.set(null);selected.set(null);}
+    @Override public void close(){if(closed)return;closed=true;version++;subscription.close();subscription=SingleplayerSession.Query.NONE;rows.set(Collections.emptyList());snapshot.set(null);selected.set(null);}
 }

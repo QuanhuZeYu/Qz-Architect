@@ -1,10 +1,8 @@
 package club.heiqi.qz_architect.platform.forge.content;
 
 import java.io.IOException;
-import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -13,240 +11,178 @@ import net.minecraft.block.Block;
 import net.minecraft.item.Item;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.tileentity.TileEntity;
+import club.heiqi.qz_architect.content.gregtech.GregTechContracts;
 import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsContracts;
 import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsContracts.Definition;
-import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsContracts.Family;
-import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsState;
-import club.heiqi.qz_architect.content.vanilla.VanillaBlockState;
 import club.heiqi.qz_architect.content.vanilla.VanillaConstruction;
 import club.heiqi.qz_architect.content.vanilla.VanillaSpatialContracts;
-import club.heiqi.qz_architect.content.vanilla.VanillaSpatialState;
 import club.heiqi.qz_architect.core.construction.ConstructionData;
 import club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation;
-import club.heiqi.qz_architect.core.construction.ConstructionData.Material;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.ContentRegistry;
+import club.heiqi.qz_architect.core.content.RecordRef;
+import club.heiqi.qz_architect.core.content.ContentSemantics;
+import club.heiqi.qz_architect.core.content.SemanticFields;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
-/** 版本注册事实和来源字节在此解释。预览、材料与施工各持同一版本的纯语义结果。
- * 首次装配必须位于宿主内容注册完成之后；后续扩展用 register 发布新版本，在途快照保持固定。 */
-public final class ForgeBlockContent implements ConstructionData.Interpreter {
-    public interface Adapter extends ConstructionData.Interpreter {
+/** 宿主输入、编码与可用性。蓝图解释由 ContentSemantics 唯一负责。 */
+public final class ForgeBlockContent {
+    public interface Adapter {
         int encode(SemanticValue state);
         SemanticValue observe(int metadata,NBTTagCompound data);
-        default long maximumStateBytes(){return maximumInterpretationBytes();}
+        default long maximumStateBytes(){return 65536;}
     }
-    private static final ContentRegistry<Adapter> LIVE=new ContentRegistry<>("block-content");
+    private static final ContentRegistry<Adapter> LIVE=new ContentRegistry<>("host:block");
     private static final Set<String> NAMES=new LinkedHashSet<>();
     private static boolean installed;
-    private final ContentRegistry<Adapter> registry;private final Set<String> names;
-    private ForgeBlockContent(ContentRegistry<Adapter> registry,Set<String> names){this.registry=registry;this.names=Collections.unmodifiableSet(new LinkedHashSet<>(names));}
-    public static synchronized void register(String identity,String provider,String replaces,Adapter adapter){
-        install();LIVE.register(identity,provider,replaces,adapter);NAMES.add(identity);
-    }
-    public static synchronized long currentRevision(){install();return LIVE.revision();}
-    public static synchronized ForgeBlockContent snapshot(){install();return new ForgeBlockContent(LIVE.snapshot(),NAMES);}
-    public long revision(){return registry.revision();}
-    public long maximumStateBytes(){long maximum=0;for(String identity:names)maximum=Math.max(maximum,registry.find(identity).maximumStateBytes());return maximum;}
-    public Set<String> identities(){return names;}
-    public boolean supports(ContentRecord record){String identity=identity(record);return identity!=null&&registry.find(identity)!=null;}
-    public ContentRegistry<ConstructionData.Capability> construction(SpatialTransform transform){return VanillaConstruction.registry(this,names,transform);}
+    private static final Map<String,Integer> MACHINES=new java.util.HashMap<>();
+    private final ContentRegistry<Adapter> registry;private final ContentSemantics semantics;
+    private ForgeBlockContent(ContentRegistry<Adapter> registry,ContentSemantics semantics){this.registry=registry;this.semantics=semantics;}
+    public static synchronized void register(String identity,String provider,String replaces,Adapter adapter){install();LIVE.register(identity,provider,replaces,adapter);NAMES.add(identity);}
+    public static synchronized long currentRevision(){install();return Math.addExact(LIVE.revision(),ContentSemantics.currentRevision());}
+    public static synchronized ForgeBlockContent snapshot(){install();return new ForgeBlockContent(LIVE.snapshot(),ContentSemantics.snapshot());}
+    public ContentSemantics semantics(){return semantics;}
+    public long revision(){return Math.addExact(registry.revision(),semantics.revision());}
+    public Set<String> identities(){return semantics.identities();}
+    public long maximumStateBytes(){long maximum=65536;for(String identity:semantics.identities()){Adapter adapter=registry.find(identity);if(adapter!=null)maximum=Math.max(maximum,adapter.maximumStateBytes());}return maximum;}
+    public boolean supports(ContentRecord record){String identity=identity(record);return identity!=null&&semantics.identities().contains(identity);}
+    public ContentRegistry<ConstructionData.Capability> construction(SpatialTransform transform){return VanillaConstruction.registry(semantics,semantics.identities(),transform);}
     private static void install(){
-        if(installed)return;installed=true;
-        Map<Integer,String> items=new LinkedHashMap<>();
-        for(Object value:Item.itemRegistry){Item item=(Item)value;String identity=(String)Item.itemRegistry.getNameForObject(item);if(identity!=null)items.put(Item.getIdFromItem(item),identity);}
-        items=Collections.unmodifiableMap(items);
-        Map<String,club.heiqi.qz_architect.core.material.MaterialDemand.Row> malisisItems=MalisisDoorsMaterialItems.snapshot();
+        if(installed)return;installed=true;ContentSemantics.registerInput("forge:1.7.10","qz:forge",null,new ForgeSourceInput());
         for(String identity:VanillaSpatialContracts.identities().keySet()){
-            Block block=registered(identity);if(block==null)continue;
-            Definition definition=MalisisDoorsContracts.source(identity);
-            boolean malisis=definition!=null&&block.getClass().getName().startsWith("net.malisis.doors.");
-            add(new Builtin(identity,malisis?definition:null,block,items,malisisItems),"qz:vanilla");
+            Block block=registered(identity);if(block==null)continue;Definition definition=MalisisDoorsContracts.source(identity);
+            if(definition!=null&&block.getClass().getName().startsWith("net.malisis.doors."))add(definition.contract,new HostCodec(identity,true));else add(identity,new HostCodec(identity,false));
         }
-        for(Definition definition:MalisisDoorsContracts.definitions()){
-            if(NAMES.contains(definition.identity))continue;Block block=registered(definition.identity);
-            if(block!=null&&block.getClass().getName().startsWith("net.malisis.doors."))
-                add(new Builtin(definition.identity,definition,block,items,malisisItems),"malisisdoors:content");
+        if(registered("gregtech:gt.blockmachines")!=null){
+            try{Object[] machines=(Object[])Class.forName("gregtech.api.GregTech_API").getField("METATILEENTITIES").get(null);for(int i=0;i<machines.length;i++)if(machines[i]!=null){Object name=machines[i].getClass().getMethod("getMetaName").invoke(machines[i]);if(name instanceof String)MACHINES.put((String)name,i);}}
+            catch(ClassNotFoundException unavailable){/* 无GT宿主时，核心机器语义保持可解释。 */}
+            catch(ReflectiveOperationException error){throw new IllegalStateException("读取GT宿主机器注册失败",error);}
         }
-    }
-    private static void add(Builtin adapter,String provider){
-        LIVE.register(adapter.identity,provider,null,adapter);NAMES.add(adapter.identity);
-        Definition alias=MalisisDoorsContracts.source(adapter.identity);
-        if(alias!=null&&!adapter.identity.equals(alias.contract)){
-            LIVE.register(alias.contract,provider,null,adapter);NAMES.add(alias.contract);
+        for(Definition definition:MalisisDoorsContracts.definitions())if(!NAMES.contains(definition.contract)){
+            Block block=registered(definition.identity);if(block!=null&&block.getClass().getName().startsWith("net.malisis.doors."))add(definition.contract,new HostCodec(definition.identity,true));
         }
     }
+    private static void add(String contract,Adapter adapter){LIVE.register(contract,"qz:forge",null,adapter);NAMES.add(contract);}
     private static Block registered(String identity){Block block=(Block)Block.blockRegistry.getObject(identity);return block!=null&&identity.equals(Block.blockRegistry.getNameForObject(block))?block:null;}
-    /** SOURCE 包装只在平台层打开；未知身份仍保留显式结果供有界诊断。 */
-    public static String identity(ContentRecord record){
-        if(record==null)return null;
-        if(ContentRecord.ENTRY.equals(record.ref.partition))return record.contract;
-        SemanticValue source=source(record);return source==null?null:text(source,"identity");
+    public static String identity(ContentRecord record){if(record==null)return null;return ContentRecord.ENTRY.equals(record.ref.partition)?record.contract:SemanticFields.text(source(record),"identity");}
+    public static SemanticValue source(ContentRecord record){return ForgeSourceInput.source(record);}
+    public static ContentRecord project(ContentRecord record,ContentRecord sourceContext)throws IOException{return new ForgeSourceInput().project(record,sourceContext);}
+    public String semanticIdentity(String hostIdentity){Block block=registered(hostIdentity);Definition definition=MalisisDoorsContracts.source(hostIdentity);return definition!=null&&block!=null&&block.getClass().getName().startsWith("net.malisis.doors.")?definition.contract:hostIdentity;}
+    public String installationIdentity(Interpretation value){if(GregTechContracts.BASIC_MACHINE.equals(value.identity))return "gregtech:gt.blockmachines";Definition definition=MalisisDoorsContracts.contract(value.identity);return definition==null?value.identity:definition.identity;}
+    public String installationIdentity(ContentRecord record){String identity=identity(record);Definition definition=MalisisDoorsContracts.contract(identity);return definition==null?identity:definition.identity;}
+    public int encode(Interpretation value){return value==null||!value.semanticComplete?-1:encode(value.identity,value.state);}
+    public int encode(String identity,SemanticValue state){
+        if(state==null||SemanticFields.get(state,"local_basis")!=null||SemanticFields.get(state,"semantic_gap")!=null)return -1;
+        for(Map.Entry<String,SemanticValue> field:state.propertyValues().entrySet())if(field.getKey().startsWith("material_")||field.getKey().startsWith("moving_")){String nested=SemanticFields.text(field.getValue(),"identity");if(nested==null||encode(nested,SemanticFields.get(field.getValue(),"state"))<0)return -1;}
+        if(identity.equals("minecraft:piston_extension")){SemanticValue nested=SemanticFields.get(state,"moving_outer");if(nested==null)nested=SemanticFields.get(state,"moving_content");return nested==null?-1:encode(SemanticFields.text(nested,"identity"),SemanticFields.get(nested,"state"));}
+        if(identity.equals(GregTechContracts.BASIC_MACHINE))return registered("gregtech:gt.blockmachines")!=null&&MACHINES.containsKey(SemanticFields.text(state,"machine"))?0:-1;
+        Adapter adapter=registry.find(identity);return adapter==null?-1:adapter.encode(state);
     }
-    public static SemanticValue source(ContentRecord record){
-        if(record==null||!"forge:block_source".equals(record.contract)&&!"forge:creative_block_source".equals(record.contract))return null;
-        SemanticValue value=ContentRecord.ANNEX.equals(record.ref.partition)?field(record.value,"data"):record.value;
-        return "forge".equals(text(value,"platform"))&&"1.7.10".equals(text(value,"game_version"))?value:null;
+    public int metadata(ContentRecord record)throws IOException{return encode(semantics.interpret(record,SpatialTransform.identity(1,1,1)));}
+    public Interpretation observeContent(String hostIdentity,int metadata,TileEntity tile)throws IOException{
+        NBTTagCompound data=null;String identity=semanticIdentity(hostIdentity);
+        if(tile!=null&&(hostIdentity.equals("minecraft:flower_pot")||hostIdentity.equals("minecraft:skull")||hostIdentity.equals("minecraft:noteblock"))){data=new NBTTagCompound();tile.writeToNBT(data);}
+        Definition observed=MalisisDoorsContracts.contract(identity);
+        if(tile!=null&&observed!=null&&(observed.family==MalisisDoorsContracts.Family.DOOR||observed.family==MalisisDoorsContracts.Family.TRAPDOOR||observed.family==MalisisDoorsContracts.Family.FENCE_GATE)){
+            data=new NBTTagCompound();try{Object descriptor=tile.getClass().getMethod("getDescriptor").invoke(tile);if(descriptor!=null)descriptor.getClass().getMethod("writeNBT",NBTTagCompound.class).invoke(descriptor,data);}
+            catch(ReflectiveOperationException error){throw new IOException("读取门配置失败："+identity,error);}
+        }
+        if(tile!=null&&hostIdentity.equals("gregtech:gt.blockmachines")){SemanticValue machine=GregTechCapture.observeBasicMachine(tile);if(machine!=null)return semantics.interpret(new ContentRecord(new RecordRef(ContentRecord.ENTRY,0),GregTechContracts.BASIC_MACHINE,machine),SpatialTransform.identity(1,1,1));}
+        SemanticValue state=ForgeSourceInput.observe(identity,metadata,data);state=SemanticFields.with(state,"block_entity",SemanticValue.bool(tile!=null));
+        return semantics.interpret(new ContentRecord(new RecordRef(ContentRecord.ENTRY,0),identity,state),SpatialTransform.identity(1,1,1));
     }
-    @Override public String sourceContract(ContentRecord record){String identity=identity(record);Adapter adapter=identity==null?null:registry.find(identity);return adapter==null?null:adapter.sourceContract(record);}
-    @Override public Interpretation interpret(ContentRecord record,SpatialTransform transform)throws IOException{return interpret(record,null,transform);}
-    @Override public Interpretation interpret(ContentRecord record,ContentRecord sourceContext,SpatialTransform transform)throws IOException{
-        String identity=identity(record);Adapter adapter=identity==null?null:registry.find(identity);
-        return adapter==null?new Interpretation(identity==null?record.contract:identity,null,false,Collections.emptyList(),Collections.emptyList(),"",null,false,"内容尚未注册共同解释能力"):adapter.interpret(record,sourceContext,transform);
+    public SemanticValue observe(String identity,int metadata,TileEntity tile){try{return observeContent(identity,metadata,tile).comparisonState();}catch(IOException error){throw new IllegalArgumentException("宿主现场映射失败："+identity,error);}}
+    public static final class HostEncodingGap extends IOException {public HostEncodingGap(String reason){super(reason);}}
+    /** 已经变换的正式实体姿态回写；roll、反射和未知行为由宿主缺口反馈。 */
+    public NBTTagCompound encodeEntity(Interpretation value,NBTTagCompound source)throws IOException{
+        if(!value.semanticComplete)throw new HostEncodingGap(value.problem);
+        SemanticValue pose=SemanticFields.get(value.state,"pose");if(pose==null)throw new IOException("实体解释缺少正式pose");
+        float[] angles=club.heiqi.qz_architect.core.space.EntityPose.yawPitch(pose);if(angles==null)throw new HostEncodingGap("当前宿主实体仅支持yaw/pitch，目标姿态含roll或反射");
+        if(!value.identity.equals("minecraft:item"))throw new HostEncodingGap("当前宿主尚未声明该实体的输出能力："+value.identity);
+        SemanticValue data=SemanticFields.get(value.state,"data"),properties=SemanticFields.get(data,"properties");NBTTagCompound tag=source==null?new NBTTagCompound():(NBTTagCompound)source.copy();
+        if(properties!=null)tag=ForgeSemanticNbt.compound(properties);
+        SemanticValue item=SemanticFields.get(data,"item");if(item==null)throw new IOException("正式掉落物缺少item");tag.setString("id","Item");tag.setTag("Item",ForgeInventoryCodec.itemTag(item));
+        double[] point=club.heiqi.qz_architect.core.space.EntityPose.position(pose);net.minecraft.nbt.NBTTagList position=new net.minecraft.nbt.NBTTagList();for(double coordinate:point)position.appendTag(new net.minecraft.nbt.NBTTagDouble(coordinate));tag.setTag("Pos",position);
+        net.minecraft.nbt.NBTTagList rotation=new net.minecraft.nbt.NBTTagList();for(float angle:angles)rotation.appendTag(new net.minecraft.nbt.NBTTagFloat(angle));tag.setTag("Rotation",rotation);return tag;
     }
-    public int encode(String identity,SemanticValue state){Adapter adapter=registry.find(identity);return adapter==null?-1:adapter.encode(state);}
-    public SemanticValue observe(String identity,int metadata,TileEntity tile){
-        Adapter adapter=registry.find(identity);if(adapter==null)return null;
-        NBTTagCompound data=null;
-        if(tile!=null&&(identity.equals("minecraft:flower_pot")||identity.equals("minecraft:skull")||identity.equals("minecraft:noteblock")||tile.getClass().getName().startsWith("net.malisis.doors."))){data=new NBTTagCompound();tile.writeToNBT(data);}
-        return adapter.observe(metadata,data);
+    /** 正式字段覆盖来源副本，来源只补充未被正式解释的字段；这里不重新解释蓝图。 */
+    public NBTTagCompound encodeTag(Interpretation value,NBTTagCompound source,SpatialTransform transform,long localX,long localY,long localZ)throws IOException{
+        if(!value.semanticComplete)throw new HostEncodingGap("内容语义存在明确缺口："+value.problem);
+        SemanticValue state=value.state,properties=SemanticFields.get(state,"properties");
+        if(!value.tileEntity&&properties==null)return null;
+        NBTTagCompound tag=source==null?new NBTTagCompound():(NBTTagCompound)source.copy();
+        if(properties!=null)tag=ForgeSemanticNbt.compound(properties);
+        clearProjected(tag,value);
+        SemanticValue recordItem=SemanticFields.get(state,"record_item");if(recordItem!=null){NBTTagCompound record=ForgeInventoryCodec.itemTag(recordItem);tag.setTag("RecordItem",record);tag.setInteger("Record",record.getShort("id")&65535);}
+        if(value.identity.equals("minecraft:flower_pot")){String identity=SemanticFields.text(state,"pot_item");Item item=identity==null||identity.isEmpty()?null:registeredItem(identity);tag.setInteger("Item",item==null?0:Item.getIdFromItem(item));tag.setInteger("Data",SemanticFields.integer(state,"pot_damage",0));}
+        if(value.identity.equals("minecraft:skull")){tag.setByte("SkullType",(byte)SemanticFields.integer(state,"skull_type",0));tag.setByte("Rot",(byte)SemanticFields.integer(state,"skull_rotation",0));}
+        if(value.identity.equals("minecraft:noteblock"))tag.setByte("note",(byte)SemanticFields.integer(state,"note",0));
+        if(SemanticFields.get(state,"door_centered")!=null)tag.setBoolean("centered",SemanticFields.flag(state,"door_centered"));
+        String movement=SemanticFields.text(state,"door_movement");if(movement!=null)tag.setString("movement",movement);
+        if(SemanticFields.get(state,"door_opening_time")!=null)tag.setInteger("openingTime",SemanticFields.integer(state,"door_opening_time",6));
+        for(String[] pair:new String[][]{{"frame","frameMetadata"},{"topMaterial","topMaterialMetadata"},{"bottomMaterial","bottomMaterialMetadata"},{"block1","metadata1"},{"block2","metadata2"},{"BlockID","BlockMetadata"},{"block","metadata"}}){
+            SemanticValue material=SemanticFields.get(state,"material_"+pair[0]);if(material==null)continue;String identity=SemanticFields.text(material,"identity");Definition materialDefinition=MalisisDoorsContracts.contract(identity);Block block=registered(materialDefinition==null?identity:materialDefinition.identity);if(block==null)throw new HostEncodingGap("宿主缺少组合材质："+identity);
+            SemanticValue nested=SemanticFields.get(material,"state");int metadata=encode(identity,nested);if(metadata<0)throw new HostEncodingGap("宿主不能编码组合材质姿态："+identity);
+            if(pair[0].equals("block"))tag.setString(pair[0],(String)Block.blockRegistry.getNameForObject(block));else tag.setInteger(pair[0],Block.getIdFromBlock(block));tag.setInteger(pair[1],metadata);
+        }
+        SemanticValue directions=SemanticFields.get(state,"directions");if(directions!=null){net.minecraft.nbt.NBTTagList list=new net.minecraft.nbt.NBTTagList();for(SemanticValue entry:directions.list()){SemanticValue fields=SemanticFields.get(entry,"properties");NBTTagCompound direction=fields==null?new NBTTagCompound():ForgeSemanticNbt.compound(fields);direction.removeTag("direction");writeDirection(direction,entry,"facing","direction",false);list.appendTag(direction);}tag.setTag("Directions",list);}
+        SemanticValue moving=SemanticFields.get(state,"moving_content");if(moving!=null){String nested=SemanticFields.text(moving,"identity");Definition moved=MalisisDoorsContracts.contract(nested);Block block=registered(moved==null?nested:moved.identity);if(block==null)throw new HostEncodingGap("宿主缺少被移动内容："+nested);tag.setInteger("blockId",Block.getIdFromBlock(block));int movedMetadata=encode(nested,SemanticFields.get(moving,"state"));if(movedMetadata<0)throw new HostEncodingGap("宿主不能编码被移动内容姿态："+nested);tag.setInteger("blockData",movedMetadata);writeDirection(tag,state,"facing","facing",false);}
+        SemanticValue copied=SemanticFields.get(state,"material_BlockID");if(copied!=null){String nested=SemanticFields.text(copied,"identity");Interpretation interpreted=semantics.interpret(new ContentRecord(new RecordRef(ContentRecord.ENTRY,0),nested,SemanticFields.get(copied,"state")),SpatialTransform.identity(1,1,1));interpreted=new Interpretation(interpreted.identity,interpreted.state,interpreted.tileEntity,interpreted.materials,interpreted.returned,interpreted.role,interpreted.hasCompanion?new int[]{interpreted.companionX,interpreted.companionY,interpreted.companionZ}:null,interpreted.dependent,interpreted.problem,interpreted.localState,interpreted.localBasis(),interpreted.components,ContentSemantics.transformRelations(interpreted.relations,transform),interpreted.semanticComplete);NBTTagCompound nestedTag=encodeTag(interpreted,null,transform,localX,localY,localZ);if(nestedTag==null)tag.removeTag("copiedTileEntity");else{long[] point=transform.cell(localX,localY,localZ);nestedTag.setInteger("x",Math.toIntExact(point[0]));nestedTag.setInteger("y",Math.toIntExact(point[1]));nestedTag.setInteger("z",Math.toIntExact(point[2]));tag.setTag("copiedTileEntity",nestedTag);}}
+        SemanticValue main=SemanticFields.get(value.relations,"main");if(main!=null){long[] point=relation(main,transform);tag.setInteger("mainBlockX",Math.toIntExact(point[0]));tag.setInteger("mainBlockY",Math.toIntExact(point[1]));tag.setInteger("mainBlockZ",Math.toIntExact(point[2]));tag.setBoolean("mainBlockSet",true);SemanticValue mainState=SemanticFields.get(main,"state");String mainIdentity=SemanticFields.text(main,"identity");if(mainState==null||mainIdentity==null)throw new IOException("正式主格缺少命名状态");int mainMetadata=encode(mainIdentity,mainState);if(mainMetadata<0)throw new HostEncodingGap("宿主不能编码正式主格状态");tag.setInteger("mainBlockMeta",mainMetadata);}
+        SemanticValue structure=SemanticFields.get(state,"structure");if(structure!=null){SemanticValue attributes=SemanticFields.get(structure,"attributes");NBTTagCompound multi=attributes==null?new NBTTagCompound():ForgeSemanticNbt.compound(attributes);String facing=SemanticFields.text(structure,"facing");String[] faces={"down","up","north","south","west","east","none"};for(int i=0;i<faces.length;i++)if(faces[i].equals(facing))multi.setInteger("direction",i);double[][] bounds=club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsStructure.canonicalBounds(structure);if(bounds!=null)for(int i=0;i<3;i++){multi.setDouble(new String[]{"minX","minY","minZ"}[i],bounds[0][i]);multi.setDouble(new String[]{"maxX","maxY","maxZ"}[i],bounds[1][i]);}SemanticValue origin=SemanticFields.get(value.relations,"structure");if(origin!=null){long[] point=relation(origin,transform);multi.setInteger("x",Math.toIntExact(point[0]));multi.setInteger("y",Math.toIntExact(point[1]));multi.setInteger("z",Math.toIntExact(point[2]));}tag.setTag("multiBlock",multi);}
+        SemanticValue inventory=SemanticFields.get(state,"inventory");if(inventory!=null)tag.setTag("Inventory",ForgeInventoryCodec.write(inventory,"IntSlot",true));
+        SemanticValue ordinary=SemanticFields.get(state,"ordinary_inventory");if(ordinary!=null)tag.setTag("Items",ForgeInventoryCodec.write(ordinary,"Slot",false));
+        SemanticValue fluids=SemanticFields.get(state,"fluids");
+        if(fluids!=null&&fluids.type==SemanticValue.Type.PROPERTIES)for(Map.Entry<String,SemanticValue> fluid:fluids.propertyValues().entrySet()){
+            NBTTagCompound encoded=ForgeSemanticNbt.compound(fluid.getValue());String name=encoded.getString("FluidName");
+            if(!encoded.hasKey("FluidName",8)||name.isEmpty()||!encoded.hasKey("Amount",3)||encoded.getInteger("Amount")<0)throw new IOException("正式流体记录无效："+fluid.getKey());
+            if(net.minecraftforge.fluids.FluidRegistry.getFluid(name)==null)throw new HostEncodingGap("宿主缺少流体："+name);
+            tag.setTag(fluid.getKey(),encoded);
+        }
+        if(GregTechContracts.BASIC_MACHINE.equals(value.identity)){Integer machine=MACHINES.get(SemanticFields.text(state,"machine"));if(machine==null)throw new HostEncodingGap("宿主没有该机器："+SemanticFields.text(state,"machine"));tag.setShort("mID",machine.shortValue());writeDirection(tag,state,"facing","mFacing",true);writeDirection(tag,state,"main_facing","mMainFacing",false);for(String[] mapping:new String[][]{{"work_allowed","mWorks"},{"auto_output_items","mItemTransfer"},{"auto_output_fluids","mFluidTransfer"},{"input_from_output_side","mAllowInputFromOutputSide"}})if(SemanticFields.get(state,mapping[0])!=null)tag.setBoolean(mapping[1],SemanticFields.flag(state,mapping[0])^mapping[0].equals("work_allowed"));}
+        String type=vanillaTile(installationIdentity(value));
+        if(type!=null)tag.setString("id",type);
+        else if(!tag.hasKey("id",8))throw new HostEncodingGap("正式内容缺少宿主实体类型："+value.identity);
+        return tag;
     }
-    public int metadata(ContentRecord record)throws IOException{
-        String identity=identity(record);Adapter adapter=identity==null?null:registry.find(identity);
-        if(adapter instanceof Builtin)return ((Builtin)adapter).baseMetadata(record);
-        if(adapter==null)return -1;Interpretation result=adapter.interpret(record,SpatialTransform.identity(1,1,1));return result.state==null?-1:adapter.encode(result.state);
+    /** 已由正式字段接管的原始同义键不再作为缺省来源；未知扩展键继续由properties保留。 */
+    private static void clearProjected(NBTTagCompound tag,Interpretation value){
+        SemanticValue state=value.state;String identity=value.identity;
+        if(ForgeSourceInput.ordinarySlots(identity)>=0||SemanticFields.get(state,"ordinary_inventory")!=null)remove(tag,"Items");
+        switch(identity){
+            case "minecraft:jukebox":remove(tag,"Record","RecordItem");break;
+            case "minecraft:flower_pot":remove(tag,"Item","Data");break;
+            case "minecraft:skull":remove(tag,"SkullType","Rot");break;
+            case "minecraft:noteblock":remove(tag,"note");break;
+            case "minecraft:piston_extension":remove(tag,"blockId","blockData","facing");break;
+            default:break;
+        }
+        Definition definition=MalisisDoorsContracts.contract(identity);if(definition!=null){
+            if(definition.family==MalisisDoorsContracts.Family.DOOR||definition.family==MalisisDoorsContracts.Family.TRAPDOOR||definition.family==MalisisDoorsContracts.Family.FENCE_GATE)remove(tag,"centered","movement","openingTime");
+            remove(tag,"frame","frameMetadata","topMaterial","topMaterialMetadata","bottomMaterial","bottomMaterialMetadata","block1","metadata1","block2","metadata2","BlockID","BlockMetadata","block","metadata","copiedTileEntity","Directions","mainBlockX","mainBlockY","mainBlockZ","mainBlockSet","mainBlockMeta","multiBlock");
+        }
+        if(GregTechContracts.BASIC_MACHINE.equals(identity)){
+            remove(tag,"mID","mFacing","mMainFacing","mWorks","mItemTransfer","mFluidTransfer","mAllowInputFromOutputSide","Inventory");
+            List<String> fluids=new ArrayList<>();for(Object key:tag.func_150296_c())if(tag.hasKey((String)key,10)){NBTTagCompound fluid=tag.getCompoundTag((String)key);if(fluid.hasKey("FluidName",8)&&fluid.hasKey("Amount",3))fluids.add((String)key);}for(String key:fluids)tag.removeTag(key);
+        }
     }
-    /** 已提取的语义姿态可直接复用，预览缓存无需再携带来源NBT。 */
-    public Interpretation transform(Interpretation source,SpatialTransform transform)throws IOException{
-        if(source.state==null)return source;
-        Adapter adapter=registry.find(source.identity);
-        if(adapter instanceof Builtin)return ((Builtin)adapter).transformed(source,transform);
-        if(adapter==null)return source;
-        return adapter.interpret(new ContentRecord(new club.heiqi.qz_architect.core.content.RecordRef(ContentRecord.ENTRY,0),source.identity,source.state),transform);
-    }
-    public String installationIdentity(ContentRecord record){String identity=identity(record);Adapter adapter=identity==null?null:registry.find(identity);return adapter instanceof Builtin?((Builtin)adapter).identity:identity;}
-    private static final class Builtin implements Adapter {
-        final String identity;final Definition definition;final boolean[] tiles=new boolean[16];
-        final VanillaMaterialItems.Installation[] costs=new VanillaMaterialItems.Installation[16];
-        final Map<Integer,String> itemNames;final NBTTagCompound defaults;
-        Builtin(String identity,Definition definition,Block block,Map<Integer,String> itemNames,Map<String,club.heiqi.qz_architect.core.material.MaterialDemand.Row> malisisItems){
-            this.identity=identity;this.definition=definition;this.itemNames=itemNames;this.defaults=doorDefaults(block);
-            for(int metadata=0;metadata<16;metadata++){
-                tiles[metadata]=block.hasTileEntity(metadata);
-                if(definition==null)costs[metadata]=VanillaMaterialItems.installation(identity,metadata);
-                else {
-                    club.heiqi.qz_architect.core.material.MaterialDemand.Row item=malisisItems.get(definition.contract);
-                    boolean upper=definition.family==Family.DOOR&&(metadata&8)!=0;
-                    List<Material> materials=item==null||upper?Collections.emptyList():Collections.singletonList(new Material(item.identity,item.damage,item.count));
-                    boolean simple=definition.family==Family.DOOR||definition.family==Family.TRAPDOOR||definition.family==Family.FENCE_GATE||definition.family==Family.LADDER||definition.family==Family.SENSOR||definition.family==Family.FACTORY||definition.family==Family.MIXER;
-                    costs[metadata]=new VanillaMaterialItems.Installation(materials,Collections.emptyList(),definition.family==Family.COLLISION,
-                        simple?(item==null?"模组安装物品尚未注册":null):"该模组状态包含独立材质或多格链接，需要所属内容安装能力");
-                }
-            }
-        }
-        private SemanticValue decode(int metadata){
-            if(metadata<0||metadata>=16)return null;
-            SemanticValue state=definition==null?ForgeVanillaStateCodec.decodeSpatial(identity,metadata):MalisisDoorsStateCodec.decode(identity,metadata);
-            return state==null?SemanticValue.properties(SemanticValue.property("variant",SemanticValue.intValue(metadata)),SemanticValue.property("up",SemanticValue.text("up"))):state;
-        }
-        private int baseMetadata(ContentRecord record){
-            if(ContentRecord.ENTRY.equals(record.ref.partition)){
-                Definition alias=MalisisDoorsContracts.contract(record.contract);
-                if(definition==null&&alias!=null&&identity.equals(alias.identity)){
-                    SemanticValue value=record.value;
-                    if(VanillaSpatialContracts.kind(identity)!=VanillaSpatialContracts.Kind.TRAPDOOR)value=with(value,"up",SemanticValue.text("up"));
-                    if(VanillaSpatialContracts.kind(identity)==VanillaSpatialContracts.Kind.FOUR_WAY||"upper".equals(VanillaBlockState.text(value,"role")))value=with(value,"variant",SemanticValue.intValue(0));
-                    return ForgeVanillaStateCodec.encodeSpatial(identity,value);
-                }
-                int result=definition==null?ForgeVanillaStateCodec.encode(record):MalisisDoorsStateCodec.encode(definition.contract,record.value);
-                return result>=0?result:definition==null?ForgeVanillaStateCodec.encodeSpatial(identity,record.value):-1;
-            }
-            SemanticValue source=source(record),number=field(source,"metadata");return number!=null&&number.type==SemanticValue.Type.INT&&number.bits()>=0&&number.bits()<16?(int)number.bits():-1;
-        }
-        @Override public String sourceContract(ContentRecord record){
-            boolean configured=identity.equals("minecraft:flower_pot")||identity.equals("minecraft:skull")||identity.equals("minecraft:noteblock")
-                ||definition!=null&&(definition.family==Family.DOOR||definition.family==Family.TRAPDOOR||definition.family==Family.FENCE_GATE);
-            return configured&&ContentRecord.ENTRY.equals(record.ref.partition)?"forge:creative_block_source":null;
-        }
-        @Override public Interpretation interpret(ContentRecord record,SpatialTransform transform)throws IOException{return interpret(record,null,transform);}
-        @Override public Interpretation interpret(ContentRecord record,ContentRecord sourceContext,SpatialTransform transform)throws IOException{
-            if(sourceContext!=null&&!identity.equals(text(source(sourceContext),"identity")))throw new IOException("共同内容来源身份与正式主体不一致");
-            int metadata=baseMetadata(record);SemanticValue state=metadata<0?null:decode(metadata);
-            if(state==null)return new Interpretation(identity,null,false,Collections.emptyList(),Collections.emptyList(),"",null,false,"来源状态不能由该版本解释");
-            NBTTagCompound data=tag(sourceContext==null?record:sourceContext);state=extras(state,data);
-            int[] companion=definition==null?VanillaSpatialState.companionOffset(identity,state):MalisisDoorsState.companionOffset(definition.contract,state);
-            String role=VanillaBlockState.text(state,"role");
-            SemanticValue target=targetState(state,transform);
-            VanillaMaterialItems.Installation cost=costs[metadata];List<Material> materials=new ArrayList<>(cost.materials);String problem=cost.problem;
-            if(identity.equals("minecraft:skull")){materials.clear();materials.add(new Material("minecraft:skull",integer(state,"skull_type",0),1));}
-            if(identity.equals("minecraft:flower_pot")){
-                String item=text(state,"pot_item");
-                if(item!=null&&!item.isEmpty()&&itemNames.containsValue(item))materials.add(new Material(item,integer(state,"pot_damage",0),1));
-                if(item==null||!item.isEmpty()&&!itemNames.containsValue(item))problem="花盆内容物缺少可确认的物品身份";
-            }
-            boolean expressible=target!=null&&encode(target)>=0;
-            if(!expressible)problem="目标姿态不能由当前平台表达";
-            if(data!=null&&(data.getBoolean("movement__unavailable")||data.getBoolean("Item__unavailable"))){expressible=false;problem="安装字段超过当前共同解释的文本上限，保留来源外观";}
-            return new Interpretation(identity,expressible?target:null,tiles[metadata],materials,cost.returned,role,companion,cost.dependent,problem);
-        }
-        private SemanticValue targetState(SemanticValue state,SpatialTransform transform){
-            SemanticValue target=definition==null?VanillaSpatialState.transform(state,transform):MalisisDoorsState.transform(definition.contract,state,transform);
-            if(identity.equals("minecraft:skull")&&integer(state,"skull_rotation",-1)>=0){
-                SemanticValue heading=VanillaSpatialState.transform(SemanticValue.properties(SemanticValue.property("heading_half_degrees",SemanticValue.intValue(integer(state,"skull_rotation",0)*45))),transform);
-                if(heading==null)target=null;else target=with(target,"skull_rotation",SemanticValue.intValue((int)(heading.propertyValues().get("heading_half_degrees").bits()/45)));
-            }
-            return target;
-        }
-        Interpretation transformed(Interpretation source,SpatialTransform transform){
-            SemanticValue target=targetState(source.state,transform);String problem=source.problem;
-            if(target==null||encode(target)<0)problem="目标姿态不能由当前平台表达";
-            return new Interpretation(identity,target,source.tileEntity,source.materials,source.returned,source.role,
-                source.hasCompanion?new int[]{source.companionX,source.companionY,source.companionZ}:null,source.dependent,problem);
-        }
+    private static void remove(NBTTagCompound tag,String...keys){for(String key:keys)tag.removeTag(key);}
+    private static String vanillaTile(String identity){switch(identity){case "minecraft:chest":case "minecraft:trapped_chest":return "Chest";case "minecraft:furnace":case "minecraft:lit_furnace":return "Furnace";case "minecraft:noteblock":return "Music";case "minecraft:standing_sign":case "minecraft:wall_sign":return "Sign";case "minecraft:skull":return "Skull";case "minecraft:flower_pot":return "FlowerPot";case "minecraft:enchanting_table":return "EnchantTable";case "minecraft:piston_extension":return "Piston";case "minecraft:hopper":return "Hopper";case "minecraft:brewing_stand":return "Cauldron";case "minecraft:dispenser":return "Trap";case "minecraft:dropper":return "Dropper";case "minecraft:unpowered_comparator":case "minecraft:powered_comparator":return "Comparator";case "minecraft:beacon":return "Beacon";case "minecraft:command_block":return "Control";case "minecraft:daylight_detector":return "DLDetector";case "minecraft:jukebox":return "RecordPlayer";case "minecraft:ender_chest":return "EnderChest";default:return null;}}
+    private static long[] relation(SemanticValue relation,SpatialTransform transform)throws IOException{long[] point=new long[3];for(int i=0;i<3;i++){SemanticValue value=SemanticFields.get(relation,new String[]{"x","y","z"}[i]);if(value==null||value.type!=SemanticValue.Type.LONG)throw new IOException("正式关系坐标缺失");point[i]=value.bits();}return point;}
+    private static void writeDirection(NBTTagCompound tag,SemanticValue state,String key,String target,boolean shortValue){String value=SemanticFields.text(state,key);String[] sides={"down","up","north","south","west","east"};for(int i=0;i<sides.length;i++)if(sides[i].equals(value)){if(shortValue)tag.setShort(target,(short)i);else tag.setInteger(target,i);return;}}
+    private static Item registeredItem(String identity)throws IOException{Object item=Item.itemRegistry.getObject(identity);if(!(item instanceof Item)||!identity.equals(Item.itemRegistry.getNameForObject(item)))throw new HostEncodingGap("宿主缺少物品："+identity);return (Item)item;}
+    private static final class HostCodec implements Adapter {
+        private final String identity;private final boolean malisis;
+        HostCodec(String identity,boolean malisis){this.identity=identity;this.malisis=malisis;}
+        private SemanticValue decode(int metadata){return malisis?MalisisDoorsStateCodec.decode(identity,metadata):ForgeVanillaStateCodec.decodeSpatial(identity,metadata);}
         @Override public int encode(SemanticValue state){
             if(state==null||state.type!=SemanticValue.Type.PROPERTIES)return -1;
-            List<SemanticValue.Property> fields=new ArrayList<>();
-            for(Map.Entry<String,SemanticValue> entry:state.propertyValues().entrySet())if(!entry.getKey().startsWith("pot_")&&!entry.getKey().startsWith("skull_")&&!entry.getKey().startsWith("door_")&&!entry.getKey().equals("note"))fields.add(SemanticValue.property(entry.getKey(),entry.getValue()));
-            SemanticValue base=SemanticValue.properties(fields.toArray(new SemanticValue.Property[0]));
-            int encoded=definition==null?ForgeVanillaStateCodec.encodeSpatial(identity,base):MalisisDoorsStateCodec.encode(definition.contract,base);
-            if(encoded>=0)return encoded;
-            for(int metadata=0;metadata<16;metadata++)if(base.equals(decode(metadata)))return metadata;return -1;
+            for(int metadata=0;metadata<16;metadata++){SemanticValue expected=decode(metadata);if(expected==null)continue;boolean matches=true;
+                for(Map.Entry<String,SemanticValue> field:expected.propertyValues().entrySet()){SemanticValue actual=SemanticFields.get(state,field.getKey());if(actual==null&&field.getKey().equals("variant"))actual=SemanticValue.intValue(0);if(actual==null&&field.getKey().equals("up"))actual=SemanticValue.text("up");if(!field.getValue().equals(actual)){matches=false;break;}}
+                if(matches)return metadata;
+            }return -1;
         }
-        @Override public SemanticValue observe(int metadata,NBTTagCompound data){SemanticValue state=decode(metadata);return state==null?null:extras(state,data);}
-        @Override public long maximumStateBytes(){
-            NBTTagCompound largest=new NBTTagCompound();String item="";for(String name:itemNames.values())if(name.length()>item.length())item=name;
-            largest.setString("Item",item);char[] text=new char[128];java.util.Arrays.fill(text,'x');largest.setString("movement",new String(text));
-            long bytes=0;for(int metadata=0;metadata<16;metadata++){SemanticValue state=observe(metadata,largest);if(state!=null)bytes=Math.max(bytes,state.memoryBytes());state=observe(metadata,null);if(state!=null)bytes=Math.max(bytes,state.memoryBytes());}return bytes;
-        }
-        private SemanticValue extras(SemanticValue state,NBTTagCompound data){
-            if(identity.equals("minecraft:flower_pot")){
-                String item="";int damage=0;
-                if(data!=null){int id=data.getInteger("Item");item=data.hasKey("Item",8)?data.getString("Item"):id==0?"":itemNames.get(id);damage=data.getInteger("Data");}
-                state=with(state,"pot_item",SemanticValue.text(item==null?"?":item));state=with(state,"pot_damage",SemanticValue.intValue(damage));
-            }else if(identity.equals("minecraft:skull")){
-                state=with(state,"skull_type",SemanticValue.intValue(data==null?0:data.getByte("SkullType")&255));
-                state=with(state,"skull_rotation",SemanticValue.intValue(data==null?0:data.getByte("Rot")&15));
-            }else if(identity.equals("minecraft:noteblock"))state=with(state,"note",SemanticValue.intValue(data==null?0:data.getByte("note")&255));
-            if(definition!=null&&(definition.family==Family.DOOR||definition.family==Family.TRAPDOOR||definition.family==Family.FENCE_GATE)&&!"upper".equals(VanillaBlockState.text(state,"role"))){
-                NBTTagCompound selected=data==null?defaults:data;
-                state=with(state,"door_centered",SemanticValue.bool(selected.getBoolean("centered")));
-                String movement=selected.hasKey("movement",8)?selected.getString("movement"):defaults.getString("movement");
-                if(!movement.isEmpty()&&movement.length()<=128)state=with(state,"door_movement",SemanticValue.text(movement));
-                int opening=selected.hasKey("openingTime",3)?selected.getInteger("openingTime"):defaults.getInteger("openingTime");
-                state=with(state,"door_opening_time",SemanticValue.intValue(opening));
-            }
-            return state;
-        }
-    }
-    private static NBTTagCompound tag(ContentRecord record)throws IOException{
-        SemanticValue value=source(record),data=field(value,"data");if(data==null)return null;
-        SemanticValue raw=field(data,"raw");
-        if(!NbtSnapshot.DATA_TYPE.equals(text(data,"data_type"))||!NbtSnapshot.ENCODING.equals(text(data,"encoding"))||raw==null||raw.type!=SemanticValue.Type.BYTES)throw new IOException("内容来源NBT包装无效");
-        return NbtSnapshot.decode(ForgeSourceFields.selectScalars(raw.bytes(),new String[]{"SkullType","Rot","Item","Data","note","centered","movement","openingTime"}));
-    }
-    private static NBTTagCompound doorDefaults(Block block){
-        NBTTagCompound result=new NBTTagCompound();if(!block.getClass().getName().startsWith("net.malisis.doors."))return result;
-        try{Object descriptor=block.getClass().getMethod("getDescriptor").invoke(block);if(descriptor!=null)descriptor.getClass().getMethod("writeNBT",NBTTagCompound.class).invoke(descriptor,result);}
-        catch(NoSuchMethodException ignored){/* 非普通门的默认配置由自身安装能力解释。 */}
-        catch(IllegalAccessException|InvocationTargetException error){throw new IllegalStateException("读取模组门默认描述符失败",error);}
-        return result;
-    }
-    static SemanticValue field(SemanticValue value,String key){return value!=null&&value.type==SemanticValue.Type.PROPERTIES?value.propertyValues().get(key):null;}
-    static String text(SemanticValue value,String key){SemanticValue field=field(value,key);return field!=null&&field.type==SemanticValue.Type.TEXT?field.text():null;}
-    static int integer(SemanticValue value,String key,int fallback){SemanticValue field=field(value,key);return field!=null&&(field.type==SemanticValue.Type.INT||field.type==SemanticValue.Type.BYTE)?(int)field.bits():fallback;}
-    static SemanticValue with(SemanticValue state,String name,SemanticValue value){
-        if(state==null)return null;Map<String,SemanticValue> fields=new java.util.TreeMap<>(state.propertyValues());fields.put(name,value);
-        List<SemanticValue.Property> result=new ArrayList<>();for(Map.Entry<String,SemanticValue> field:fields.entrySet())result.add(SemanticValue.property(field.getKey(),field.getValue()));return SemanticValue.properties(result.toArray(new SemanticValue.Property[0]));
+        @Override public SemanticValue observe(int metadata,NBTTagCompound data){try{return ForgeSourceInput.observe(malisis?MalisisDoorsContracts.source(identity).contract:identity,metadata,data);}catch(IOException error){throw new IllegalArgumentException("宿主状态映射失败",error);}}
     }
 }

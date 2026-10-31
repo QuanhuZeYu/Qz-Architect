@@ -23,8 +23,6 @@ final class ForgeAppearanceRecords {
         return number!=null&&number.type==SemanticValue.Type.INT&&number.bits()>=0&&number.bits()<16?(int)number.bits():-1;
     }
     static ContentRecord source(ContentRecord record,String identity,int metadata){
-        if("forge:block_source".equals(record.contract))
-            return new ContentRecord(record.ref,record.contract,replace(record.value,"metadata",SemanticValue.intValue(metadata)));
         return new ContentRecord(new RecordRef(ContentRecord.SOURCE,record.ref.id),"forge:block_source",
             SemanticValue.properties(SemanticValue.property("platform",SemanticValue.text("forge")),
                 SemanticValue.property("game_version",SemanticValue.text("1.7.10")),

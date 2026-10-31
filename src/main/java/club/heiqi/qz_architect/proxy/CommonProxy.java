@@ -40,6 +40,6 @@ public class CommonProxy {
     }
     public void stopping() {
         ServerRuntime previous = runtime; runtime = null;
-        if (previous != null) previous.close();
+        if (previous != null) previous.shutdown();
     }
 }

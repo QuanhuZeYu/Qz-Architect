@@ -32,13 +32,14 @@ final class InstancePanel implements AutoCloseable {
     private final PanelText text;
     private final Runnable onLeave;
     private final SceneNode root;
+    private final InstancePort port;
     private boolean closed,closing;
 
     InstancePanel(ScenePageContext page,InstancePort port,UUID instance,PanelText text,Runnable onLeave){
         this(page,port,instance,text,onLeave,Section.BUILD);
     }
     InstancePanel(ScenePageContext page,InstancePort port,UUID instance,PanelText text,Runnable onLeave,Section initial){
-        this.page=page;this.text=text;this.onLeave=onLeave;
+        this.page=page;this.text=text;this.onLeave=onLeave;this.port=port;
         ui=new PanelStyle(page,text);model=new InstanceInteraction(page,port,instance,text);
         supply=new MaterialSupplyModel(page,model,port);
         materials=new MaterialPreparationModel(page,model,supply,port);
@@ -90,6 +91,12 @@ final class InstancePanel implements AutoCloseable {
         SceneNode restore=ui.card(body);ui.text(restore,()->text.text(model.creative.get()?"restore_title":"survival_title"),false);
         ui.text(restore,()->text.text(!model.creative.get()?"survival_summary":model.originalOrientation()?"restore_summary":"restore_semantic_summary"),true);
         ui.label(restore,"restore_close_hint",true);
+        SceneNode preview=ui.section(body,"preview_status",null);
+        ui.text(preview,()->port.previewProblem(model.id),true);
+        ui.button(ui.actions(preview),()->text.text("retry_preview"),PanelStyle.ActionStyle.STANDARD,
+            SceneCommand.of(()->model.current()&&port.previewFailed(model.id),()->port.retryPreview(model.id)))
+            .bind(NodeBinding.value(()->port.previewFailed(model.id),SceneNode::visible));
+        preview.bind(NodeBinding.value(()->!port.previewProblem(model.id).isEmpty(),SceneNode::visible));
         button(ui.actions(restore),"transform_reset",PanelStyle.ActionStyle.STANDARD,
             ()->model.canMove()&&!model.originalOrientation(),model::resetOrientation)
             .bind(NodeBinding.value(()->!model.originalOrientation(),SceneNode::visible));

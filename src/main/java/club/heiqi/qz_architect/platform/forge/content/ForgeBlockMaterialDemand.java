@@ -25,7 +25,7 @@ public final class ForgeBlockMaterialDemand {
     /** 宿主在查询前按共同注册版本更新；各回调只持有当轮快照，后台解算不混读新旧能力。 */
     public void refresh(MaterialDemandResolver resolver) {
         if (current()) return;
-        ForgeBlockContent fixed = ForgeBlockContent.snapshot();
+        club.heiqi.qz_architect.core.content.ContentSemantics fixed = ForgeBlockContent.snapshot().semantics();
         MaterialDemandResolver.Capability capability = new MaterialDemandResolver.Capability(){
             @Override public Resolution resolve(Unit unit)throws IOException{return ForgeBlockMaterialDemand.resolve(unit,fixed);}
             @Override public boolean positionDependent(ContentRecord record)throws IOException{
@@ -58,9 +58,9 @@ public final class ForgeBlockMaterialDemand {
         if(provider==null||provider.equals("qz:blocks"))resolver.register(partition,identity,"qz:blocks",provider,capability);
     }
 
-    public boolean current() { return revision == ForgeBlockContent.currentRevision(); }
+    public boolean current() { return revision == club.heiqi.qz_architect.core.content.ContentSemantics.currentRevision(); }
 
-    private static Resolution resolve(Unit unit, ForgeBlockContent fixed) throws IOException {
+    private static Resolution resolve(Unit unit, club.heiqi.qz_architect.core.content.ContentSemantics fixed) throws IOException {
         if (unit.members.isEmpty()){
             Interpretation content=fixed.interpret(unit.content,SOURCE);
             return fixed.requiresSource(unit.content)||content!=null&&content.hasCompanion?Resolution.unresolved():resolve(content);
@@ -93,11 +93,15 @@ public final class ForgeBlockMaterialDemand {
         return false;
     }
 
-    private static Resolution resolve(Interpretation content) {
+    private static Resolution resolve(Interpretation content)throws IOException {
         if (content == null) return Resolution.unresolved();
         List<MaterialDemand.Row> rows = new ArrayList<>();
         for (Material material : content.materials)
             rows.add(new MaterialDemand.Row(material.identity, material.damage, material.count));
-        return new Resolution(Collections.unmodifiableList(rows), content.problem.isEmpty());
+        boolean inventoryResolved=true;
+        for(String field:new String[]{"ordinary_inventory","inventory"}){if(field.equals("ordinary_inventory")&&club.heiqi.qz_architect.core.content.SemanticFields.flag(content.state,"inventory_external"))continue;club.heiqi.qz_architect.core.content.SemanticValue inventory=club.heiqi.qz_architect.core.content.SemanticFields.get(content.state,field);if(inventory!=null){Resolution result=club.heiqi.qz_architect.content.vanilla.InventoryMaterialDemand.resolveInventory(inventory,ForgeInventoryMaterialItems::resolve);rows.addAll(result.rows);inventoryResolved&=result.resolved;}}
+        club.heiqi.qz_architect.core.content.SemanticValue record=club.heiqi.qz_architect.core.content.SemanticFields.get(content.state,"record_item");if(record!=null){MaterialDemand.Row row=ForgeInventoryMaterialItems.resolve(record);if(row==null)inventoryResolved=false;else rows.add(row);}
+        club.heiqi.qz_architect.core.content.SemanticValue fluids=club.heiqi.qz_architect.core.content.SemanticFields.get(content.state,"fluids");if(fluids!=null&&!fluids.propertyValues().isEmpty())inventoryResolved=false;
+        return new Resolution(Collections.unmodifiableList(rows), inventoryResolved && content.semanticComplete && club.heiqi.qz_architect.core.content.SemanticFields.get(content.state,"material_gap")==null);
     }
 }

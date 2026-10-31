@@ -24,7 +24,8 @@ public final class SharedContentAccess implements Closeable {
     private final Path directory;
     private final WatchService watcher;
     private final Map<Path, WatchKey> watched = new HashMap<>();
-    private final Map<BlueprintIdentity, Entry> entries = new ConcurrentHashMap<>();
+    private final Map<Path, Entry> entries = new ConcurrentHashMap<>();
+    private final Object publication = new Object();
     private volatile boolean closed;
     private final Set<Path> importingParents = ConcurrentHashMap.newKeySet();
     private WatchKey pendingKey;
@@ -67,25 +68,34 @@ public final class SharedContentAccess implements Closeable {
             watch(parent);
             Stamp version = stamp(source);
             // 仍活跃且 stamp 相同的文件直接共享；读取前后继续核验 stamp，文件事件负责失效。
-            for (Entry entry : entries.values()) {
-                if (!entry.path.equals(source) || !entry.version.equals(version)) continue;
-                synchronized (entry) {
-                    if (!entry.invalid && !entry.disposed) { entry.users++; return new Lease(entry); }
+            Entry existing = entries.get(source);
+            if (existing != null && existing.version.equals(version)) {
+                synchronized (publication) {
+                    if (closed) throw new IOException("内容服务已关闭");
+                    synchronized (existing) {
+                        if (!existing.generation.invalid && !existing.disposed) { existing.users++; return new Lease(existing); }
+                    }
                 }
             }
             // 首批局部按需读取，沿用 PNG 的有界段缓存和访问时 CRC；整卡哈希及全量遍历由完整校验负责。
-            PngCardReader png = PngCardReader.openStreaming(source, () -> !closed);
+            Generation generation = new Generation();
+            PngCardReader png = PngCardReader.openStreaming(source, () -> !closed && !generation.invalid);
             try {
                 BlueprintIdentity identity = png.identity();
-                BodyReader reader = new BodyReader(png, 256, () -> !closed);
+                BodyReader reader = new BodyReader(png, 256, () -> !closed && !generation.invalid);
                 if (!version.equals(stamp(source))) throw new IOException("打开期间蓝图已变化");
-                Entry current = entries.get(identity);
-                Entry entry = new Entry(identity, source, version, reader);
-                // 替换前先使旧租约失效，事件枚举随后跟踪新租约。
-                if (current != null) { synchronized (current) { current.invalid=true; disposeIfUnused(current); } }
-                entries.put(identity, entry);
+                Entry entry = new Entry(identity, source, version, reader, generation);
+                synchronized (publication) {
+                    if (closed) throw new IOException("内容服务已关闭");
+                    // 来源路径拥有自身代次，同一蓝图的其他副本继续维持各自租约。
+                    Entry current = entries.put(source, entry);
+                    if (current != null) synchronized (current) { current.generation.invalid=true; disposeIfUnused(current); }
+                }
                 return new Lease(entry);
-            } catch (IOException | RuntimeException error) { png.close(); throw error; }
+            } catch (IOException | RuntimeException error) {
+                try { png.close(); } catch (IOException cleanup) { error.addSuppressed(cleanup); }
+                throw error;
+            }
         } finally {
             importingParents.remove(parent); pruneWatches();
         }
@@ -105,13 +115,14 @@ public final class SharedContentAccess implements Closeable {
             if (pendingEvents.hasNext()) {
                 WatchEvent<?> event = pendingEvents.next(); processed++;
                 if (event.kind() == StandardWatchEventKinds.OVERFLOW) {
-                    for (Entry entry : entries.values()) entry.invalid = true;
+                    for (Entry entry : entries.values()) entry.generation.invalid = true;
                 } else {
                     Path changed = parent.resolve((Path) event.context()).toAbsolutePath().normalize();
-                    for (Entry entry : entries.values()) if (entry.path.equals(changed)) {
+                    Entry entry = entries.get(changed);
+                    if (entry != null) {
                         try {
-                            if (!entry.version.equals(stamp(changed))) entry.invalid = true;
-                        } catch (IOException e) { entry.invalid = true; }
+                            if (!entry.version.equals(stamp(changed))) entry.generation.invalid = true;
+                        } catch (IOException e) { entry.generation.invalid = true; }
                     }
                 }
             } else {
@@ -120,7 +131,7 @@ public final class SharedContentAccess implements Closeable {
                     synchronized (watched) { removed = watched.remove(parent, pendingKey); }
                     // 失效范围归属当前注册的 key，同路径重新注册后由新 key 维护。
                     if (removed) for (Entry entry : entries.values()) {
-                        if (entry.path.getParent().equals(parent)) entry.invalid = true;
+                        if (entry.path.getParent().equals(parent)) entry.generation.invalid = true;
                     }
                 }
                 pendingKey = null; pendingEvents = null; processed++;
@@ -134,8 +145,8 @@ public final class SharedContentAccess implements Closeable {
         private Lease(Entry entry) { this.entry = entry; }
         public BlueprintIdentity identity() { return entry.identity; }
         /** 同一活跃来源代次共享缓存身份，失效或关闭后重新打开取得新代次。 */
-        public Object cacheVersion() { return entry.cacheVersion; }
-        public boolean valid() { return !released && !entry.invalid && !closed; }
+        public Object cacheVersion() { return entry.generation; }
+        public boolean valid() { return !released && !entry.generation.invalid && !closed; }
         public <T> T read(ReadOperation<T> operation) throws IOException {
             synchronized (entry) {
                 if (!valid()) throw new IOException("蓝图已失效或需求已关闭，请重新打开");
@@ -143,29 +154,38 @@ public final class SharedContentAccess implements Closeable {
             }
             try {
                 synchronized (entry.reader) {
-                    if (!entry.version.equals(stamp(entry.path))) { entry.invalid = true; throw new IOException("正式文件变化"); }
+                    if (!valid()) throw new IOException("蓝图已失效或需求已关闭，请重新打开");
+                    if (!entry.version.equals(stamp(entry.path))) { entry.generation.invalid = true; throw new IOException("正式文件变化"); }
                     T result = operation.read(entry.reader);
-                    if (!entry.version.equals(stamp(entry.path)) || entry.invalid) {
-                        entry.invalid = true; throw new IOException("读取期间文件变化，丢弃局部结果");
+                    if (!valid()) throw new IOException("读取用途已失效，丢弃局部结果");
+                    if (!entry.version.equals(stamp(entry.path))) {
+                        entry.generation.invalid = true; throw new IOException("读取期间文件变化，丢弃局部结果");
                     }
                     return result;
                 }
             } finally { synchronized (entry) { entry.reads--; disposeIfUnused(entry); } }
         }
         @Override public void close() throws IOException {
-            synchronized (entry) { if (!released) { released = true; entry.users--; disposeIfUnused(entry); } }
+            synchronized (entry) {
+                if (!released) {
+                    released = true; entry.users--;
+                    if (entry.users == 0) entry.generation.invalid = true;
+                    disposeIfUnused(entry);
+                }
+            }
         }
     }
     private void disposeIfUnused(Entry entry) throws IOException {
         if (entry.users == 0 && entry.reads == 0 && !entry.disposed) {
-            entry.disposed = true; entries.remove(entry.identity, entry);
+            entry.disposed = true; entries.remove(entry.path, entry);
             try { entry.reader.close(); } finally { pruneWatches(); }
         }
     }
     @Override public void close() throws IOException {
-        closed = true; watcher.close();
+        synchronized (publication) { if (closed) return; closed = true; }
+        watcher.close();
         // 需求方先关闭租约，在途读取的 finally 负责最后清理并关闭句柄。
-        for (Entry entry : entries.values()) { entry.invalid = true; synchronized (entry) { disposeIfUnused(entry); } }
+        for (Entry entry : entries.values()) { entry.generation.invalid = true; synchronized (entry) { disposeIfUnused(entry); } }
     }
     private static Stamp stamp(Path path) throws IOException {
         BasicFileAttributes a = Files.readAttributes(path, BasicFileAttributes.class);
@@ -179,12 +199,13 @@ public final class SharedContentAccess implements Closeable {
             return size==s.size && Objects.equals(key,s.key) && time.equals(s.time); }
         @Override public int hashCode() { return Objects.hash(key,size,time); }
     }
+    private static final class Generation { volatile boolean invalid; }
     private static final class Entry {
-        final Object cacheVersion = new Object();
+        final Generation generation;
         final BlueprintIdentity identity; final Path path; final Stamp version; final BodyReader reader;
-        volatile boolean invalid; boolean disposed; int users=1, reads;
-        Entry(BlueprintIdentity identity,Path path,Stamp version,BodyReader reader) {
-            this.identity=identity; this.path=path; this.version=version; this.reader=reader;
+        boolean disposed; int users=1, reads;
+        Entry(BlueprintIdentity identity,Path path,Stamp version,BodyReader reader,Generation generation) {
+            this.identity=identity; this.path=path; this.version=version; this.reader=reader; this.generation=generation;
         }
     }
 }

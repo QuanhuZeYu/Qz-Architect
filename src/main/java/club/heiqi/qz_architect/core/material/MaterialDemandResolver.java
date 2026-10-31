@@ -6,6 +6,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import club.heiqi.qz_architect.core.content.ContentRecord;
+import club.heiqi.qz_architect.core.content.ContentSemantics;
 import club.heiqi.qz_architect.core.storage.ContentReader;
 import club.heiqi.qz_architect.core.content.ContentRegistry;
 
@@ -33,12 +34,27 @@ public final class MaterialDemandResolver {
     }
     public static final class Unit {
         public final ContentRecord content;
+        /** 已有能力的有界单次上下文；自由组合沿 Leaves 逐叶消费，不在此展开全树。 */
         public final List<Member> members;
         public Unit(ContentRecord content, List<Member> members) {
             this.content = Objects.requireNonNull(content);
             if (members.size() > 64) throw new IllegalArgumentException("材料语义组超过组成上限");
             this.members = Collections.unmodifiableList(new ArrayList<>(members));
         }
+    }
+    public interface LeafConsumer { void accept(Member member) throws IOException; }
+    /** 材料与施工共用核心组成游标；COMPOSITE 只承载关系，实际叶才交给材料能力。 */
+    public static final class Leaves implements AutoCloseable {
+        private final ContentSemantics.Cursor cursor;
+        private Leaves(ContentReader reader, ContentRecord root) { cursor = ContentSemantics.snapshot().components(reader, root); }
+        public boolean advance(long deadline, int maximum, long availableBytes, LeafConsumer consumer) throws IOException {
+            return cursor.advance(deadline, maximum, availableBytes, (component, record) -> {
+                if (!ContentRecord.COMPOSITE.equals(record.ref.partition))
+                    consumer.accept(new Member(component.x, component.y, component.z, component.role, record));
+            });
+        }
+        public long minimumBytes() { return cursor.minimumBytes(); }
+        @Override public void close() { cursor.close(); }
     }
     public static final class Resolution {
         public final List<MaterialDemand.Row> rows;
@@ -67,14 +83,24 @@ public final class MaterialDemandResolver {
         public final long revision;
         private final ContentRegistry<Capability> registry;
         private Snapshot(ContentRegistry<Capability> registry) { this.registry = registry; revision = registry.revision(); }
+        public Leaves leaves(ContentReader reader, ContentRecord root) { return new Leaves(reader, root); }
+        /** 旧的一层组调用不能把尚未递归的子组合交给空 materials 并宣称精确。 */
+        private static boolean incompleteGroup(Unit unit) {
+            if (!ContentRecord.COMPOSITE.equals(unit.content.ref.partition)) return false;
+            if (unit.members.isEmpty()) return true;
+            for (Member member : unit.members) if (ContentRecord.COMPOSITE.equals(member.content.ref.partition)) return true;
+            return false;
+        }
         public boolean positionDependent(ContentRecord record)throws IOException{
             Capability capability=registry.find(record.ref.partition+"/"+record.contract);return capability!=null&&capability.positionDependent(record);
         }
         public Resolution resolveAt(ContentReader reader,long x,long y,long z,Unit unit)throws IOException{
+            if (incompleteGroup(unit)) return Resolution.unresolved();
             Capability capability=registry.find(unit.content.ref.partition+"/"+unit.content.contract);
             return capability==null?Resolution.unresolved():Objects.requireNonNull(capability.resolveAt(reader,x,y,z,unit));
         }
         public Resolution resolve(Unit unit) throws IOException {
+            if (incompleteGroup(unit)) return Resolution.unresolved();
             Capability capability = registry.find(unit.content.ref.partition + "/" + unit.content.contract);
             return capability == null ? Resolution.unresolved() : Objects.requireNonNull(capability.resolve(unit));
         }

@@ -2,8 +2,8 @@ package club.heiqi.qz_architect.client.appearance;
 
 import club.heiqi.qz_architect.client.PreviewPart;
 
-/** 独立数值生成位置小盒与朝向条，实体与 ItemRenderer 生命周期归宿主。
- * yaw=0朝南，正yaw朝西，正pitch朝下；backend 按实际恢复边界只变换位置，保留来源朝向。 */
+/** 小盒与朝向条消费核心完整 EntityPose；right/up/forward 保留 roll 和镜像手性。
+ * 实体和 ItemRenderer 生命周期归宿主，外观占位不限制蓝图共同姿态解释。 */
 public final class EntityAppearance {
     private EntityAppearance(){}
     public static double[] direction(float yaw,float pitch){
@@ -15,15 +15,17 @@ public final class EntityAppearance {
         boolean marker=side>=6;side%=6;
         Box box=marker?new Box(-.025,-.025,.125,.025,.025,.375):
             new Box(-.125,-.125,-.125,.125,.125,.125);
-        double[] vertices=box.face(side,"north");double y=Math.toRadians(entity.yaw),p=Math.toRadians(entity.pitch);
-        for(int i=0;i<4;i++){
-            double x=vertices[i*3],v=vertices[i*3+1],z=vertices[i*3+2];
-            double py=v*Math.cos(p)-z*Math.sin(p),pz=v*Math.sin(p)+z*Math.cos(p);
-            vertices[i*3]=entity.x+x*Math.cos(y)-pz*Math.sin(y);
-            vertices[i*3+1]=entity.y+py;vertices[i*3+2]=entity.z+x*Math.sin(y)+pz*Math.cos(y);
-        }return vertices;
+        double[] vertices=box.face(side,"north");
+        try{
+            for(int i=0;i<4;i++){
+                double[] point=club.heiqi.qz_architect.core.space.EntityPose.vertex(entity.pose,vertices[i*3],vertices[i*3+1],vertices[i*3+2]);
+                for(int axis=0;axis<3;axis++)vertices[i*3+axis]=point[axis];
+            }
+        }catch(java.io.IOException error){throw new IllegalArgumentException("实体标记姿态无效 entity="+entity.id,error);}
+        return vertices;
     }
     public static String reason(PreviewPart.EntityMark entity){
+        if(entity.problem!=null&&!entity.problem.isEmpty())return "实体语义缺口："+entity.problem+"；显示已解释的完整姿态标记";
         if(!entity.droppedItem)return "未知实体尚无专用外观，显示位置与朝向占位";
         if(entity.item==null)return "掉落物的正式物品身份缺失或超出外观长度预算，显示占位";
         return "掉落物使用位置小盒与朝向条，不还原物品专用模型";

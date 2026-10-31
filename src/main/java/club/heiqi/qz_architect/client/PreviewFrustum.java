@@ -8,7 +8,9 @@ import org.lwjgl.opengl.GL11;
 final class PreviewFrustum {
     private final FloatBuffer projection=BufferUtils.createFloatBuffer(16),modelview=BufferUtils.createFloatBuffer(16);
     private final double[] clip=new double[16],planes=new double[24];
+    boolean ready;
     void capture(){
+        ready=true;
         projection.clear();modelview.clear();
         GL11.glGetFloat(GL11.GL_PROJECTION_MATRIX,projection);GL11.glGetFloat(GL11.GL_MODELVIEW_MATRIX,modelview);
         // OpenGL列主序：先应用modelview，再应用projection。

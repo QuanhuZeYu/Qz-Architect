@@ -14,7 +14,7 @@ final class AppearanceNeighborhood {
     private static final int MAX_EXTRA_CELLS = 4096;
     private AppearanceNeighborhood() { }
     static void extend(ContentRegistry<AppearanceSnapshots.Capability> snapshots, ContentReader reader, Map<PreviewPart.Key, ContentRecord> cells,
-        Map<PreviewPart.Key, SemanticValue> data, Map<PreviewPart.Key, String> problems,club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent blockContent,
+        Map<PreviewPart.Key, SemanticValue> data, Map<PreviewPart.Key, String> problems,club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent host,club.heiqi.qz_architect.core.content.ContentSemantics semantics,
         Map<PreviewPart.Key,club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation> contentStates) throws IOException {
         ArrayDeque<PreviewPart.Key> queue = new ArrayDeque<>(data.keySet()); int[] reads = { 0 };
         while (!queue.isEmpty()) {
@@ -32,13 +32,15 @@ final class AppearanceNeighborhood {
                 reader.readCells(x, y, z, x, y, z, (cx, cy, cz, content) -> {
                     ContentRecord local = ContentRecord.COMPOSITE.equals(content.ref.partition)
                         ? PreviewPlanner.resolve(reader, content, cx, cy, cz) : content;
+                    contentStates.put(key,club.heiqi.qz_architect.core.construction.ConstructionTargets.interpret(reader,cx,cy,cz,local,semantics,club.heiqi.qz_architect.core.space.SpatialTransform.identity(1,1,1)));
                     try {
-                        contentStates.put(key,club.heiqi.qz_architect.core.construction.ConstructionTargets.interpret(reader,cx,cy,cz,local,blockContent,club.heiqi.qz_architect.core.space.SpatialTransform.identity(1,1,1)));
-                        SemanticValue visual = AppearanceSnapshots.snapshot(snapshots, reader, cx, cy, cz, local);
+                        SemanticValue visual = AppearanceSnapshots.snapshot(snapshots,reader,cx,cy,cz,local,host,contentStates.get(key));
                         if (visual != null) { data.put(key, visual); queue.add(key); }
-                    } catch (IOException | RuntimeException error) {
-                        problems.put(key, "来源外观依赖数据无法解码");
-                        org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").warn("预览依赖外观解码失败 cell=" + key + " contract=" + local.contract, error);
+                    } catch (club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.HostEncodingGap error) {
+                        if(!ContentRecord.ENTRY.equals(local.ref.partition)){
+                            problems.put(key,"来源外观依赖数据无法解码："+error.getMessage());
+                            org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").warn("预览依赖外观解码失败 cell="+key+" contract="+local.contract,error);
+                        }
                     }
                     cells.put(key, PreviewPlanner.appearanceRecord(local));
                 });

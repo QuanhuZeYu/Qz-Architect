@@ -45,7 +45,13 @@ public final class InventoryCapture {
             SemanticValue.property("items", SemanticValue.list(items)));
     }
 
-    /** has_nbt 声明标签存在性；完整 tag 与扩展字段保存在 source，平台运行时解释等同性。
+    public static SemanticValue integerSlots(NBTTagCompound root,String listName,String slotName,int slots)throws IOException{
+        if(slots<0||!root.hasKey(listName,9))return null;NBTTagList list=root.getTagList(listName,10);ArrayList<SemanticValue> items=new ArrayList<>();Set<Integer> occupied=new HashSet<>();
+        for(int i=0;i<list.tagCount();i++){NBTTagCompound stack=(NBTTagCompound)list.getCompoundTagAt(i).copy();if(!stack.hasKey(slotName,3))return null;int slot=stack.getInteger(slotName);if(slot<0||slot>=slots||!occupied.add(slot))return null;stack.removeTag(slotName);SemanticValue item=item(stack);if(item==null)return null;items.add(SemanticValue.properties(SemanticValue.property("slot",SemanticValue.intValue(slot)),SemanticValue.property("item",item)));}
+        return SemanticValue.properties(SemanticValue.property("slots",SemanticValue.intValue(slots)),SemanticValue.property("items",SemanticValue.list(items)));
+    }
+
+    /** has_nbt 声明标签存在性；正式 properties 表达完整属性，source 只保留来源备份。
      * 数字注册 ID 在此边界转为命名身份，source 与显式字段共同保持完整重组依据。
      * damage 和内嵌数字引用保留来源表示，跨版本解释由所属内容适配器提供。 */
     public static SemanticValue item(NBTTagCompound stack) throws IOException {
@@ -59,6 +65,7 @@ public final class InventoryCapture {
             SemanticValue.property("count", SemanticValue.intValue(count)),
             SemanticValue.property("damage", SemanticValue.intValue(damage)),
             SemanticValue.property("has_nbt", SemanticValue.bool(stack.hasKey("tag"))),
+            SemanticValue.property("properties", ForgeSemanticNbt.project(NbtSnapshot.decode(NbtSnapshot.remaining(NbtSnapshot.encode(stack), "id", "Count", "Damage")))),
             SemanticValue.property("source", NbtSnapshot.raw(NbtSnapshot.remaining(NbtSnapshot.encode(stack), "id", "Count", "Damage"))));
     }
 }

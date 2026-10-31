@@ -35,6 +35,20 @@ public final class GregTechCapture {
         }
     }
 
+    /** 施工比较只观察公开配置，不为丢弃的库存/流体序列化整份实体。 */
+    public static SemanticValue observeBasicMachine(TileEntity tile)throws IOException {
+        String name=basicMachineName(tile);if(name==null)return null;
+        try{Object meta=tile.getClass().getMethod("getMetaTileEntity").invoke(tile);ArrayList<SemanticValue.Property> fields=new ArrayList<>();fields.add(SemanticValue.property("machine",SemanticValue.text(name)));
+            liveDirection(fields,tile,"getFrontFacing","facing");liveDirection(fields,meta,"getMainFacing","main_facing");
+            liveBoolean(fields,tile,"isAllowedToWork","work_allowed");liveBoolean(fields,meta,"doesAutoOutput","auto_output_items");liveBoolean(fields,meta,"doesAutoOutputFluids","auto_output_fluids");
+            fields.add(SemanticValue.property("block_entity",SemanticValue.bool(true)));fields.add(SemanticValue.property(ForgeSourceInput.COMPLETE,SemanticValue.bool(true)));return SemanticValue.properties(fields.toArray(new SemanticValue.Property[0]));
+        }catch(ReflectiveOperationException error){throw new IOException("读取GT配置失败",error);}
+    }
+    private static void liveDirection(ArrayList<SemanticValue.Property> fields,Object source,String method,String key)throws ReflectiveOperationException{
+        Object value;try{value=source.getClass().getMethod(method).invoke(source);}catch(NoSuchMethodException missing){return;}int direction=value instanceof Number?((Number)value).intValue():value instanceof Enum?((Enum<?>)value).ordinal():-1;if(direction>=0&&direction<DIRECTIONS.length)fields.add(SemanticValue.property(key,SemanticValue.text(DIRECTIONS[direction])));
+    }
+    private static void liveBoolean(ArrayList<SemanticValue.Property> fields,Object source,String method,String key)throws ReflectiveOperationException{try{Object value=source.getClass().getMethod(method).invoke(source);if(value instanceof Boolean)fields.add(SemanticValue.property(key,SemanticValue.bool((Boolean)value)));}catch(NoSuchMethodException missing){/* 版本未公开该字段时交给宿主能力缺口，保持已观察事实。 */}}
+
     private static boolean inherits(Class<?> type, String name) {
         for (Class<?> current = type; current != null; current = current.getSuperclass())
             if (current.getName().equals(name)) return true;

@@ -14,7 +14,7 @@ public final class MaterialPreparation {
             switch(this){
                 case MISSING:return item.missing>0;
                 case AVAILABLE:return item.missing>0&&item.available>0;
-                case READY:return item.missing==0;
+                case READY:return item.complete&&item.missing==0;
                 default:return true;
             }
         }
@@ -23,10 +23,12 @@ public final class MaterialPreparation {
         public final MaterialDemand.Row material;
         public final String key;
         public final long stored,available,missing;
-        public Item(MaterialDemand.Row material,String key,long stored,long available){
+        public final boolean complete;
+        public Item(MaterialDemand.Row material,String key,long stored,long available){this(material,key,stored,available,true);}
+        public Item(MaterialDemand.Row material,String key,long stored,long available,boolean complete){
             if(stored<0||available<0)throw new IllegalArgumentException("备料数量无效");
             this.material=Objects.requireNonNull(material);this.key=Objects.requireNonNull(key);
-            this.stored=stored;this.available=available;missing=material.count>stored?material.count-stored:0;
+            this.stored=stored;this.available=available;this.complete=complete;missing=material.count>stored?material.count-stored:0;
         }
         public long loadable(){return Math.min(missing,available);}
     }
@@ -34,12 +36,19 @@ public final class MaterialPreparation {
     public static final class Page {
         public final List<Item> rows;
         public final long containerRevision,unresolved;
-        public final boolean locked;
+        public final boolean locked,complete;
+        public final long revision,processedCells,totalCells,processedExtras,totalExtras,processedMergeRows;
         public final String nextCursor;
         public Page(List<Item> rows,long containerRevision,long unresolved,boolean locked,String nextCursor){
-            if(rows.size()>MaterialDemand.MAX_ROWS||containerRevision<0||unresolved<0)throw new IllegalArgumentException("备料页无效");
+            this(rows,containerRevision,unresolved,locked,nextCursor,true,0,0,0,0,0,0);
+        }
+        public Page(List<Item> rows,long containerRevision,long unresolved,boolean locked,String nextCursor,boolean complete,long revision,
+                long processedCells,long totalCells,long processedExtras,long totalExtras,long processedMergeRows){
+            if(rows.size()>MaterialDemand.MAX_ROWS||containerRevision<0||unresolved<0||revision<0||processedCells<0||processedCells>totalCells
+                    ||processedExtras<0||processedExtras>totalExtras||processedMergeRows<0||!complete&&nextCursor!=null)throw new IllegalArgumentException("备料页无效");
             this.rows=Collections.unmodifiableList(new ArrayList<>(rows));this.containerRevision=containerRevision;
-            this.unresolved=unresolved;this.locked=locked;this.nextCursor=nextCursor;
+            this.unresolved=unresolved;this.locked=locked||!complete;this.nextCursor=nextCursor;this.complete=complete;this.revision=revision;
+            this.processedCells=processedCells;this.totalCells=totalCells;this.processedExtras=processedExtras;this.totalExtras=totalExtras;this.processedMergeRows=processedMergeRows;
         }
     }
 }

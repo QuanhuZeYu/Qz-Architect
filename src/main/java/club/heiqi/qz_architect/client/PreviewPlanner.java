@@ -15,15 +15,43 @@ import club.heiqi.qz_architect.client.appearance.AppearanceSnapshots;
 
 /** 单后台线程管理有界本体缓存；实例变换与绘制条件由预览会话持有。 */
 public final class PreviewPlanner {
+    private final PreviewStructures structures=new PreviewStructures();
+    Read begin(SharedContentAccess.Lease lease,PreviewPart.Key key,java.util.function.BooleanSupplier active){return new Read(lease,key,active);}
+    final class Read implements AutoCloseable {
+        private final SharedContentAccess.Lease lease;private final PreviewPart.Key key;private final java.util.function.BooleanSupplier active;
+        private final club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent host=club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.snapshot();
+        private PreviewComposites composites;private PreviewStructures.Read relations;
+        Read(SharedContentAccess.Lease lease,PreviewPart.Key key,java.util.function.BooleanSupplier active){this.lease=lease;this.key=key;this.active=active;}
+        boolean advance(long deadline)throws IOException {
+            if(!active.getAsBoolean()||!lease.valid())throw new java.util.concurrent.CancellationException();
+            if(relations==null){
+                CacheKey ck=new CacheKey(lease.cacheVersion(),key,Math.addExact(AppearanceSnapshots.revision(),host.semantics().revision()));
+                PreviewPart source=cache.get(ck);
+                if(source==null){
+                    if(composites==null)composites=new PreviewComposites(lease,key,host.semantics(),active);
+                    if(!composites.advance(deadline)||System.nanoTime()>=deadline)return false;
+                    source=prepare(lease,key,active,host,composites);composites.close();composites=null;
+                }
+                relations=structures.begin(lease,source,active);
+            }
+            return relations.advance(deadline);
+        }
+        PreviewPart result(){return relations.result();}
+        @Override public void close(){if(composites!=null){composites.close();composites=null;}}
+    }
     // 主体缓存以租约版本、分区键和外观注册版本为键，最多保留两个分区。
     private final Map<CacheKey,PreviewPart> cache=new LinkedHashMap<CacheKey,PreviewPart>(128,.75f,true) {
         @Override protected boolean removeEldestEntry(Map.Entry<CacheKey,PreviewPart> e) {return size()>2;}
     };
     public PreviewPart prepare(SharedContentAccess.Lease lease,PreviewPart.Key key) throws IOException {
-        CacheKey ck=new CacheKey(lease.cacheVersion(),key,AppearanceSnapshots.revision());
+        try(Read read=begin(lease,key,()->true)){while(!read.advance(Long.MAX_VALUE)){}return read.result();}
+    }
+    private PreviewPart prepare(SharedContentAccess.Lease lease,PreviewPart.Key key,java.util.function.BooleanSupplier active,
+        club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent host,PreviewComposites composites) throws IOException {
+        club.heiqi.qz_architect.core.content.ContentSemantics content=host.semantics();
+        CacheKey ck=new CacheKey(lease.cacheVersion(),key,Math.addExact(AppearanceSnapshots.revision(),content.revision()));
         PreviewPart found=cache.get(ck); if(found!=null && lease.valid()) return found;
         ContentRegistry<AppearanceSnapshots.Capability> snapshots=AppearanceSnapshots.snapshot();
-        club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent content=club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.snapshot();
         PreviewPart result=lease.read(reader->{
             long x=key.x*PreviewPart.EDGE,y=key.y*PreviewPart.EDGE,z=key.z*PreviewPart.EDGE;
             long ex=x+Math.min(PreviewPart.EDGE,reader.sizeX()-x)-1;
@@ -34,20 +62,25 @@ public final class PreviewPlanner {
             Map<PreviewPart.Key,String> appearanceProblems=new HashMap<>();
             Map<PreviewPart.Key,club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation> contentStates=new HashMap<>();
             // 第一层供跨分区面遮挡判断，第二层供这些邻格自身的模型解释读取邻居。
-            reader.readCells(Math.max(0,x-2),Math.max(0,y-2),Math.max(0,z-2),
-                Math.min(reader.sizeX()-1,ex+2),Math.min(reader.sizeY()-1,ey+2),Math.min(reader.sizeZ()-1,ez+2),(cx,cy,cz,record)->{
-                ContentRecord local=ContentRecord.COMPOSITE.equals(record.ref.partition)?resolve(reader,record,cx,cy,cz):record;
-                PreviewPart.Key position=new PreviewPart.Key(cx,cy,cz);
-                // 邻域与实际格位使用同一主体解释，跨局部的床、箱子和楼梯才能正确连接。
-                try{
+            composites.readCells((cx,cy,cz,record)->{
+                if(!active.getAsBoolean())throw new java.util.concurrent.CancellationException();
+                ContentRecord local=record;PreviewPart.Key position=new PreviewPart.Key(cx,cy,cz);
+                String capacity=composites.problem(position);
+                if(capacity!=null)appearanceProblems.put(position,capacity);
+                else{
+                    // 主体和 halo 共用已投影 leaf；不会为各格再次读取完整组合。
                     contentStates.put(position,club.heiqi.qz_architect.core.construction.ConstructionTargets.interpret(reader,cx,cy,cz,local,content,club.heiqi.qz_architect.core.space.SpatialTransform.identity(1,1,1)));
-                    SemanticValue visual=AppearanceSnapshots.snapshot(snapshots,reader,cx,cy,cz,local);
-                    if(visual!=null)appearanceData.put(position,visual);
-                }catch(IOException|RuntimeException error){
-                    // 来源外观解码失败时记录本格诊断，其余有效格继续准备。
-                    appearanceProblems.put(position,"来源外观数据无法解码");
-                    org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").warn(
-                        "预览来源外观解码失败 blueprint="+lease.identity()+" cell="+position+" contract="+local.contract,error);
+                    try{
+                        SemanticValue visual=AppearanceSnapshots.snapshot(snapshots,reader,cx,cy,cz,local,host,contentStates.get(position));
+                        if(visual!=null)appearanceData.put(position,visual);
+                    }catch(club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.HostEncodingGap error){
+                        // 正式内容的最终外观由目标输出裁决；来源姿态不可编码不阻止目标修正后呈现。
+                        if(!ContentRecord.ENTRY.equals(local.ref.partition)){
+                            appearanceProblems.put(position,"来源外观数据无法解码："+error.getMessage());
+                            org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").warn(
+                                "预览来源外观解码失败 blueprint="+lease.identity()+" cell="+position+" contract="+local.contract,error);
+                        }
+                    }
                 }
                 local=appearanceRecord(local);
                 halo.put(position,local);
@@ -55,7 +88,7 @@ public final class PreviewPlanner {
                     cells.add(new PreviewPart.Cell(cx,cy,cz,local));
                 }
             });
-            AppearanceNeighborhood.extend(snapshots,reader,halo,appearanceData,appearanceProblems,content,contentStates);
+            AppearanceNeighborhood.extend(snapshots,reader,halo,appearanceData,appearanceProblems,host,content,contentStates);
             List<PreviewPart.EntityMark> entities=new ArrayList<>();
             // 实体按小区域查询，每次查询使用独立数量和索引访问预算。
             boolean complete=true;
@@ -64,8 +97,8 @@ public final class PreviewPlanner {
                     for(long iz=z;iz<=ez;iz+=PreviewPart.ENTITY_EDGE)
                         complete &= reader.readEntitiesUntil(ix,iy,iz,Math.min(ex+1,ix+PreviewPart.ENTITY_EDGE),
                             Math.min(ey+1,iy+PreviewPart.ENTITY_EDGE),Math.min(ez+1,iz+PreviewPart.ENTITY_EDGE),
-                            PreviewPart.MAX_ENTITIES,4096,record->{entities.add(entity(record));return true;});
-            return new PreviewPart(key,cells,halo,entities,complete?null:"该局部实体外观达到数量或索引访问预算，部分实体尚未显示",appearanceData,appearanceProblems,content,contentStates);
+                            PreviewPart.MAX_ENTITIES,4096,record->{entities.add(entity(record,content));return true;});
+            return new PreviewPart(key,cells,halo,entities,complete?null:"该局部实体外观达到数量或索引访问预算，部分实体尚未显示",appearanceData,appearanceProblems,host,content,contentStates);
         });
         cache.put(ck,result);return result;
     }
@@ -80,24 +113,26 @@ public final class PreviewPlanner {
     /** 在单次 lease.read 内按精确坐标和类型解析已捕获的实际组成，缓存保存局部主体。
      * 组合引用结构由正式 reader 校验，选区边界以实际组成记录为准。 */
     static ContentRecord resolve(club.heiqi.qz_architect.core.storage.ContentReader reader,ContentRecord group,long x,long y,long z) throws IOException {
-        SemanticValue parts=group.value.propertyValues().get("parts");
-        if(parts==null||parts.type!=SemanticValue.Type.LIST||parts.list().size()>64)
-            throw new IOException("组合外观实际组成字段错误");
-        for(SemanticValue part:parts.list()) {
-            Map<String,SemanticValue> fields=part.propertyValues();
-            if(coordinate(fields.get("x"),x)&&coordinate(fields.get("y"),y)&&coordinate(fields.get("z"),z))
-                return reader.record(club.heiqi.qz_architect.core.content.RecordRefs.read(fields.get("content")));
+        ContentRecord[] found={null};
+        try(club.heiqi.qz_architect.core.content.ContentSemantics.Cursor cursor=club.heiqi.qz_architect.core.content.ContentSemantics.snapshot().components(reader,group,
+            component->component.x==x&&component.y==y&&component.z==z)){
+            boolean complete=false;
+            while(found[0]==null&&!complete){
+                complete=cursor.advance(System.nanoTime()+5_000_000L,256,PreviewComposites.MAX_BYTES,(component,record)->{
+                    if(!ContentRecord.COMPOSITE.equals(record.ref.partition)&&component.x==x&&component.y==y&&component.z==z){
+                        if(found[0]!=null)throw new IOException("组合声明重复预览格位");found[0]=record;
+                    }
+                });
+                if(cursor.minimumBytes()>PreviewComposites.MAX_BYTES)throw new IOException("组合外观超过当前临时工作集容量");
+            }
         }
-        throw new IOException("组合外观格位没有实际组成");
+        if(found[0]==null)throw new IOException("组合外观格位没有实际组成");
+        return found[0];
     }
-    private static boolean coordinate(SemanticValue value,long expected) {
-        return value!=null&&value.type==SemanticValue.Type.LONG&&value.bits()==expected;
-    }
-    private static PreviewPart.EntityMark entity(ContentRecord record) throws IOException {
+    private static PreviewPart.EntityMark entity(ContentRecord record,club.heiqi.qz_architect.core.content.ContentSemantics semantics) throws IOException {
         Map<String,SemanticValue> fields=record.value.propertyValues();
-        double x=Double.longBitsToDouble(fields.get("x").bits()),y=Double.longBitsToDouble(fields.get("y").bits()),z=Double.longBitsToDouble(fields.get("z").bits());
-        float yaw=Float.intBitsToFloat((int)fields.get("yaw").bits()),pitch=Float.intBitsToFloat((int)fields.get("pitch").bits());
-        if(!Float.isFinite(yaw)||!Float.isFinite(pitch))throw new IOException("实体外观朝向不是有限数值");
+        club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation content=semantics.interpret(record,club.heiqi.qz_architect.core.space.SpatialTransform.identity(1,1,1));
+        SemanticValue pose=club.heiqi.qz_architect.core.content.SemanticFields.get(content.state,"pose");
         boolean dropped="minecraft:item".equals(record.contract);String item=null;
         SemanticValue data=fields.get("data");
         if(dropped&&data!=null&&data.type==SemanticValue.Type.PROPERTIES){
@@ -107,9 +142,9 @@ public final class PreviewPlanner {
                 if(identity!=null&&identity.type==SemanticValue.Type.TEXT&&identity.text().length()<=256)item=identity.text();
             }
         }
-        return new PreviewPart.EntityMark(record.ref.id,x,y,z,yaw,pitch,dropped,item);
+        return new PreviewPart.EntityMark(record.ref.id,pose,dropped,item,content.problem);
     }
-    public void clear() {cache.clear();}
+    public void clear() {cache.clear();structures.clear();}
     private static final class CacheKey {
         final Object version;final PreviewPart.Key key;final long appearanceRevision;
         CacheKey(Object version,PreviewPart.Key key,long appearanceRevision){this.version=version;this.key=key;this.appearanceRevision=appearanceRevision;}

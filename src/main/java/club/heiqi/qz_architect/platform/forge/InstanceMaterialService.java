@@ -17,19 +17,20 @@ import club.heiqi.qz_architect.platform.forge.instance.ForgeStoredItems;
 
 /** 服务器宿主线程负责材料转移；玩家槽位与实例容器在同一机会更新，版本与精确键校验过期意图。 */
 final class InstanceMaterialService {
+    private static final String CURSOR_PREFIX="k1:";
+    private static final int ITEM_KEY_LENGTH=64;
     private final InstanceMaterialData data;
     InstanceMaterialService(InstanceMaterialData data){this.data=data;}
     Materials.Page page(InstanceFacts facts,EntityPlayerMP player,String cursor,boolean locked)throws IOException {
-        MaterialContainer container=data.container(facts.id);int offset=0;
+        MaterialContainer container=data.container(facts.id);String after=null;
         if(cursor!=null&&!cursor.isEmpty()){
-            String[] parts=cursor.split(":",-1);
-            // 分页位置可跨库存版本保留；转移时由 current 核验版本，并校验精确物品键。
-            try{if(parts.length!=2||Long.parseLong(parts[0])<0)throw new IllegalArgumentException("实例库存游标无效");offset=Integer.parseInt(parts[1]);}
-            catch(NumberFormatException error){throw new IllegalArgumentException("实例库存游标无效",error);}
-            if(offset<0)throw new IllegalArgumentException("实例库存游标无效");
+            if(!cursor.startsWith(CURSOR_PREFIX)||cursor.length()!=CURSOR_PREFIX.length()+ITEM_KEY_LENGTH)
+                throw new IllegalArgumentException("实例库存游标已失效，请返回首页");
+            after=cursor.substring(CURSOR_PREFIX.length());
+            for(int i=0;i<after.length();i++){char c=after.charAt(i);if(!(c>='0'&&c<='9'||c>='a'&&c<='f'))throw new IllegalArgumentException("实例库存游标无效");}
         }
         // 背包是完整槽位快照；库存同时受行数与整页资料额度约束，避免一次回执复制无限工作集。
-        long bytes=Materials.pageBytes(Long.MAX_VALUE+":"+Integer.MAX_VALUE);
+        long bytes=Materials.pageBytes(CURSOR_PREFIX+"0000000000000000000000000000000000000000000000000000000000000000");
         List<Materials.Source> sources=new ArrayList<>();
         for(int slot=0;slot<player.inventory.mainInventory.length;slot++){
             ItemStack stack=player.inventory.mainInventory[slot];MaterialContainer.Key key=ForgeStoredItems.key(stack);
@@ -39,18 +40,17 @@ final class InstanceMaterialService {
             if(bytes>Materials.MAX_PAGE_BYTES)throw new IOException("背包完整物品资料超过材料快照工作集额度");
             sources.add(source);
         }
-        List<Materials.Row> rows=new ArrayList<>();int visited=0;boolean more=false;
-        for(MaterialContainer.Entry entry:container.entries()){
-            if(visited++<offset)continue;
+        List<Materials.Row> rows=new ArrayList<>();String last=after;boolean more=false;
+        for(MaterialContainer.Entry entry:container.entriesAfter(after)){
             if(rows.size()==Materials.MAX_ROWS){more=true;break;}
             Materials.Row row=new Materials.Row(entry.item.key,entry.item.identity,entry.item.damage,entry.item.tag(),0,entry.count);
             if(bytes+row.memoryBytes()>Materials.MAX_PAGE_BYTES){
                 if(rows.isEmpty())throw new IOException("背包快照与首项库存完整资料合计超过材料页工作集额度");
                 more=true;break;
             }
-            bytes+=row.memoryBytes();rows.add(row);
+            bytes+=row.memoryBytes();rows.add(row);last=entry.item.key;
         }
-        String next=more?container.revision()+":"+(offset+rows.size()):"";
+        String next=more?CURSOR_PREFIX+last:"";
         return new Materials.Page(facts.id,container.revision(),facts.revision,more,!container.empty(),locked,next,rows,sources);
     }
     long revision(InstanceFacts facts){return data.container(facts.id).revision();}

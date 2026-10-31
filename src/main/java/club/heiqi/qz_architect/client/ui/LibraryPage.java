@@ -193,8 +193,8 @@ final class LibraryPage {
             ui.text(body,()->model.instance()==null?"":size(model.instance()),true);
             ui.text(body,()->model.instance()==null || model.instance().contentProblem==null?"":model.instance().contentProblem,true);
             ui.text(body,this::previewProblem,true).bind(NodeBinding.value(()->!previewProblem().isEmpty(),SceneNode::visible));
-            button(body,"retry_preview",PanelStyle.ActionStyle.STANDARD,()->model.instance()!=null,()->client.retryPreview(model.instance().id))
-                .bind(NodeBinding.value(()->!previewProblem().isEmpty(),SceneNode::visible));
+            button(body,"retry_preview",PanelStyle.ActionStyle.STANDARD,()->model.instance()!=null&&client.previewFailed(model.instance().id),()->client.retryPreview(model.instance().id))
+                .bind(NodeBinding.value(()->model.instance()!=null&&client.previewFailed(model.instance().id),SceneNode::visible));
             ui.text(body,()->model.instance()!=null&&!model.currentDimension()?ToolText.trackedText("instance_other_dimension",model.instance().dimension):"",true);
             SceneNode management=ui.section(body,"interaction_remove_title","interaction_remove_hint");
             management.bind(NodeBinding.value(()->model.instance()!=null,SceneNode::visible));

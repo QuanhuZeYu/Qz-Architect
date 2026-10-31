@@ -2,6 +2,7 @@ package club.heiqi.qz_architect.storage.binary;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.DataOutputStream;
 import java.io.RandomAccessFile;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -31,7 +32,7 @@ final class SpillGroupLookup implements Closeable {
     RecordRef find(String contract, String key) throws IOException {
         heads.seek(bucket(contract, key)); long link = heads.readLong();
         while (link != 0) {
-            groups.seek(link - 1); long next = groups.readLong(); groups.readLong(); groups.readInt(); groups.readInt(); long id = groups.readLong();
+            groups.seek(link - 1); long next = groups.readLong(); groups.readLong(); groups.readInt(); groups.readInt(); long id = groups.readLong();groups.readLong();
             String c = ValueCodec.readText(groups), k = ValueCodec.readText(groups);
             if (contract.equals(c) && key.equals(k)) return new RecordRef(ContentRecord.COMPOSITE, id);
             link = next;
@@ -39,10 +40,10 @@ final class SpillGroupLookup implements Closeable {
         return null;
     }
     void begin(String contract, String key, RecordRef ref, int maxParts) throws IOException {
-        if (maxParts <= 0 || maxParts > 64) throw new IllegalArgumentException("组合必须声明有界实际组成数量");
+        if(maxParts<=0)throw new IllegalArgumentException("组合必须声明正数实际组成上限");
         long bucket = bucket(contract, key); heads.seek(bucket); long previous = heads.readLong(); long offset = groups.length();
         groups.seek(offset); groups.writeLong(previous); groups.writeLong(0); groups.writeInt(0); groups.writeInt(maxParts);
-        groups.writeLong(ref.id); ValueCodec.writeText(groups, contract); ValueCodec.writeText(groups, key);
+        groups.writeLong(ref.id);groups.writeLong(compositeHeaderBytes(ref,contract)); ValueCodec.writeText(groups, contract); ValueCodec.writeText(groups, key);
         heads.seek(bucket); heads.writeLong(offset + 1);
         ids.seek(Math.multiplyExact(ref.id, 8L)); ids.writeLong(offset + 1);
     }
@@ -52,25 +53,56 @@ final class SpillGroupLookup implements Closeable {
         ids.seek(idOffset); long link = ids.readLong(); if (link == 0) throw new IOException("组合引用不存在");
         groups.seek(link - 1 + 8); long previous = groups.readLong(); int count = groups.readInt(), maximum = groups.readInt();
         if (count >= maximum) throw new IOException("实际组成超过专用适配声明数量");
-        long offset = parts.length(); parts.seek(offset); parts.writeLong(previous); ValueCodec.write(parts, value);
-        groups.seek(link - 1 + 8); groups.writeLong(offset + 1); groups.writeInt(count + 1);
+        groups.readLong();long encoded=groups.readLong();
+        LimitedSize size=new LimitedSize(ValueCodec.MAX_BYTES-encoded);ValueCodec.write(new DataOutputStream(size),value);
+        long offset=parts.length();parts.seek(offset);parts.writeLong(previous);ValueCodec.write(parts,value);
+        groups.seek(link-1+8);groups.writeLong(offset+1);groups.writeInt(count+1);
+        groups.seek(link-1+32);groups.writeLong(Math.addExact(encoded,size.size));
     }
+    private static long compositeHeaderBytes(RecordRef ref,String contract)throws IOException{
+        LimitedSize size=new LimitedSize(ValueCodec.MAX_BYTES);DataOutputStream data=new DataOutputStream(size);
+        BodyWriter.writeRef(data,ref);ValueCodec.writeText(data,contract);
+        ValueCodec.write(data,SemanticValue.properties(SemanticValue.property("parts",SemanticValue.list(Collections.emptyList()))));return size.size;
+    }
+    private static final class LimitedSize extends java.io.OutputStream {
+        private final long limit;private long size;
+        LimitedSize(long limit)throws IOException{if(limit<0)throw new IOException("组合正文超过单记录字节上限");this.limit=limit;}
+        private void add(int count)throws IOException{if(count>limit-size)throw new IOException("组合正文超过单记录字节上限");size+=count;}
+        @Override public void write(int value)throws IOException{add(1);}
+        @Override public void write(byte[] bytes,int offset,int count)throws IOException{add(count);}
+    }
+
     interface Consumer { void accept(ContentRecord record) throws IOException; }
-    void finish(Consumer receiver) throws IOException {
-        long cursor = 0;
-        while (cursor < groups.length()) {
-            groups.seek(cursor); groups.readLong(); long part = groups.readLong(); int count = groups.readInt(); groups.readInt(); long id = groups.readLong();
-            String contract = ValueCodec.readText(groups); ValueCodec.readText(groups); cursor = groups.getFilePointer();
-            ArrayList<SemanticValue> values = new ArrayList<>();
-            while (part != 0) { parts.seek(part - 1); part = parts.readLong(); values.add(ValueCodec.read(parts)); }
-            if (count == 0 || values.size() != count) throw new IOException("组合实际组成未齐备");
-            Collections.reverse(values);
-            receiver.accept(new ContentRecord(new RecordRef(ContentRecord.COMPOSITE, id), contract,
-                SemanticValue.properties(SemanticValue.property("parts", SemanticValue.list(values)))));
+    private long finishCursor,finishedGroups,finishingNext,finishingId,finishingPart;
+    private int finishingCount;
+    private String finishingContract;
+    private ArrayList<SemanticValue> finishingValues;
+    long finishedGroups(){return finishedGroups;}
+    boolean finish(Consumer receiver,long deadline,java.util.function.BooleanSupplier active)throws IOException{
+        boolean attempted=false;
+        while(finishCursor<groups.length()){
+            if(!active.getAsBoolean()||Thread.currentThread().isInterrupted()||(attempted&&System.nanoTime()>=deadline))return false;
+            attempted=true;
+            if(finishingValues==null){
+                groups.seek(finishCursor);groups.readLong();finishingPart=groups.readLong();finishingCount=groups.readInt();groups.readInt();finishingId=groups.readLong();
+                long encoded=groups.readLong();if(encoded>ValueCodec.MAX_BYTES)throw new IOException("组合正文超过单记录字节上限");
+                finishingContract=ValueCodec.readText(groups);ValueCodec.readText(groups);finishingNext=groups.getFilePointer();finishingValues=new ArrayList<>();
+            }
+            if(finishingPart!=0){
+                parts.seek(finishingPart-1);finishingPart=parts.readLong();finishingValues.add(ValueCodec.read(parts));
+                if(finishingValues.size()>finishingCount)throw new IOException("组合成员链数量错误");
+                continue;
+            }
+            if(finishingCount==0||finishingValues.size()!=finishingCount)throw new IOException("组合实际组成未齐备");
+            Collections.reverse(finishingValues);
+            receiver.accept(new ContentRecord(new RecordRef(ContentRecord.COMPOSITE,finishingId),finishingContract,
+                SemanticValue.properties(SemanticValue.property("parts",SemanticValue.list(finishingValues)))));
+            finishingValues=null;finishingContract=null;finishCursor=finishingNext;finishedGroups++;
         }
+        return true;
     }
     @Override public void close() throws IOException {
-        IOException failure = null;
+        finishingValues=null;finishingContract=null;IOException failure = null;
         for (RandomAccessFile file : new RandomAccessFile[] { heads, groups, ids, parts }) try { file.close(); }
         catch (IOException e) { if (failure == null) failure=e; else failure.addSuppressed(e); }
         if (failure != null) throw failure;

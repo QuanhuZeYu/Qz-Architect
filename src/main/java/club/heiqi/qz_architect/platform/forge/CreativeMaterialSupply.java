@@ -27,6 +27,7 @@ final class CreativeMaterialSupply implements JobScheduler.Job {
     private final long maximum, resolverRevision, contentRevision;
     private final Consumer<Outcome<Materials.Result>> reply;
     private MaterialDemandService.PreparedPage page;
+    private MaterialDemandService.Subscription reading;
     private String cursor,problem="";
     private long revision,moved,requested,unresolved;
     private int index;
@@ -78,12 +79,16 @@ final class CreativeMaterialSupply implements JobScheduler.Job {
     }
     private void read(){
         waiting=true;
-        demands.preparation(card,fixed.content,"",cursor,outcome->{
-            waiting=false;
-            if(outcome.success()){page=outcome.value;index=0;unresolved=page.demand.unresolved;}
-            else problem=outcome.error;
+        MaterialDemandService.Subscription subscription=demands.preparationExact(card,fixed.content,"",cursor,outcome->{
+            if(finished)return;
+            waiting=false;reading=null;
+            if(outcome.success()){
+                if(!outcome.value.demand.complete)throw new IllegalStateException("创造补料收到未完成材料需求");
+                page=outcome.value;index=0;unresolved=page.demand.unresolved;
+            }else problem=outcome.error;
             scheduler.wake(this);
         });
+        if(finished||!waiting)subscription.close();else reading=subscription;
     }
     private void create(MaterialContainer container,MaterialDemand.Row row,String key)throws IOException {
         MaterialContainer.Entry stored=container.entry(key);
@@ -98,6 +103,7 @@ final class CreativeMaterialSupply implements JobScheduler.Job {
     }
     private JobStep finish(String failure){
         finished=true;page=null;
+        if(reading!=null){reading.close();reading=null;}
         if(!failure.isEmpty()&&moved==0){reply.accept(Outcome.failed(failure));return JobStep.DONE;}
         reply.accept(Outcome.ok(new Materials.Result(fixed.id,failure.isEmpty()&&!unavailable&&unresolved==0?Materials.Code.OK:Materials.Code.PARTIAL,
             moved,requested,data.container(fixed.id).revision(),unresolved,unavailable,failure)));

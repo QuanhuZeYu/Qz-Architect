@@ -29,7 +29,9 @@ final class CreativeRestoreService {
     private final JobScheduler scheduler;
     private final SnapshotBudget budget;
     private final Map<UUID, CreativeRestoreJob> jobs = new LinkedHashMap<>();
-    private UUID active;
+    private UUID active;private boolean closing;
+    private final List<CreativeRestoreJob> closingJobs=new ArrayList<>();
+    private java.util.concurrent.CompletableFuture<Void> closedCompletion;
     private final Set<UUID> dirty=new LinkedHashSet<>();
 
     CreativeRestoreService(MinecraftServer server, SingleplayerSession session, Supplier<EntityPlayerMP> owner,
@@ -54,6 +56,7 @@ final class CreativeRestoreService {
         if(!facts.contentAvailable())throw new IllegalArgumentException("实例蓝图不可用："+facts.contentProblem);
         CreativeRestoreJob job=ForgeCreativeRestoreFactory.start(facts,server.worldServerForDimension(facts.dimension),library,
             worker,scheduler,budget,changed->{
+                if(closing)return;
                 dirty.add(changed.instance);
                 if(changed.settled())reportResult(facts.id,changed);
             });
@@ -74,8 +77,7 @@ final class CreativeRestoreService {
             try { player=owner.get(); }
             catch(IllegalArgumentException absent) { jobs.get(active).stop(); if(!dirty.isEmpty())publish(); return; }
             // 权限、模式或维度变化时停止作业，已完成部分保留在现场。
-            InstanceFacts facts=null;
-            for(InstanceFacts candidate:session.instances())if(candidate.id.equals(active)){facts=candidate;break;}
+            InstanceFacts facts=session.instances().find(active);
             if(facts==null || !player.capabilities.isCreativeMode || player.dimension!=facts.dimension
                 || !facts.owner.equals(player.getUniqueID()))jobs.get(active).stop();
         }
@@ -91,16 +93,31 @@ final class CreativeRestoreService {
             +" completed="+job.completed()+" total="+job.total()+" errors="+job.status().statistics.errors);
         if(job.failure()!=null)ServerRuntime.LOG.error("创造复原失败 instance="+instance,job.failure());
     }
-    java.util.concurrent.CompletableFuture<Void> close() {
-        List<java.util.concurrent.CompletableFuture<Void>> closing=new ArrayList<>();
+    java.util.concurrent.CompletableFuture<Void> close(){return close(false);}
+    java.util.concurrent.CompletableFuture<Void> shutdown(){return close(true);}
+    boolean closeHost(long deadline){
+        java.util.Iterator<CreativeRestoreJob> iterator=closingJobs.iterator();
+        while(iterator.hasNext()){
+            CreativeRestoreJob job=iterator.next();if(!job.closeHost(deadline))return false;iterator.remove();
+            if(System.nanoTime()>=deadline)return closingJobs.isEmpty();
+        }
+        return true;
+    }
+    private java.util.concurrent.CompletableFuture<Void> close(boolean finalShutdown){
+        if(closing){
+            if(finalShutdown){for(CreativeRestoreJob job:closingJobs)job.shutdown();closingJobs.clear();}
+            return closedCompletion;
+        }
+        closing=true;List<java.util.concurrent.CompletableFuture<Void>> futures=new ArrayList<>();
         for(Map.Entry<UUID,CreativeRestoreJob> entry:jobs.entrySet()){
             CreativeRestoreJob job=entry.getValue();boolean unfinished=!job.settled();
-            java.util.concurrent.CompletableFuture<Void> ended=job.close();
-            // 退出排尾只记录身份和终态堆栈，不再发布会话或触碰已关闭世界。
+            java.util.concurrent.CompletableFuture<Void> ended=finalShutdown?job.shutdown():job.close();
+            if(!finalShutdown)closingJobs.add(job);
             if(unfinished){UUID id=entry.getKey();ended.whenComplete((value,error)->reportResult(id,job));}
-            closing.add(ended);
+            futures.add(ended);
         }
         jobs.clear();dirty.clear();active=null;
-        return java.util.concurrent.CompletableFuture.allOf(closing.toArray(new java.util.concurrent.CompletableFuture<?>[0]));
+        closedCompletion=java.util.concurrent.CompletableFuture.allOf(futures.toArray(new java.util.concurrent.CompletableFuture<?>[0]));
+        return closedCompletion;
     }
 }

@@ -17,5 +17,9 @@ public interface ContentWriteSession extends Closeable {
     void appendPage(long x, long y, long z, RecordRef[] cells) throws IOException;
     boolean acceptEntity(java.util.UUID source) throws IOException;
     void appendEntity(double x, double y, double z, ContentRecord record) throws IOException;
-    Path finish() throws IOException;
+    /** 返回 null 表示已到响应边界；下次由同一后台继续。取消只停在完整记录/复制块边界。 */
+    Path finish(long deadline,java.util.function.BooleanSupplier active) throws IOException;
+    default long finishRevision(){return 0;}
+    default String finishProgress(){return "";}
+    default Path finish()throws IOException{Path result;do{result=finish(Long.MAX_VALUE,()->true);if(Thread.currentThread().isInterrupted())throw new java.io.InterruptedIOException("本体封口已中断");}while(result==null);return result;}
 }

@@ -26,6 +26,23 @@ final class SessionWorker extends ThreadPoolExecutor {
         } catch (RuntimeException | Error failure) { slots.release(); throw failure; }
     }
 
+    /** 一个逻辑任务只占一个位置，续片排到队尾；关闭或异常由同一工作者释放用途。 */
+    synchronized void executeSlices(java.util.function.BooleanSupplier step,Runnable cleanup){
+        if(isShutdown()||!slots.tryAcquire())throw new RejectedExecutionException(busyMessage());
+        class Task implements Runnable {
+            @Override public void run(){
+                boolean continued=false;
+                try{if(!step.getAsBoolean())continued=continueSlice(this);}
+                finally{if(!continued)try{cleanup.run();}finally{slots.release();}}
+            }
+        }
+        try{super.execute(new Task());}catch(RuntimeException|Error error){slots.release();throw error;}
+    }
+    private synchronized boolean continueSlice(Runnable task){
+        if(isShutdown())return false;
+        super.execute(task);return true;
+    }
+
     String busyMessage() { return purpose + "任务队列已满或已关闭，请稍后重试"; }
 
     /** 关闭与普通任务接纳互斥；预留尾任务由本工作者在在途任务结束后释放缓存等资源。 */

@@ -20,10 +20,15 @@ import club.heiqi.qz_architect.core.space.SpatialTransform;
 
 /** 单人世界会话向客户端发布不可变快照，业务命令经队列交给服务器宿主。 */
 public final class SingleplayerSession {
+    /** 查询可跨多次增量回执；关闭由前端标记，再交所属宿主释放订阅。 */
+    public interface Query extends AutoCloseable {
+        Query NONE=()->{};
+        @Override void close();
+    }
     public interface Backend {
         void capture(int dimension, long[] first, long[] second, String name, Consumer<Outcome<UUID>> reply);
         void library(String query, UUID cursor, Consumer<Outcome<LibraryPage>> reply);
-        void materialDemand(UUID instance, String query, String cursor, Consumer<Outcome<MaterialDemand.Page>> reply);
+        Query materialDemand(UUID instance, String query, String cursor, Consumer<Outcome<MaterialDemand.Page>> reply);
         void renameBlueprint(BlueprintIdentity content, String name, Consumer<Outcome<BlueprintIdentity>> reply);
         void deleteBlueprint(BlueprintIdentity content, Consumer<Outcome<UUID>> reply);
         void configureConstruction(UUID instance, club.heiqi.qz_architect.core.construction.ConstructionConfig config, Consumer<Outcome<UUID>> reply);
@@ -32,7 +37,7 @@ public final class SingleplayerSession {
         void remove(UUID instance, Consumer<Outcome<UUID>> reply);
         void restore(UUID instance, Consumer<Outcome<UUID>> reply);
         void build(UUID instance, Consumer<Outcome<UUID>> reply);
-        void materialPreparation(UUID instance, String query, MaterialPreparation.Filter filter, String cursor, Consumer<Outcome<MaterialPreparation.Page>> reply);
+        Query materialPreparation(UUID instance, String query, MaterialPreparation.Filter filter, String cursor, Consumer<Outcome<MaterialPreparation.Page>> reply);
         void materials(UUID instance, String cursor, Consumer<Outcome<Materials.Page>> reply);
         void replenishMaterial(UUID instance, String key, long amount, long revision, Consumer<Outcome<Materials.Result>> reply);
         void withdrawMaterial(UUID instance, String key, long amount, long revision, Consumer<Outcome<Materials.Result>> reply);
@@ -71,58 +76,79 @@ public final class SingleplayerSession {
             this.completedCells=completedCells; this.totalCells=totalCells; this.capturedEntities=capturedEntities;this.progress=progress;
         }
     }
-    private volatile Map<UUID,ConstructionStatus> constructions=Collections.emptyMap();
+    // 每次进度只复制持久索引的改变路径；客户端观察新版本，旧版本保持不变。
+    private volatile club.heiqi.qz_architect.core.collection.PersistentMap<UUID,ConstructionStatus> constructions=club.heiqi.qz_architect.core.collection.PersistentMap.empty();
     public Map<UUID,ConstructionStatus> constructions(){return constructions;}
     /** 仅宿主发布单个作业变化；终态由下一轮替换，不按模式保留并行候选。 */
     public void publishConstruction(ConstructionStatus value){
         if(!active||value.equals(constructions.get(value.instance)))return;
-        Map<UUID,ConstructionStatus> next=new LinkedHashMap<>(constructions);
-        next.put(value.instance,value);constructions=Collections.unmodifiableMap(next);
+        constructions=constructions.with(value.instance,value);
     }
     public void removeConstruction(UUID instance,ConstructionStatus.Mode mode){
         ConstructionStatus value=constructions.get(instance);
         if(!active||value==null||value.mode!=mode)return;
-        Map<UUID,ConstructionStatus> next=new LinkedHashMap<>(constructions);
-        next.remove(instance);constructions=Collections.unmodifiableMap(next);
+        constructions=constructions.without(instance);
     }
     public boolean constructionBusy(UUID instance){
         ConstructionStatus value=constructions.get(instance);return value!=null&&value.busy();
     }
     private final Backend backend;
-    private final Consumer<Runnable> serverPost;
+    private final Consumer<Runnable> serverPost,releasePost;
     private final Path cards;
     private volatile boolean active=true, ready;
     private volatile String problem="";
-    private volatile List<InstanceFacts> instances=Collections.emptyList();
+    private volatile club.heiqi.qz_architect.core.instance.InstanceSnapshot instances=club.heiqi.qz_architect.core.instance.InstanceSnapshot.empty();
     private volatile List<CaptureStatus> captures=Collections.emptyList();
-    public SingleplayerSession(Path cards, Consumer<Runnable> serverPost, Backend backend) {
-        this.cards=cards; this.serverPost=serverPost; this.backend=backend;
+    public SingleplayerSession(Path cards, Consumer<Runnable> serverPost, Consumer<Runnable> releasePost, Backend backend) {
+        this.cards=cards; this.serverPost=serverPost; this.releasePost=releasePost; this.backend=backend;
     }
     public boolean active() { return active; }
     public boolean ready() { return active && ready; }
     public String problem() { return problem; }
     public void failed(String value) { problem=java.util.Objects.requireNonNull(value); ready=false; }
-    public List<InstanceFacts> instances() { return instances; }
+    public club.heiqi.qz_architect.core.instance.InstanceSnapshot instances() { return instances; }
     public List<CaptureStatus> captures() { return captures; }
     public Path cardFile(BlueprintIdentity identity) { return cards.resolve(identity.id+".png"); }
-    public void publishInstances(List<InstanceFacts> values) { if(active) instances=Collections.unmodifiableList(new ArrayList<>(values)); }
+    public void publishInstances(club.heiqi.qz_architect.core.instance.InstanceSnapshot values) { if(active) instances=java.util.Objects.requireNonNull(values); }
     public void publishCaptures(List<CaptureStatus> values) { if(active) captures=Collections.unmodifiableList(new ArrayList<>(values)); }
     public void ready(boolean value) { ready=value; }
-    public void close() { active=false; ready=false; instances=Collections.emptyList(); captures=Collections.emptyList(); constructions=Collections.emptyMap(); }
+    public void close() { active=false; ready=false; instances=club.heiqi.qz_architect.core.instance.InstanceSnapshot.empty(); captures=Collections.emptyList(); constructions=club.heiqi.qz_architect.core.collection.PersistentMap.empty(); }
     private <T> void submit(Consumer<Consumer<Outcome<T>>> action, Consumer<Outcome<T>> reply) {
         if(!ready()) throw new IllegalStateException("单人世界正在准备或已关闭");
-        serverPost.accept(()->{
+        try{serverPost.accept(()->{
             if(!ready()) return;
             try { action.accept(result->{ if(active) reply.accept(result); }); }
             catch(IllegalArgumentException error) { if(active) reply.accept(Outcome.failed(error.getMessage())); }
-        });
+        });}catch(java.util.concurrent.RejectedExecutionException busy){if(active)reply.accept(Outcome.failed(busy.getMessage()));}
+    }
+    private final class PendingQuery implements Query {
+        private final java.util.concurrent.atomic.AtomicBoolean cancelled=new java.util.concurrent.atomic.AtomicBoolean();
+        private final java.util.concurrent.atomic.AtomicReference<Query> handle=new java.util.concurrent.atomic.AtomicReference<>();
+        void attach(Query value){
+            handle.set(java.util.Objects.requireNonNull(value));
+            if(cancelled.get()){Query closing=handle.getAndSet(null);if(closing!=null)closing.close();}
+        }
+        @Override public void close(){
+            if(!cancelled.compareAndSet(false,true))return;
+            Query closing=handle.getAndSet(null);if(closing!=null)releasePost.accept(closing::close);
+        }
+    }
+    private <T> Query query(java.util.function.Function<Consumer<Outcome<T>>,Query> action,Consumer<Outcome<T>> reply){
+        if(!ready())throw new IllegalStateException("单人世界正在准备或已关闭");
+        PendingQuery request=new PendingQuery();
+        try{serverPost.accept(()->{
+            if(request.cancelled.get()||!ready())return;
+            try{request.attach(action.apply(result->{if(active&&!request.cancelled.get())reply.accept(result);}));}
+            catch(IllegalArgumentException error){if(active&&!request.cancelled.get())reply.accept(Outcome.failed(error.getMessage()));}
+        });}catch(java.util.concurrent.RejectedExecutionException busy){request.close();if(active)reply.accept(Outcome.failed(busy.getMessage()));}
+        return request;
     }
     public void capture(int dimension, long[] first, long[] second, String name, Consumer<Outcome<UUID>> reply) {
         long[] a=first.clone(), b=second.clone(); submit(done->backend.capture(dimension,a,b,name,done),reply);
     }
     public void library(String query, UUID cursor, Consumer<Outcome<LibraryPage>> reply) { submit(done->backend.library(query,cursor,done),reply); }
-    public void materialDemand(UUID instance, String query, String cursor, Consumer<Outcome<MaterialDemand.Page>> reply) {
-        submit(done->backend.materialDemand(instance,query,cursor,done),reply);
+    public Query materialDemand(UUID instance, String query, String cursor, Consumer<Outcome<MaterialDemand.Page>> reply) {
+        return query(done->backend.materialDemand(instance,query,cursor,done),reply);
     }
     public void place(BlueprintIdentity content, int dimension, long[] target, double[] look, Consumer<Outcome<InstanceFacts>> reply) {
         long[] point=target.clone(); double[] direction=look.clone(); submit(done->backend.place(content,dimension,point,direction,done),reply);
@@ -138,7 +164,7 @@ public final class SingleplayerSession {
     public void remove(UUID instance, Consumer<Outcome<UUID>> reply) { submit(done->backend.remove(instance,done),reply); }
     public void restore(UUID instance, Consumer<Outcome<UUID>> reply) { submit(done->backend.restore(instance,done),reply); }
     public void build(UUID instance, Consumer<Outcome<UUID>> reply) { submit(done->backend.build(instance,done),reply); }
-    public void materialPreparation(UUID instance,String query,MaterialPreparation.Filter filter,String cursor,Consumer<Outcome<MaterialPreparation.Page>> reply) { submit(done->backend.materialPreparation(instance,query,filter,cursor,done),reply); }
+    public Query materialPreparation(UUID instance,String query,MaterialPreparation.Filter filter,String cursor,Consumer<Outcome<MaterialPreparation.Page>> reply) { return query(done->backend.materialPreparation(instance,query,filter,cursor,done),reply); }
     public void replenishMaterial(UUID instance,String key,long amount,long revision,Consumer<Outcome<Materials.Result>> reply) { submit(done->backend.replenishMaterial(instance,key,amount,revision,done),reply); }
     public void withdrawMaterial(UUID instance,String key,long amount,long revision,Consumer<Outcome<Materials.Result>> reply) { submit(done->backend.withdrawMaterial(instance,key,amount,revision,done),reply); }
     public void materials(UUID instance,String cursor,Consumer<Outcome<Materials.Page>> reply) { submit(done->backend.materials(instance,cursor,done),reply); }

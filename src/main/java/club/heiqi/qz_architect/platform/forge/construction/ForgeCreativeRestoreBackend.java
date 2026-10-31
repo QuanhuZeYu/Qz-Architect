@@ -13,8 +13,6 @@ import java.util.List;
 import java.util.Objects;
 import net.minecraft.block.Block;
 import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.nbt.NBTTagDouble;
-import net.minecraft.nbt.NBTTagFloat;
 import net.minecraft.nbt.NBTTagList;
 import club.heiqi.qz_architect.core.construction.CreativeRestoreJob;
 import club.heiqi.qz_architect.core.construction.ConstructionStatus.Stage;
@@ -22,13 +20,14 @@ import club.heiqi.qz_architect.core.construction.ConstructionStatus.Diagnostic;
 import club.heiqi.qz_architect.core.construction.ConstructionUnits;
 import club.heiqi.qz_architect.core.construction.ConstructionSliceSpool;
 import club.heiqi.qz_architect.core.content.ContentRecord;
-import club.heiqi.qz_architect.core.content.ContentRegistry;
+import club.heiqi.qz_architect.core.content.RecordRef;
+import club.heiqi.qz_architect.core.content.ContentSemantics;
+import club.heiqi.qz_architect.core.content.ContentComponent;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.library.BlueprintLibrary;
 import club.heiqi.qz_architect.platform.forge.ServerRuntime;
 import club.heiqi.qz_architect.platform.forge.content.NbtSnapshot;
-import club.heiqi.qz_architect.platform.forge.content.VanillaHangingEntityTransform;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.storage.binary.ValueCodec;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
@@ -43,14 +42,11 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private final ForgeCreativeRestoreWorld world;
     private final ConstructionUnits units;
     private final ForgeSemanticRestore semantics=new ForgeSemanticRestore();
-    private final ContentRegistry<VanillaHangingEntityTransform.Capability> entityTransforms=new ContentRegistry<>("creative-restore:entity-orientation");
     private ForgeConstructionAttachments attachments;
     private ForgeConstructionAttachments.Unit unit;
     private String attachmentDiagnostic="";
     private final List<Work> prepared=new ArrayList<>();
     private long preparedBytes;
-    private Work deferredWork,queuedWork;
-    private long queuedCharge;
     private final ForgeMetadataStorage metadataStorage=new ForgeMetadataStorage();
     private final int height;
     private final ConstructionSliceSpool[] spools=new ConstructionSliceSpool[6];
@@ -68,13 +64,12 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private long entityOrdinal,lightX,lightZ,minLightX,minLightZ,maxLightX,maxLightZ;
     private long[] deferred;
     private CellRead reading;
+    private UnitProjection projection;
     // prepared 由当前 preparing 槽持有；发布后 Work 转由对应批次的 Completion 持有。
-    // deferredWork/queuedWork 各保存一条有界解码结果，交接时归入单一批次。
     private boolean lightsEnded;
 
     ForgeCreativeRestoreBackend(InstanceFacts facts,BlueprintLibrary library,ForgeCreativeRestoreWorld world){
         this.facts=facts;this.library=library;this.world=world;height=world.height();units=new ConstructionUnits(facts);
-        VanillaHangingEntityTransform.install(entityTransforms);
     }
     private void check(){if(cancelled)throw new java.util.concurrent.CancellationException("创造恢复已取消");}
     @Override public void cancel(){cancelled=true;}
@@ -119,50 +114,105 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         return new int[]{Math.toIntExact(x),Math.toIntExact(y),Math.toIntExact(z)};
     }
     private void ensureDirectory()throws IOException {if(directory==null)directory=Files.createTempDirectory("qz-creative-");}
-    private final class CellRead {
-        final int[] worldPosition;final long[] local;final ContentRecord content;
-        final ForgeCreativeRestoreContent.Attachments parts=new ForgeCreativeRestoreContent.Attachments();
-        CellRead(long[] point)throws IOException {
-            worldPosition=position(point[0],point[1],point[2]);local=facts.transform.inverseCell(point[0],point[1],point[2]);
-            final ContentRecord[] found={null};reader.readCells(local[0],local[1],local[2],local[0],local[1],local[2],(x,y,z,value)->found[0]=value);content=found[0];
-        }
+    private static final class NeedsBytes extends IOException {
+        final long minimum;NeedsBytes(long minimum){this.minimum=minimum;}
     }
-    /** null 表示附件读取在预算内尚未完成；方向能力缺失时仍按来源状态生成动作。 */
-    private Work cell(long[] point,long deadline,long workspaceLimit)throws IOException {
+    /** 独立2MiB引用缓存，只跨当前16³单元复用；不保留正文或解释结果。 */
+    private final class UnitProjection {
+        private static final long LIMIT=2L*1024*1024;
+        private final long[] low=new long[3],high=new long[3];
+        private final int ny,nz;
+        private final RecordRef[] leaves=new RecordRef[4096];
+        private final java.util.Set<RecordRef> roots=new java.util.HashSet<>();
+        private long bytes=512L+4096L*8;
+        UnitProjection(ConstructionUnits.Unit bounds){
+            long[] a=facts.transform.inverseCell(bounds.low[0],bounds.low[1],bounds.low[2]);
+            long[] b=facts.transform.inverseCell(bounds.high[0],bounds.high[1],bounds.high[2]);
+            for(int axis=0;axis<3;axis++){low[axis]=Math.min(a[axis],b[axis]);high[axis]=Math.max(a[axis],b[axis]);if(high[axis]-low[axis]>=16)throw new IllegalStateException("建造单元投影超过16格");}
+            ny=Math.toIntExact(high[1]-low[1]+1);nz=Math.toIntExact(high[2]-low[2]+1);
+        }
+        boolean contains(ContentComponent part){return part.x>=low[0]&&part.x<=high[0]&&part.y>=low[1]&&part.y<=high[1]&&part.z>=low[2]&&part.z<=high[2];}
+        private int key(long x,long y,long z){return Math.toIntExact(((x-low[0])*ny+y-low[1])*nz+z-low[2]);}
+        boolean completed(RecordRef root){return roots.contains(root);}
+        RecordRef at(long[] local)throws IOException{RecordRef ref=leaves[key(local[0],local[1],local[2])];if(ref==null)throw new IOException("组合未声明当前格位");return ref;}
+        private void charge(long more)throws CreativeRestoreJob.CapabilityGap{if(more>LIMIT-bytes)throw new CreativeRestoreJob.CapabilityGap("当前单元组成引用超过有界缓存工作集");bytes+=more;}
+        void accept(ContentComponent part,ContentRecord record)throws IOException{
+            if(ContentRecord.COMPOSITE.equals(record.ref.partition))return;
+            int key=key(part.x,part.y,part.z);RecordRef previous=leaves[key];
+            if(previous!=null){if(!previous.equals(record.ref))throw new IOException("当前单元组成格位重复");return;}
+            charge(128L+2L*record.ref.partition.length());leaves[key]=record.ref;
+        }
+        void completedRoot(RecordRef root)throws CreativeRestoreJob.CapabilityGap{if(!roots.contains(root)){charge(128L+2L*root.partition.length());roots.add(root);}}
+        void close(){java.util.Arrays.fill(leaves,null);roots.clear();}
+    }
+    private void clearProjection(){if(projection!=null){projection.close();projection=null;}}
+    private void clearReading(){if(reading!=null){reading.close();reading=null;}}
+    private final class CellRead implements AutoCloseable {
+        final int[] worldPosition;final long[] local;final club.heiqi.qz_architect.core.content.RecordRef ref;
+        ContentRecord content;
+        ContentSemantics.Cursor selector;
+        boolean leafResolved;
+        final java.util.BitSet projectedCells=new java.util.BitSet(4096);
+        final ForgeCreativeRestoreContent.Attachments parts=new ForgeCreativeRestoreContent.Attachments();
+        CellRead(long[] point)throws IOException{
+            worldPosition=position(point[0],point[1],point[2]);local=facts.transform.inverseCell(point[0],point[1],point[2]);
+            final club.heiqi.qz_architect.core.content.RecordRef[] found={null};
+            reader.readCellRefs(local[0],local[1],local[2],local[0],local[1],local[2],(x,y,z,value)->found[0]=value);ref=found[0];
+        }
+        @Override public void close(){if(selector!=null){selector.close();selector=null;}content=null;}
+    }
+    /** 正文、附件和编码工作区均在解码前准入，缺额度只保留引用与元数据游标。 */
+    private Work cell(long[] point,long deadline,long workspaceLimit)throws IOException{
         if(reading==null)reading=new CellRead(point);
-        if(!unit.read(point,reading.parts,deadline))return null;
+        long annex=unit.memoryBytes(point,deadline);if(annex<0){currentStage=Stage.INDEXING_ATTACHMENTS;return null;}
+        RecordRef input=reading.leafResolved?reading.content.ref:projection!=null&&projection.completed(reading.ref)?projection.at(reading.local):reading.ref;
+        long overhead=Math.addExact(4096,Math.multiplyExact(2,annex));
+        long minimum=Math.addExact(overhead,Math.multiplyExact(2,reader.recordMemoryBytes(input)));
+        if(minimum>workspaceLimit)throw new NeedsBytes(minimum);
+        if(reading.content==null)reading.content=reader.recordForBudget(input);
+        if(projection!=null&&projection.completed(reading.ref))reading.leafResolved=true;
+        if(ContentRecord.COMPOSITE.equals(reading.ref.partition)&&!reading.leafResolved){
+            if(projection==null)projection=new UnitProjection(unit.bounds);
+            if(!projection.completed(reading.ref)){
+                if(reading.selector==null)reading.selector=ContentSemantics.snapshot().components(reader,reading.content,projection::contains);
+                boolean complete=reading.selector.advance(deadline,512,(workspaceLimit-overhead)/2,(part,record)->{
+                    if(!ContentRecord.COMPOSITE.equals(record.ref.partition)){int key=projection.key(part.x,part.y,part.z);if(reading.projectedCells.get(key))throw new IOException("组合重复组成格位");reading.projectedCells.set(key);}
+                    projection.accept(part,record);
+                });
+                long required=Math.addExact(overhead,Math.multiplyExact(2,Math.max(reading.selector.minimumBytes(),reading.selector.retainedBytes())));
+                if(required>workspaceLimit)throw new NeedsBytes(required);
+                if(!complete)return null;
+                reading.selector.close();reading.selector=null;projection.completedRoot(reading.ref);
+            }
+            RecordRef leaf=projection.at(reading.local);reading.content=null;
+            minimum=Math.addExact(overhead,Math.multiplyExact(2,reader.recordMemoryBytes(leaf)));
+            if(minimum>workspaceLimit)throw new NeedsBytes(minimum);
+            reading.content=reader.record(leaf);reading.leafResolved=true;
+        }
+        if(!unit.read(point,reading.parts,deadline)){currentStage=Stage.INDEXING_ATTACHMENTS;return null;}
         CellRead result=reading;reading=null;int[] p=result.worldPosition;long[] local=result.local;
         ForgeCreativeRestoreContent.Cell cell=ForgeCreativeRestoreContent.cell(reader,local[0],local[1],local[2],result.content,result.parts);
-        // 后台在此仅读取宿主已装配注册对象的 class 身份。
-        Block block=ForgeCreativeRestoreWorld.block(cell.identity);String identity=cell.identity;
-        cell=new ForgeCreativeRestoreContent.Cell(cell.identity,cell.metadata,cell.tag,block.getClass().getName());
-        // 模组的绝对主格链接在纯平移时也必须按来源坐标重定位。
+        // 正式内容及来源上下文随共同解释结果传递；宿主只验证最终安装身份。
         cell=semantics.transform(reader,local[0],local[1],local[2],result.content,cell,facts.transform,workspaceLimit);
-        if(!identity.equals(cell.identity))block=ForgeCreativeRestoreWorld.block(cell.identity);
-        metadataStorage.require(cell.identity,cell.metadata);
+        Block block;
+        try{block=ForgeCreativeRestoreWorld.block(cell.identity);metadataStorage.require(cell.identity,cell.metadata);}
+        catch(IOException gap){throw new CreativeRestoreJob.CapabilityGap("目标宿主无法安装内容："+cell.identity,gap);}
         if(cell.tag!=null){
-            if(!block.hasTileEntity(cell.metadata))throw new IOException("原始TE资料与方块能力不符："+cell.identity);
+            if(!block.hasTileEntity(cell.metadata))throw new CreativeRestoreJob.CapabilityGap("目标方块没有来源TE所需能力："+cell.identity);
             if(!cell.tag.hasKey("id",8))throw new IOException("原始TE缺少类型");
             cell.tag.setInteger("x",p[0]);cell.tag.setInteger("y",p[1]);cell.tag.setInteger("z",p[2]);
         }
         return new Work(0,p[0],p[1],p[2],cell.identity,cell.metadata,cell.tag,cell.tag!=null);
     }
     private Work entity(ContentRecord record)throws IOException {
-        check();NBTTagCompound tag=ForgeCreativeRestoreContent.entity(record);
+        check();NBTTagCompound tag=ForgeCreativeRestoreContent.entity(record,facts.transform);
         tag.setInteger("Dimension",facts.dimension);
-        if(tag.hasKey("Riding")||tag.hasKey("Leash"))throw new IOException("实体关系来源尚无完整恢复能力："+record.ref);
-        double x=Double.longBitsToDouble(ForgeCreativeRestoreContent.number(record.value,"x",SemanticValue.Type.DOUBLE));
-        double y=Double.longBitsToDouble(ForgeCreativeRestoreContent.number(record.value,"y",SemanticValue.Type.DOUBLE));
-        double z=Double.longBitsToDouble(ForgeCreativeRestoreContent.number(record.value,"z",SemanticValue.Type.DOUBLE));
-        double[] target=facts.transform.point(x,y,z);
-        if(tag.getTagList("Pos",6).tagCount()!=3)throw new IOException("实体原始Pos缺失");
-        NBTTagList rotation=new NBTTagList();rotation.appendTag(new NBTTagFloat(Float.intBitsToFloat((int)ForgeCreativeRestoreContent.number(record.value,"yaw",SemanticValue.Type.FLOAT))));
-        rotation.appendTag(new NBTTagFloat(Float.intBitsToFloat((int)ForgeCreativeRestoreContent.number(record.value,"pitch",SemanticValue.Type.FLOAT))));tag.setTag("Rotation",rotation);
-        // 内容能力解释自身锚点和姿态；未注册实体仅变换独立位置，不猜测同名 Tile 字段的含义。
-        VanillaHangingEntityTransform.Capability capability=entityTransforms.find(tag.getString("id"));
-        if(capability!=null)target=capability.transform(record,tag,new double[]{x,y,z},facts.transform);
+        if(tag.hasKey("Riding")||tag.hasKey("Leash"))throw new CreativeRestoreJob.CapabilityGap("实体关系来源尚无完整恢复能力："+record.ref);
+        // 共同语义入口已经完成位置、姿态及锚点变换；这里只验证宿主最终输出，不再次解释或变换。
+        NBTTagList position=tag.getTagList("Pos",6);
+        if(position.tagCount()!=3)throw new IOException("实体目标Pos缺失");
+        double[] target={position.func_150309_d(0),position.func_150309_d(1),position.func_150309_d(2)};
         if(!Double.isFinite(target[0])||!Double.isFinite(target[1])||!Double.isFinite(target[2])||target[0]<-30000000||target[0]>=30000000||target[2]<-30000000||target[2]>=30000000||target[1]<0||target[1]>=height)throw new IOException("实体恢复坐标越界");
-        NBTTagList position=new NBTTagList();for(double coordinate:target)position.appendTag(new NBTTagDouble(coordinate));tag.setTag("Pos",position);
         return new Work(2,(int)Math.floor(target[0]),(int)Math.floor(target[1]),(int)Math.floor(target[2]),"",0,tag,true);
     }
 
@@ -180,21 +230,27 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
             if(payload.length>ValueCodec.MAX_BYTES)throw new IOException("单条创造恢复资料超过片段上限");return payload;
         }
         CreativeRestoreJob.Operation operation(){return new CreativeRestoreJob.Operation(){
-            @Override public void apply()throws IOException {
+            private boolean validated;
+            @Override public boolean prepare(long deadline)throws IOException{
+                if(validated)return world.prepare(phase,x,y,z,deadline);
                 try{
-                    // 逐动作预检；当前 metadata 的 TE 工厂返回 null 时，允许来源省略 NBT。
+                    // 该边界只验证工厂与来源，不执行正式写入。
                     if(phase==0){
-                        if(tag!=null)preflight("tile",tag.getString("id"));
+                        if(tag!=null)world.apply(6,x,y,z,identity,metadata,tag);
                         else if(ForgeCreativeRestoreWorld.block(identity).hasTileEntity(metadata))world.apply(6,x,y,z,identity,metadata,null);
-                    }else if(phase==2)preflight("entity",tag.getString("id"));
-                    world.apply(phase,x,y,z,identity,metadata,tag!=null?tag:tile?new NBTTagCompound():null);applied=true;
-                }catch(IOException|RuntimeException error){throw new IOException("恢复动作失败 phase="+phase+" block="+identity+" @ "+x+","+y+","+z,error);}
+                    }else if(phase==2)preflightEntity(tag.getString("id"));
+                }catch(IOException error){throw new CreativeRestoreJob.CapabilityGap("恢复能力缺口 phase="+phase+" block="+identity+" @ "+x+","+y+","+z,error);}
+                validated=true;return world.prepare(phase,x,y,z,deadline);
+            }
+            @Override public void apply()throws IOException{
+                try{world.apply(phase,x,y,z,identity,metadata,tag!=null?tag:tile?new NBTTagCompound():null);applied=true;}
+                catch(IOException|RuntimeException error){throw new IOException("恢复动作结果未知 phase="+phase+" block="+identity+" @ "+x+","+y+","+z,error);}
             }
             @Override public int phase(){return phase;}
         };}
     }
-    private void preflight(String kind,String identity)throws IOException {
-        NBTTagCompound tag=new NBTTagCompound();tag.setString("id",identity);world.apply(6,0,0,0,kind,0,tag);
+    private void preflightEntity(String identity)throws IOException {
+        NBTTagCompound tag=new NBTTagCompound();tag.setString("id",identity);world.apply(6,0,0,0,"entity",0,tag);
     }
     private void append(int phase,byte[] payload)throws IOException {
         ensureDirectory();
@@ -211,7 +267,8 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         if(data.available()!=0)throw new IOException("恢复清单有尾随字段");return new Work(phase,x,y,z,identity,metadata,tag,tile);
     }
     private CreativeRestoreJob.Operation rejected(int phase,String message){return new CreativeRestoreJob.Operation(){
-        @Override public void apply()throws IOException{throw new IOException(message);}
+        @Override public boolean prepare(long deadline)throws IOException{throw new CreativeRestoreJob.CapabilityGap(message);}
+        @Override public void apply(){}
         @Override public int phase(){return phase;}
     };}
     /** 后台串行拥有每批游标；宿主 flush 后重新提交任务，才读取 Work.applied。 */
@@ -246,13 +303,9 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         // 后台从实际执行时起算调用方本次响应预算的时长。
         long deadline=System.nanoTime()+workNanos;
         unchanged();
-        if(attachments==null){ensureDirectory();attachments=new ForgeConstructionAttachments(facts,units,reader,directory,this::check,this::problem);}
-        if(!attachments.advance(deadline)){
-            currentStage=Stage.INDEXING_ATTACHMENTS;
-            unchanged();return empty(512,false,false);
-        }
+        if(attachments==null){ensureDirectory();attachments=new ForgeConstructionAttachments(facts,reader,directory,this::check);}
         List<CreativeRestoreJob.Operation> operations=new ArrayList<>();List<Work> batchWork=new ArrayList<>();
-        long occupied=0,minimum=512;Work first=null;boolean attempted=false;
+        long occupied=0,minimum=512;boolean attempted=false;
         if(stage==0){
             CreativeRestoreJob.Next next=nextUnit(available,limit,deadline);
             if(next!=null)return next;
@@ -261,15 +314,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         while(stage<PHASES.length&&occupied<available&&(!attempted||System.nanoTime()<deadline)){
             attempted=true;
             check();int phase=PHASES[stage];Work work;byte[] payload;long workCharge;
-            if(queuedWork!=null){
-                work=queuedWork;workCharge=queuedCharge;
-                if(workCharge>limit){
-                    if(available-occupied<512){minimum=512;break;}
-                    queuedWork=null;operations.add(rejected(work.phase,"待交接动作超过当前快照额度 phase="+work.phase));occupied+=512;continue;
-                }
-                if(workCharge>available-occupied){minimum=workCharge;break;}
-                queuedWork=null;
-            }else if(phase==3){
+            if(phase==3){
                 if(lightsEnded){
                     if(!operations.isEmpty())break;
                     if(outstanding!=0)return empty(512,false,true);
@@ -289,11 +334,15 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
                     if(outstanding!=0)return empty(512,false,true);
                     stage++;continue;
                 }
+                long admission=Math.addExact(4096,Math.multiplyExact(2,reader.recordMemoryBytes(reader.entityReference(entityOrdinal))));
+                if(admission>limit){problem(new CreativeRestoreJob.CapabilityGap("单条实体工作集超过快照额度 ordinal="+entityOrdinal));entityOrdinal++;continue;}
+                if(admission>available-occupied){minimum=admission;break;}
                 try{work=entity(reader.entity(entityOrdinal));payload=work.encode();}
-                catch(IOException|RuntimeException error){check();problem(new IOException("实体来源失败 ordinal="+entityOrdinal,error));entityOrdinal++;continue;}
+                catch(CreativeRestoreJob.CapabilityGap gap){problem(gap);entityOrdinal++;continue;}
+                catch(IOException|RuntimeException error){check();throw new IOException("实体来源准备失败 ordinal="+entityOrdinal,error);}
                 long charged=charge(payload.length);
-                if(charged>limit){problem(new IOException("单条实体资料超过快照额度 ordinal="+entityOrdinal));entityOrdinal++;continue;}
-                if(charged>available-occupied){minimum=charged;break;}entityOrdinal++;total=Math.incrementExact(total);workCharge=charged;
+                if(charged>limit)throw new IOException("实体编码超出解码前声明的工作集 ordinal="+entityOrdinal);
+                if(charged>available-occupied)throw new IOException("实体编码结果超过解码前预留");entityOrdinal++;total=Math.incrementExact(total);workCharge=charged;
             }else{
                 ConstructionSliceSpool spool=spools[phase];int length=spool==null?-1:spool.nextLength();
                 if(length<0){
@@ -308,11 +357,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
                 if(charge(length)>available-occupied){minimum=charge(length);break;}
                 work=decode(phase,spool.read());workCharge=charge(length);
             }
-            // 所有世界阶段的交接均止于单元边界，宿主先完成该单元刷新再申请下一批。
-            if(first!=null&&((first.x>>4)!=(work.x>>4)||(first.y>>4)!=(work.y>>4)||(first.z>>4)!=(work.z>>4))){
-                queuedWork=work;queuedCharge=workCharge;break;
-            }
-            if(first==null)first=work;
+            // 同批跨单元时由 Operation.prepare 按截止时间先刷新旧单元；不缓存未计费的下一单元动作。
             operations.add(work.operation());batchWork.add(work);occupied+=workCharge;
         }
         unchanged();currentStage=stage<STAGES.length?STAGES[stage]:Stage.CLOSING;
@@ -339,30 +384,25 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
                 }
                 unit=attachments.open(bounds);
             }
-            if(!unit.advance(deadline))break;
             long[] point=deferred==null?unit.bounds.next():deferred;deferred=null;
             if(point==null){
-                try{unit.close();}finally{unit=null;}
+                try{unit.close();}finally{unit=null;clearProjection();}
                 if(!prepared.isEmpty())return publishUnit();
                 continue;
             }
             Work work;byte[] payload;
             try{
-                work=deferredWork;deferredWork=null;
-                if(work==null)work=cell(point,deadline,limit);
+                work=cell(point,deadline,available-preparedBytes);
                 if(work==null){deferred=point;break;}
                 payload=work.encode();
-            }catch(ForgeConstructionAttachments.TemporaryIndexFailure error){throw error;}
-            catch(IOException|RuntimeException error){reading=null;check();problem(new IOException("来源格位失败 @ "+point[0]+","+point[1]+","+point[2],error));continue;}
+            }catch(NeedsBytes needed){
+                clearReading();unit.restartRead();deferred=point;
+                if(needed.minimum>limit){clearReading();deferred=null;problem(new CreativeRestoreJob.CapabilityGap("单格恢复工作集超过当前快照额度，需要="+needed.minimum));continue;}
+                if(!prepared.isEmpty())return publishUnit();minimum=needed.minimum;break;
+            }catch(CreativeRestoreJob.CapabilityGap gap){clearReading();unit.restartRead();problem(gap);continue;}
+            catch(IOException|RuntimeException error){clearReading();check();throw new IOException("来源格位准备失败 @ "+point[0]+","+point[1]+","+point[2],error);}
             long charged=charge(payload.length);
-            if(charged>limit){problem(new IOException("单条创造恢复资料超过快照额度 @ "+point[0]+","+point[1]+","+point[2]));continue;}
-            if(charged>available-preparedBytes){
-                deferred=point;
-                // 单条解码工作区沿用 reading 的片段上限，下一批复用结果以衔接已消费的附件流。
-                deferredWork=work;
-                if(!prepared.isEmpty())return publishUnit();
-                minimum=charged;break;
-            }
+            if(charged>available-preparedBytes)throw new IOException("恢复编码结果超过解码前预留，需要="+charged+" 剩余="+(available-preparedBytes));
             prepared.add(work);preparedBytes+=charged;total=Math.incrementExact(total);
         }
         unchanged();currentStage=Stage.BLOCKS;
@@ -383,7 +423,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     }
     @Override public void close()throws IOException {
         summarizeChunkNotReady();
-        reading=null;deferredWork=null;queuedWork=null;prepared.clear();preparedBytes=0;IOException failure=null;
+        clearReading();clearProjection();prepared.clear();preparedBytes=0;IOException failure=null;
         if(unit!=null)try{unit.close();}catch(IOException error){failure=error;}finally{unit=null;}
         for(int i=0;i<spools.length;i++)if(spools[i]!=null)try{spools[i].close();}catch(IOException error){failure=merge(failure,error);}finally{spools[i]=null;}
         if(attachments!=null)try{attachments.close();}catch(IOException error){failure=merge(failure,error);}

@@ -13,6 +13,8 @@ import java.util.Map;
 public final class VanillaSpatialContracts {
     public enum Kind { ISOTROPIC, UPRIGHT, CONNECTED, STAIRS, HORIZONTAL, SIX_WAY, FOUR_WAY, TORCH, BUTTON, PILLAR, SLAB, DOOR, BED, RAIL, SIGN, LEVER, PORTAL, TRAPDOOR, MUSHROOM, VINE, SKULL, ANVIL, HOPPER, QUARTZ, PLANT, FIXED, MOVING }
     private static final Map<String,Kind> KINDS=createIdentities();
+    /** 数据承载体属于内容声明，不以当前宿主实现类决定。 */
+    public static boolean blockEntity(String identity){switch(identity){case "minecraft:chest":case "minecraft:trapped_chest":case "minecraft:furnace":case "minecraft:lit_furnace":case "minecraft:noteblock":case "minecraft:standing_sign":case "minecraft:wall_sign":case "minecraft:skull":case "minecraft:flower_pot":case "minecraft:enchanting_table":case "minecraft:piston_extension":case "minecraft:hopper":case "minecraft:brewing_stand":case "minecraft:dispenser":case "minecraft:dropper":case "minecraft:unpowered_comparator":case "minecraft:powered_comparator":case "minecraft:beacon":case "minecraft:command_block":case "minecraft:daylight_detector":case "minecraft:jukebox":case "minecraft:ender_chest":case "gregtech:basic_machine":return true;default:return false;}}
     private VanillaSpatialContracts(){}
     private static Map<String,Kind> createIdentities(){
         Map<String,Kind> result=new LinkedHashMap<>();

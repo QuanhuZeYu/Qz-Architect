@@ -70,8 +70,8 @@ final class SurvivalBuildService {
     void removed(UUID id){jobs.remove(id);dirty.remove(id);session.removeConstruction(id,ConstructionStatus.Mode.SURVIVAL);if(id.equals(active))active=null;}
     void pump(){
         if(busy()){
-            BuildJob job=jobs.get(active);job.refreshMeasurement();InstanceFacts facts=null;
-            for(InstanceFacts value:session.instances())if(value.id.equals(active)){facts=value;break;}
+            BuildJob job=jobs.get(active);job.refreshMeasurement();
+            InstanceFacts facts=session.instances().find(active);
             try{if(facts==null)job.stop();else authorize(facts);}
             catch(IllegalArgumentException absent){job.stop();}
         }

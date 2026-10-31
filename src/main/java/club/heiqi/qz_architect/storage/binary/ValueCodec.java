@@ -15,6 +15,7 @@ import club.heiqi.qz_architect.core.content.SemanticValue;
 public final class ValueCodec {
     public static final int MAX_BYTES = 16 * 1024 * 1024;
     private static final int MAX_DEPTH = 64;
+    private static final SemanticValue.Type[] TYPES=SemanticValue.Type.values();
     private ValueCodec() {}
     public static void writeText(DataOutput out, String text) throws IOException {
         byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
@@ -57,12 +58,43 @@ public final class ValueCodec {
             default: throw new IOException("未知值类型");
         }
     }
+    /** 与SemanticValue.memoryBytes逐类型同口径；只保留计数，不创建值树或按输入长度分配数组。
+     * UTF-16字符数不超过合法UTF-8字节数，文本以字节数保守计费；正文读取仍负责严格UTF-8校验。 */
+    public static final class MemorySize {
+        public long retainedBytes,temporaryBytes;
+    }
+    public static int skipText(DataInput in)throws IOException{int bytes=length(in.readInt());skip(in,bytes);return bytes;}
+    private static void skip(DataInput in,int bytes)throws IOException{while(bytes>0){int n=in.skipBytes(bytes);if(n<=0){in.readByte();n=1;}bytes-=n;}}
+    public static MemorySize scanMemory(DataInput in)throws IOException{MemorySize size=new MemorySize();scanMemory(in,0,size);return size;}
+    private static void scanMemory(DataInput in,int depth,MemorySize size)throws IOException{
+        if(depth>MAX_DEPTH)throw new IOException("语义嵌套过深");int tag=in.readUnsignedByte();
+        if(tag>=TYPES.length)throw new IOException("未知值标签："+tag);
+        size.retainedBytes=Math.addExact(size.retainedBytes,80);
+        switch(TYPES[tag]){
+            case NULL:break;
+            case BOOLEAN:int flag=in.readUnsignedByte();if(flag>1)throw new IOException("非法布尔值");break;
+            case BYTE:in.readByte();break;
+            case SHORT:in.readShort();break;
+            case INT:case FLOAT:in.readInt();break;
+            case LONG:case DOUBLE:in.readLong();break;
+            case TEXT:{int bytes=skipText(in);size.retainedBytes=Math.addExact(size.retainedBytes,48L+2L*bytes);size.temporaryBytes=Math.addExact(size.temporaryBytes,3L*bytes);break;}
+            case BYTES:{int bytes=length(in.readInt());skip(in,bytes);size.retainedBytes=Math.addExact(size.retainedBytes,32L+bytes);size.temporaryBytes=Math.addExact(size.temporaryBytes,bytes);break;}
+            case LIST:{int count=length(in.readInt());size.retainedBytes=Math.addExact(size.retainedBytes,48L+8L*count);
+                // 读取时的增长数组和容器，与最终不可变列表的复制数组分别预留。
+                size.temporaryBytes=Math.addExact(size.temporaryBytes,64L+16L*count);for(int i=0;i<count;i++)scanMemory(in,depth+1,size);break;}
+            case PROPERTIES:{int count=length(in.readInt());size.retainedBytes=Math.addExact(size.retainedBytes,96);
+                // 临时Property对象、增长引用数组及toArray，最终键/TreeMap已计入retained。
+                size.temporaryBytes=Math.addExact(size.temporaryBytes,64L+64L*count);
+                for(int i=0;i<count;i++){int bytes=skipText(in);size.retainedBytes=Math.addExact(size.retainedBytes,128L+2L*bytes);size.temporaryBytes=Math.addExact(size.temporaryBytes,3L*bytes);scanMemory(in,depth+1,size);}break;}
+            default:throw new IOException("未知值类型");
+        }
+    }
     public static SemanticValue read(DataInput in) throws IOException { return read(in, 0); }
     private static SemanticValue read(DataInput in, int depth) throws IOException {
         if (depth > MAX_DEPTH) throw new IOException("语义嵌套过深");
         int tag = in.readUnsignedByte();
-        if (tag >= SemanticValue.Type.values().length) throw new IOException("未知值标签：" + tag);
-        switch (SemanticValue.Type.values()[tag]) {
+        if (tag >= TYPES.length) throw new IOException("未知值标签：" + tag);
+        switch (TYPES[tag]) {
             case NULL: return SemanticValue.nullValue();
             case BOOLEAN:
                 int flag = in.readUnsignedByte();

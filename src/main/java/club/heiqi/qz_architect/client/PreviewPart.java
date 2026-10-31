@@ -16,7 +16,9 @@ public final class PreviewPart {
     public final Map<Key, club.heiqi.qz_architect.core.content.SemanticValue> appearanceData;
     public final Map<Key,String> appearanceProblems;
     public final club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent blockContent;
+    public final club.heiqi.qz_architect.core.content.ContentSemantics semantics;
     public final Map<Key,club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation> contentStates;
+    public final Map<Key,Garage> garages;
     public static final int ENTITY_EDGE=4,MAX_ENTITIES=64;
     public final List<EntityMark> entities;
     public final String entityReason;
@@ -30,20 +32,50 @@ public final class PreviewPart {
     PreviewPart(Key key,List<Cell> cells,Map<Key,ContentRecord> neighbors,List<EntityMark> entities,String reason,
         Map<Key,club.heiqi.qz_architect.core.content.SemanticValue> appearanceData,Map<Key,String> appearanceProblems,
         club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent blockContent,Map<Key,club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation> contentStates){
-        this.blockContent=blockContent;this.contentStates=Collections.unmodifiableMap(contentStates);
+        this(key,cells,neighbors,entities,reason,appearanceData,appearanceProblems,blockContent,blockContent.semantics(),contentStates);
+    }
+    PreviewPart(Key key,List<Cell> cells,Map<Key,ContentRecord> neighbors,List<EntityMark> entities,String reason,
+        Map<Key,club.heiqi.qz_architect.core.content.SemanticValue> appearanceData,Map<Key,String> appearanceProblems,
+        club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent blockContent,club.heiqi.qz_architect.core.content.ContentSemantics semantics,
+        Map<Key,club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation> contentStates){
+        this(key,cells,neighbors,entities,reason,appearanceData,appearanceProblems,blockContent,semantics,contentStates,Collections.emptyMap());
+    }
+    PreviewPart(Key key,List<Cell> cells,Map<Key,ContentRecord> neighbors,List<EntityMark> entities,String reason,
+        Map<Key,club.heiqi.qz_architect.core.content.SemanticValue> appearanceData,Map<Key,String> appearanceProblems,
+        club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent blockContent,club.heiqi.qz_architect.core.content.ContentSemantics semantics,
+        Map<Key,club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation> contentStates,Map<Key,Garage> garages){
+        this.blockContent=blockContent;this.semantics=semantics;this.contentStates=Collections.unmodifiableMap(contentStates);
+        this.garages=Collections.unmodifiableMap(garages);
         this.key=key;this.cells=Collections.unmodifiableList(cells);this.neighbors=Collections.unmodifiableMap(neighbors);
         this.appearanceData=Collections.unmodifiableMap(appearanceData);
         this.appearanceProblems=Collections.unmodifiableMap(appearanceProblems);
         this.entities=Collections.unmodifiableList(new java.util.ArrayList<>(entities));this.entityReason=reason;
+    }
+    PreviewPart withGarages(Map<Key,Garage> garages){return new PreviewPart(key,cells,neighbors,entities,entityReason,appearanceData,appearanceProblems,blockContent,semantics,contentStates,garages);}
+    public static final class Garage {
+        public final Key bottom,top;public final club.heiqi.qz_architect.core.content.SemanticValue data;
+        public final club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation topState;public final String problem;
+        Garage(Key bottom,Key top,club.heiqi.qz_architect.core.content.SemanticValue data,
+            club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation topState,String problem){
+            this.bottom=bottom;this.top=top;this.data=data;this.topState=topState;this.problem=problem;
+        }
     }
     /** 标记保存独立数值及最多 256 字符的物品身份，完整实体记录归读取层。
      * 实体查询与共享局部缓存各有容量边界。 */
     public static final class EntityMark {
         public final long id;public final double x,y,z;public final float yaw,pitch;
         public final String item;public final boolean droppedItem;
+        public final club.heiqi.qz_architect.core.content.SemanticValue pose;public final String problem;
         public EntityMark(long id,double x,double y,double z,float yaw,float pitch,boolean droppedItem,String item){
             this.id=id;this.x=x;this.y=y;this.z=z;this.yaw=yaw;this.pitch=pitch;this.droppedItem=droppedItem;this.item=item;
+            pose=club.heiqi.qz_architect.core.space.EntityPose.from(x,y,z,yaw,pitch);problem=null;
             if(!Double.isFinite(x)||!Double.isFinite(y)||!Double.isFinite(z)||!Float.isFinite(yaw)||!Float.isFinite(pitch))throw new IllegalArgumentException("实体外观数值不有限");
+            if(item!=null&&item.length()>256)throw new IllegalArgumentException("物品外观身份过长");
+        }
+        EntityMark(long id,club.heiqi.qz_architect.core.content.SemanticValue pose,boolean droppedItem,String item,String problem)throws java.io.IOException {
+            this.id=id;this.pose=pose;this.problem=problem;this.droppedItem=droppedItem;this.item=item;
+            double[] position=club.heiqi.qz_architect.core.space.EntityPose.position(pose);x=position[0];y=position[1];z=position[2];
+            float[] angles=club.heiqi.qz_architect.core.space.EntityPose.yawPitch(pose);yaw=angles==null?0:angles[0];pitch=angles==null?0:angles[1];
             if(item!=null&&item.length()>256)throw new IllegalArgumentException("物品外观身份过长");
         }
     }

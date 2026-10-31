@@ -29,6 +29,7 @@ public final class ConstructionData {
         default boolean requiresSource(ContentRecord record){return sourceContract(record)!=null;}
         default Interpretation interpret(ContentRecord record,ContentRecord sourceContext,club.heiqi.qz_architect.core.space.SpatialTransform transform)throws IOException{return interpret(record,transform);}
         default long maximumInterpretationBytes(){return 16384;}
+        default long interpretationBytes(ContentRecord record)throws IOException{return maximumInterpretationBytes();}
     }
     public static final class Interpretation {
         public final String identity,role,problem;
@@ -36,15 +37,30 @@ public final class ConstructionData {
         public final boolean tileEntity,dependent,hasCompanion;
         public final int companionX,companionY,companionZ;
         public final List<Material> materials,returned;
+        /** 本地属性与姿态基底始终保留，宿主不能编码目标时不丢弃语义。 */
+        public final SemanticValue localState,relations;
+        private final int[] localBasis;
+        public final List<club.heiqi.qz_architect.core.content.ContentComponent> components;
+        public final boolean semanticComplete;
         public Interpretation(String identity,SemanticValue state,boolean tileEntity,List<Material> materials,List<Material> returned,
             String role,int[] companion,boolean dependent,String problem){
+            this(identity,state,tileEntity,materials,returned,role,companion,dependent,problem,state,new int[]{1,2,3},java.util.Collections.emptyList(),SemanticValue.properties(),state!=null);
+        }
+        public Interpretation(String identity,SemanticValue state,boolean tileEntity,List<Material> materials,List<Material> returned,
+            String role,int[] companion,boolean dependent,String problem,SemanticValue localState,int[] localBasis,
+            List<club.heiqi.qz_architect.core.content.ContentComponent> components,SemanticValue relations,boolean semanticComplete){
             this.identity=Objects.requireNonNull(identity);this.state=state;this.tileEntity=tileEntity;
+            this.localState=localState;this.localBasis=localBasis.clone();
+            this.components=java.util.Collections.unmodifiableList(new ArrayList<>(components));this.relations=Objects.requireNonNull(relations);this.semanticComplete=semanticComplete;
             this.materials=java.util.Collections.unmodifiableList(new ArrayList<>(materials));
             this.returned=java.util.Collections.unmodifiableList(new ArrayList<>(returned));
             this.role=role==null?"":role;this.hasCompanion=companion!=null;
             this.companionX=companion==null?0:companion[0];this.companionY=companion==null?0:companion[1];this.companionZ=companion==null?0:companion[2];
             this.dependent=dependent;this.problem=problem==null?"":problem;
         }
+        public int[] localBasis(){return localBasis.clone();}
+        public SemanticValue sourceRelations(){SemanticValue value=club.heiqi.qz_architect.core.content.SemanticFields.get(localState,"relations");return value==null?SemanticValue.properties():value;}
+        public SemanticValue comparisonState(){return state==null||state.type!=SemanticValue.Type.PROPERTIES?state:club.heiqi.qz_architect.core.content.SemanticFields.without(state,"properties","relations","semantic_complete","structure","inventory","fluids","ordinary_inventory","inventory_external","record_item");}
         public boolean primary(){return !"upper".equals(role)&&!"head".equals(role);}
         public boolean matchesCompanion(Interpretation other){
             if(other==null||!hasCompanion||!other.hasCompanion||!identity.equals(other.identity))return false;
@@ -58,7 +74,11 @@ public final class ConstructionData {
                 &&-dx==other.companionX&&-dy==other.companionY&&-dz==other.companionZ;
         }
         public long memoryBytes(){long bytes=192L+identity.length()*2L+role.length()*2L+(problem==null?0:problem.length()*2L);
+            bytes=Math.addExact(bytes,64L+components.size()*64L);
             if(state!=null)bytes=Math.addExact(bytes,state.memoryBytes());
+            if(localState!=null&&localState!=state)bytes=Math.addExact(bytes,localState.memoryBytes());
+            bytes=Math.addExact(bytes,relations.memoryBytes());
+            for(club.heiqi.qz_architect.core.content.ContentComponent component:components)bytes=Math.addExact(bytes,64L+component.ref.partition.length()*2L+component.role.length()*2L);
             for(Material material:materials)bytes=Math.addExact(bytes,64L+material.identity.length()*2L);
             for(Material material:returned)bytes=Math.addExact(bytes,64L+material.identity.length()*2L);return bytes;}
     }
@@ -82,12 +102,16 @@ public final class ConstructionData {
         /** 同一 Source 内的原始观测凭证，用途限定为并发核对与诊断。 */
         public final int sourceToken;
         public final List<Actual> members;public final boolean solidSupport,replaceable;
+        public final String problem;
         /** state 为 null 表示正式解释缺失，现场变化仍由 sourceToken 标识。 */
         public Actual(Target target,String identity,SemanticValue state,int sourceToken,boolean tileEntity,boolean solidSupport,List<Actual> members){
             this(target,identity,state,sourceToken,tileEntity,solidSupport,members,"minecraft:air".equals(identity)&&!tileEntity);
         }
         public Actual(Target target,String identity,SemanticValue state,int sourceToken,boolean tileEntity,boolean solidSupport,List<Actual> members,boolean replaceable){
-            this.replaceable=replaceable&&!tileEntity;
+            this(target,identity,state,sourceToken,tileEntity,solidSupport,members,replaceable,"");
+        }
+        public Actual(Target target,String identity,SemanticValue state,int sourceToken,boolean tileEntity,boolean solidSupport,List<Actual> members,boolean replaceable,String problem){
+            this.problem=problem==null?"":problem;this.replaceable=replaceable&&!tileEntity;
             this.target=target;this.identity=Objects.requireNonNull(identity);this.state=state;this.sourceToken=sourceToken;this.tileEntity=tileEntity;this.solidSupport=solidSupport;this.members=java.util.Collections.unmodifiableList(new ArrayList<>(members));
         }
         public long bytes(){long size=Math.addExact(target.semanticBytes,224L+identity.length()*2L);if(state!=null)size=Math.addExact(size,state.memoryBytes());for(Actual member:members)size=Math.addExact(size,member.bytes());return size;}

@@ -28,10 +28,9 @@ public final class MalisisDoorsCaptureAdapter {
     private static boolean implementation(String name) { return name!=null && name.startsWith("net.malisis.doors."); }
     private static RecordRef interpret(ForgeCaptureSource.Cell cell,ContentAssembler assembler,Definition definition)throws IOException {
         if(!implementation(cell.implementation))return null;
-        SemanticValue state=MalisisDoorsStateCodec.decode(cell.identity,cell.metadata);
-        if(state==null)return null;
+        SemanticValue state=ForgeSourceInput.capture(cell);
         RecordRef content=assembler.content(definition.contract,state);
-        // 配置外观保留全部 TE 来源字段；创造复原所需的完整来源由共同捕获入口另存。
+        // 配置、命名材质与局部关系已经投影为正式语义；共同入口另存完整来源作为未知字段备份。
         VanillaCaptureAdapter.remaining(cell,assembler,cell.nbt);
         return content;
     }

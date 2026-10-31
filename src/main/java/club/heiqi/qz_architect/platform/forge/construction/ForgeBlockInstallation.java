@@ -52,7 +52,7 @@ final class ForgeBlockInstallation {
         NBTTagCompound fresh=new NBTTagCompound();tile.writeToNBT(fresh);boolean changed=false;
         if(identity.equals("minecraft:flower_pot")){
             String item=text(state,"pot_item");Object value=item==null||item.isEmpty()?null:Item.itemRegistry.getObject(item);
-            if(value!=null&&(!(value instanceof Item)||!item.equals(Item.itemRegistry.getNameForObject(value))))throw new IOException("花盆安装物品注册发生变化");
+            if(item!=null&&!item.isEmpty()&&(value==null||!(value instanceof Item)||!item.equals(Item.itemRegistry.getNameForObject(value))))throw new IOException("花盆目标物品安装能力不可用："+item);
             fresh.setInteger("Item",value==null?0:Item.getIdFromItem((Item)value));fresh.setInteger("Data",number(state,"pot_damage",0));changed=true;
         }else if(identity.equals("minecraft:skull")){
             fresh.setByte("SkullType",(byte)number(state,"skull_type",0));fresh.setByte("Rot",(byte)number(state,"skull_rotation",0));changed=true;

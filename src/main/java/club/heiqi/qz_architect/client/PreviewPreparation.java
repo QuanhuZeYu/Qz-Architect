@@ -19,14 +19,15 @@ final class PreviewPreparation {
     private final PreviewPlanner planner;
     private final PreviewBackend backend;
     private final BiConsumer<PreviewSession, String> failed;
+    private final Runnable changed;
     private final Set<Ticket> tickets = new LinkedHashSet<>();
     private final List<Ticket> batch = new ArrayList<>();
     private final ArrayDeque<Ticket> ready = new ArrayDeque<>();
     private long completed, discarded, decodeNanos, buildNanos, maxBuildStepNanos;
 
     PreviewPreparation(Executor worker, Consumer<Runnable> post, PreviewPlanner planner,
-        PreviewBackend backend, BiConsumer<PreviewSession, String> failed) {
-        this.worker = worker; this.post = post; this.planner = planner; this.backend = backend; this.failed = failed;
+        PreviewBackend backend, BiConsumer<PreviewSession, String> failed,Runnable changed) {
+        this.worker = worker; this.post = post; this.planner = planner; this.backend = backend; this.failed = failed;this.changed=changed;
     }
 
     boolean hasRoom() { return tickets.size() < CAPACITY; }
@@ -67,14 +68,20 @@ final class PreviewPreparation {
         if (ticket.cancelled || !ticket.lease.valid()) { post.accept(() -> retire(ticket)); return; }
         long start = System.nanoTime();
         try {
-            PreviewOrientation part = new PreviewOrientation(planner.prepare(ticket.lease, ticket.key), ticket.transform);
-            long elapsed = System.nanoTime() - start;
+            if(ticket.read==null)ticket.read=planner.begin(ticket.lease,ticket.key,()->!ticket.cancelled);
+            if(!ticket.read.advance(System.nanoTime()+5_000_000L)){
+                ticket.decodeNanos+=System.nanoTime()-start;
+                post.accept(()->{if(ticket.current())batch.add(ticket);else retire(ticket);});return;
+            }
+            PreviewOrientation part = new PreviewOrientation(ticket.read.result(), ticket.transform);
+            long elapsed = ticket.decodeNanos+System.nanoTime() - start;
             post.accept(() -> {
                 decodeNanos += elapsed;
                 if (!ticket.current()) { retire(ticket); return; }
                 ticket.builder = backend.begin(part, ticket.session); ready.addLast(ticket);
             });
-        } catch (Exception error) {
+        } catch (java.util.concurrent.CancellationException cancelled) {post.accept(()->retire(ticket));}
+        catch (Exception error) {
             org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").error(
                 "预览局部读取失败 session=" + ticket.session.id + " part=" + ticket.key, error);
             post.accept(() -> {
@@ -96,12 +103,13 @@ final class PreviewPreparation {
             long start = System.nanoTime();
             try {
                 if (!ticket.builder.advance(deadline)) return;
-                PreviewBackend.Mesh mesh = ticket.builder.finish();
-                PreviewSession session = ticket.session; session.meshes.put(ticket.key, mesh);
-                session.status = "已准备 " + session.meshes.size() + " 个局部"; completed++;
+                PreviewBackend.Mesh mesh = ticket.builder.finish();changed.run();
+                PreviewSession session = ticket.session;
+                if (!session.workset.accept(session, ticket.key, mesh)) { ready.removeFirst(); retire(ticket); continue; }
+                session.status = "已准备 " + session.meshes.size() + " 个可见局部"; completed++;
                 java.util.List<PreviewBackend.Problem> fresh=new java.util.ArrayList<>();
                 for(java.util.Map.Entry<String,PreviewBackend.Problem> entry:mesh.reasons.entrySet()){
-                    if(!session.reportedReasons.add(entry.getKey()))continue;
+                    if(!session.reportReason(entry.getKey()))continue;
                     PreviewBackend.Problem problem=entry.getValue();fresh.add(problem);
                     org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").info(
                         "[preview-placeholder] session="+session.id+" instance="+session.instance
@@ -122,6 +130,7 @@ final class PreviewPreparation {
     }
 
     private void retire(Ticket ticket) {
+        if(ticket.read!=null){ticket.read.close();ticket.read=null;}
         if (tickets.remove(ticket)) discarded++;
     }
 
@@ -138,6 +147,7 @@ final class PreviewPreparation {
         final SharedContentAccess.Lease lease;
         volatile boolean cancelled;
         PreviewBackend.Builder builder;
+        PreviewPlanner.Read read;long decodeNanos;
         Ticket(PreviewSession session, PreviewPart.Key key) {
             session.syncOrientation();
             this.session = session; this.key = key; this.generation = session.generation; this.lease = session.lease; this.transform = session.transform;
@@ -145,7 +155,7 @@ final class PreviewPreparation {
         boolean current() {
             session.syncOrientation();
             return !cancelled && !session.closed && session.active && !session.failed
-                && generation == session.generation && lease == session.lease && lease.valid();
+                && generation == session.generation && lease == session.lease && lease.valid() && session.workset.wants(key);
         }
     }
 }

@@ -30,34 +30,81 @@ public final class PngCardWriter {
         return write(body, target, request.id, request.owner, request.name, request.world);
     }
     /** 跨端入库保留本体 UUID，所有者由接收边界授权。 */
-    public static BlueprintIdentity write(Path body, Path target, UUID id, UUID owner, String name, String world) throws IOException {
-        MessageDigest hash = sha256(); byte[] buffer = new byte[BLOCK_SIZE];
-        try (InputStream in = Files.newInputStream(body)) { int n; while ((n = in.read(buffer)) != -1) hash.update(buffer, 0, n); }
-        BlueprintIdentity identity = new BlueprintIdentity(id, hash.digest());
-        ByteArrayOutputStream imageHeader = new ByteArrayOutputStream(); DataOutputStream ihdr = new DataOutputStream(imageHeader);
-        ihdr.writeInt(1); ihdr.writeInt(1); ihdr.writeByte(8); ihdr.writeByte(6); ihdr.writeByte(0); ihdr.writeByte(0); ihdr.writeByte(0);
-        ByteArrayOutputStream image = new ByteArrayOutputStream();
-        try (DeflaterOutputStream compressed = new DeflaterOutputStream(image)) {
-            // 使用固定 RGBA 像素生成占位封面。
-            compressed.write(new byte[] { 0, 80, 100, 120, (byte) 255 });
+    public static BlueprintIdentity write(Path body,Path target,UUID id,UUID owner,String name,String world)throws IOException{
+        try(WriteSession session=new WriteSession(body,target,id,owner,name,world)){
+            while(!session.advance(Long.MAX_VALUE,()->true))if(Thread.currentThread().isInterrupted())throw new java.io.InterruptedIOException("卡片打包已中断");
+            return session.identity();
         }
-        byte[] preliminary = header(owner, name, world, identity, Files.size(body), 0);
-        long bodyOffset = 8L + 12 + imageHeader.size() + 12 + image.size() + 12 + preliminary.length;
-        byte[] metadata = header(owner, name, world, identity, Files.size(body), bodyOffset);
-        if (metadata.length > MAX_HEADER) throw new IOException("卡片说明超过限额");
-        try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(target)); InputStream in = Files.newInputStream(body)) {
-            out.writeLong(PNG_SIGNATURE); chunk(out, "IHDR", imageHeader.toByteArray(), imageHeader.size());
-            chunk(out, "IDAT", image.toByteArray(), image.size()); chunk(out, "qzHd", metadata, metadata.length);
-            int n;
-            while ((n = fill(in, buffer)) != 0) chunk(out, "qzBd", buffer, n);
-            chunk(out, "IEND", new byte[0], 0);
-        }
-        return identity;
     }
-    private static int fill(InputStream in, byte[] bytes) throws IOException {
-        int used = 0, n;
-        while (used < bytes.length && (n = in.read(bytes, used, bytes.length - used)) != -1) used += n;
-        return used;
+    /** PNG 段尺寸保持不变；每次只复制/散列固定小块，一个段可以跨多个响应片。 */
+    public static final class WriteSession implements java.io.Closeable {
+        private final Path body,target;
+        private final UUID id,owner;
+        private final String name,world;
+        private final long length;
+        private final MessageDigest hash=sha256();
+        private final byte[] buffer=new byte[64*1024];
+        private final CRC32 crc=new CRC32();
+        private InputStream input;
+        private DataOutputStream output;
+        private BlueprintIdentity identity;
+        private long hashed,remaining;
+        private int phase,blockRemaining;
+        private boolean closed;
+        public WriteSession(Path body,Path target,CaptureRequest request)throws IOException{this(body,target,request.id,request.owner,request.name,request.world);}
+        public WriteSession(Path body,Path target,UUID id,UUID owner,String name,String world)throws IOException{
+            this.body=body;this.target=target;this.id=id;this.owner=owner;this.name=name;this.world=world;
+            length=Files.size(body);input=Files.newInputStream(body);
+        }
+        public long revision(){return hashed+(phase==0?0:length-remaining)+phase;}
+        public String progress(){return "散列bytes="+hashed+"/"+length+"，打包bytes="+(phase==0?0:length-remaining)+"/"+length;}
+        public BlueprintIdentity identity(){if(phase!=2)throw new IllegalStateException("卡片打包尚未完成");return identity;}
+        private void beginCard()throws IOException{
+            identity=new BlueprintIdentity(id,hash.digest());
+            ByteArrayOutputStream imageHeader=new ByteArrayOutputStream();DataOutputStream ihdr=new DataOutputStream(imageHeader);
+            ihdr.writeInt(1);ihdr.writeInt(1);ihdr.writeByte(8);ihdr.writeByte(6);ihdr.writeByte(0);ihdr.writeByte(0);ihdr.writeByte(0);
+            ByteArrayOutputStream image=new ByteArrayOutputStream();
+            try(DeflaterOutputStream compressed=new DeflaterOutputStream(image)){compressed.write(new byte[]{0,80,100,120,(byte)255});}
+            byte[] preliminary=header(owner,name,world,identity,length,0);
+            long offset=8L+12+imageHeader.size()+12+image.size()+12+preliminary.length;
+            byte[] metadata=header(owner,name,world,identity,length,offset);
+            if(metadata.length>MAX_HEADER)throw new IOException("卡片说明超过限额");
+            output=new DataOutputStream(Files.newOutputStream(target));
+            output.writeLong(PNG_SIGNATURE);chunk(output,"IHDR",imageHeader.toByteArray(),imageHeader.size());
+            chunk(output,"IDAT",image.toByteArray(),image.size());chunk(output,"qzHd",metadata,metadata.length);
+            input=Files.newInputStream(body);remaining=length;phase=1;
+        }
+        public boolean advance(long deadline,java.util.function.BooleanSupplier active)throws IOException{
+            if(phase==2)return true;if(closed)throw new IOException("卡片打包会话已关闭");
+            boolean attempted=false;
+            while(active.getAsBoolean()&&!Thread.currentThread().isInterrupted()&&(!attempted||System.nanoTime()<deadline)){
+                attempted=true;
+                if(phase==0){
+                    int count=input.read(buffer);
+                    if(count<0){input.close();input=null;if(hashed!=length)throw new IOException("打包期间本体长度变化");beginCard();}
+                    else{hash.update(buffer,0,count);hashed=Math.addExact(hashed,count);}
+                }else{
+                    if(blockRemaining==0){
+                        if(remaining==0){
+                            if(input.read()!=-1)throw new IOException("打包期间本体长度变化");
+                            chunk(output,"IEND",new byte[0],0);close();phase=2;return true;
+                        }
+                        blockRemaining=(int)Math.min(BLOCK_SIZE,remaining);
+                        byte[] type="qzBd".getBytes(StandardCharsets.US_ASCII);output.writeInt(blockRemaining);output.write(type);crc.reset();crc.update(type);
+                    }
+                    int count=input.read(buffer,0,Math.min(buffer.length,blockRemaining));if(count<0)throw new IOException("打包期间本体被截断");
+                    output.write(buffer,0,count);crc.update(buffer,0,count);blockRemaining-=count;remaining-=count;
+                    if(blockRemaining==0)output.writeInt((int)crc.getValue());
+                }
+            }
+            return false;
+        }
+        @Override public void close()throws IOException{
+            if(closed)return;closed=true;IOException failure=null;
+            if(input!=null)try{input.close();}catch(IOException error){failure=error;}finally{input=null;}
+            if(output!=null)try{output.close();}catch(IOException error){if(failure==null)failure=error;else failure.addSuppressed(error);}finally{output=null;}
+            if(failure!=null)throw failure;
+        }
     }
     static byte[] header(UUID owner, String name, String world, BlueprintIdentity identity, long length, long offset) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream(); DataOutputStream out = new DataOutputStream(bytes);

@@ -1,6 +1,7 @@
 package club.heiqi.qz_architect.client.ui;
 
 import java.nio.file.Path;
+import club.heiqi.qz_architect.core.instance.InstanceSnapshot;
 import java.util.Collections;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.qz_architect.core.instance.Materials;
@@ -33,7 +34,7 @@ final class DesktopInstanceExample implements InstancePort,SingleplayerSession.B
 
     DesktopInstanceExample(ScenePageContext page,Path directory,Scenario scenario,PanelText text,club.heiqi.uilib.ui.scene.image.ImageService images){
         this.page=page;this.images=images;this.scenario=scenario;this.text=text;creative=scenario!=Scenario.SURVIVAL;
-        session=new SingleplayerSession(directory,page.domain()::enqueue,this);
+        session=new SingleplayerSession(directory,page.domain()::enqueue,page.domain()::enqueue,this);
         BlueprintIdentity content=new BlueprintIdentity(UUID.fromString("25c4a152-4898-4ac8-817e-19795728ebcf"),new byte[32]);
         long sx=24,sy=16,sz=32;
         facts=new InstanceFacts(id,UUID.fromString("e606c4c9-4bf1-43ef-9468-326e925cd483"),content,0,sx,sy,sz,1,
@@ -50,17 +51,17 @@ final class DesktopInstanceExample implements InstancePort,SingleplayerSession.B
     @Override public String materialName(MaterialDemand.Row material){return material.identity;}
     @Override public club.heiqi.uilib.ui.scene.image.ImageService images(){return images;}
     @Override public club.heiqi.uilib.ui.scene.image.ImageSource materialImage(MaterialDemand.Row material){return SAMPLE_ICON;}
-    @Override public void materialDemand(UUID instance,String query,String cursor,
+    @Override public SingleplayerSession.Query materialDemand(UUID instance,String query,String cursor,
             Consumer<SingleplayerSession.Outcome<MaterialDemand.Page>> reply){
         require(instance);
-        if(!facts.contentAvailable()){reply.accept(SingleplayerSession.Outcome.failed(facts.contentProblem));return;}
-        reply.accept(SingleplayerSession.Outcome.ok(materials.demand(query,cursor)));
+        if(!facts.contentAvailable()){reply.accept(SingleplayerSession.Outcome.failed(facts.contentProblem));return SingleplayerSession.Query.NONE;}
+        reply.accept(SingleplayerSession.Outcome.ok(materials.demand(query,cursor)));return SingleplayerSession.Query.NONE;
     }
-    @Override public void materialPreparation(UUID instance,String query,club.heiqi.qz_architect.core.material.MaterialPreparation.Filter filter,String cursor,
+    @Override public SingleplayerSession.Query materialPreparation(UUID instance,String query,club.heiqi.qz_architect.core.material.MaterialPreparation.Filter filter,String cursor,
             Consumer<SingleplayerSession.Outcome<club.heiqi.qz_architect.core.material.MaterialPreparation.Page>> reply){
         require(instance);
-        if(!facts.contentAvailable()){reply.accept(SingleplayerSession.Outcome.failed(facts.contentProblem));return;}
-        reply.accept(SingleplayerSession.Outcome.ok(materials.preparation(query,filter,cursor,materialLocked())));
+        if(!facts.contentAvailable()){reply.accept(SingleplayerSession.Outcome.failed(facts.contentProblem));return SingleplayerSession.Query.NONE;}
+        reply.accept(SingleplayerSession.Outcome.ok(materials.preparation(query,filter,cursor,materialLocked())));return SingleplayerSession.Query.NONE;
     }
     private boolean materialLocked(){return session.constructionBusy(id);}
     @Override public void materials(UUID instance,String cursor,Consumer<SingleplayerSession.Outcome<Materials.Page>> reply){
@@ -93,7 +94,7 @@ final class DesktopInstanceExample implements InstancePort,SingleplayerSession.B
         // 本地样例错误随语言重发事实；游戏服务端错误仍保留原文。
         facts=new InstanceFacts(facts.id,facts.owner,facts.content,facts.dimension,facts.sizeX,facts.sizeY,facts.sizeZ,Math.incrementExact(facts.revision),facts.transform,facts.display,facts.opacity,text.text("desktop_missing_detail"),facts.construction);publish();
     }
-    private void publish(){session.publishInstances(facts==null?Collections.emptyList():Collections.singletonList(facts));}
+    private void publish(){session.publishInstances(facts==null?InstanceSnapshot.empty():InstanceSnapshot.empty().append(facts));}
     private void require(UUID instance){if(facts==null||!id.equals(instance))throw new IllegalArgumentException("桌面样例实例已移除");}
     @Override public void configureConstruction(UUID instance,ConstructionConfig config,Consumer<SingleplayerSession.Outcome<UUID>> reply){
         require(instance);if(materialLocked())throw new IllegalArgumentException(text.text("order_locked"));facts=facts.construction(config);publish();reply.accept(SingleplayerSession.Outcome.ok(id));

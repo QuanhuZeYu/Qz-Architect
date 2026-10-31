@@ -199,7 +199,7 @@ public final class BuildJob implements JobScheduler.Job {
             if(!exhausted&&(active==null||!active.segment.exhausted))prefetch();
             if(active!=null){
                 if(preparing!=null&&preparing.reading!=null)hostWhileBackgroundSteps++;
-                if(!advanceConstruction(active.segment.rows.get(active.cursor)))return JobStep.WAIT;
+                if(!advanceConstruction(active.segment.rows.get(active.cursor),deadline))return JobStep.CONTINUE;
                 active.cursor++;processed=Math.incrementExact(processed);dirty=true;return JobStep.CONTINUE;
             }
             if(exhausted){
@@ -216,36 +216,31 @@ public final class BuildJob implements JobScheduler.Job {
         if(preparing.reading!=null||preparing.segment!=null)return;
         if(preparing.minimum>budget.limit())throw new IOException("单项生存建造资料超过当前快照额度");
         long maximum=Math.max(preparing.minimum,budget.limit()/2);
-        long held=budget.acquire(this,preparing.minimum,maximum);if(held==0)return;
-        Batch batch=preparing;batch.held=held;
-        // 首批及时交给宿主；后续读取在本批额度内合并，后台时间片和宿主交接边界各负其责。
-        // 增量归本批持有，Future 终结后接收一次；取消后仍保留此前完成片段的分类。
-        final boolean first=batches==0;readTickets++;
-        batch.reading=lane.submit(new Callable<Segment>(){
-            private final List<Work> rows=new ArrayList<>();
-            private long bytes;
-            @Override public Segment call()throws IOException{
-                long available=held-bytes;readSlices++;Segment segment=backend.next(available,Math.max(1,readBudget.getAsLong()));
-                if(segment.bytes<0||segment.bytes>available||!segment.rows.isEmpty()&&segment.bytes==0)throw new IOException("生存建造批次额度无效");
-                if(segment.rows.isEmpty())emptyReadSlices++;
-                long skipped=Math.addExact(batch.readSkipped,segment.skipped),references=Math.addExact(batch.readReferences,segment.references);
-                batch.readTotal=segment.total;batch.readSkipped=skipped;batch.readReferences=references;
-                rows.addAll(segment.rows);bytes=Math.addExact(bytes,segment.bytes);
-                return new Segment(rows,bytes,segment.minimum,segment.exhausted,segment.total,skipped,references);
-            }
+        if(preparing.held<preparing.minimum){
+            long added=budget.acquire(this,preparing.minimum-preparing.held,Math.max(preparing.minimum-preparing.held,maximum-preparing.held));
+            if(added==0)return;preparing.held=Math.addExact(preparing.held,added);
+        }
+        Batch batch=preparing;final long held=batch.held;readTickets++;
+        // 空片可持有共同组成游标；其bytes是本片当前保留值，续片覆盖而不重复累计。
+        batch.reading=lane.submit(()->{
+            readSlices++;Segment segment=backend.next(held,Math.max(1,readBudget.getAsLong()));
+            if(segment.bytes<0||segment.bytes>held||!segment.rows.isEmpty()&&segment.bytes==0)throw new IOException("生存建造批次额度无效");
+            if(segment.rows.isEmpty())emptyReadSlices++;
+            long skipped=Math.addExact(batch.readSkipped,segment.skipped),references=Math.addExact(batch.readReferences,segment.references);
+            batch.readTotal=segment.total;batch.readSkipped=skipped;batch.readReferences=references;
+            return new Segment(segment.rows,segment.bytes,segment.minimum,segment.exhausted,segment.total,skipped,references);
         },segment->{
-            boolean again=state==State.RUNNING&&!segment.exhausted&&Math.max(1,segment.minimum)<=held-segment.bytes
-                &&(!first||segment.rows.isEmpty());
+            boolean again=state==State.RUNNING&&!segment.exhausted&&segment.rows.isEmpty()&&Math.max(1,segment.minimum)<=held;
             if(again)readContinuations++;return again;
         },1,false,false);
         if(active!=null)prefetchBatches++;
     }
-    /** 每项独立核对与结算；现场和放置错误只结束该项，来源读取和核心不变量错误由作业负责。 */
-    private boolean advanceConstruction(Work item){
+    /** 每项独立核对与结算；预期缺口结束该项，读取失败与写入结果未知停止整轮并保留现场和预扣。 */
+    private boolean advanceConstruction(Work item,long deadline){
         if(item.capability==null){blocked(ConstructionData.Status.UNSUPPORTED,item,"尚无内容安装解释");return true;}
         ConstructionData.Actual current;
-        try{if(!source.prepare(item.target))return false;current=source.read(item.target);}
-        catch(IOException|RuntimeException error){problem(item,error);return true;}
+        try{if(!source.prepare(item.target,deadline))return false;current=source.read(item.target);}
+        catch(IOException|RuntimeException error){problem(item,error);failed(new IOException("施工现场读取失败",error));return true;}
         ConstructionCapability.Plan plan=item.capability.plan(item.content,current,ConstructionStatus.Mode.SURVIVAL,false);
         if(plan.result.status==ConstructionData.Status.SATISFIED){progress.complete(item.ordinal);satisfiedOnCheck=Math.incrementExact(satisfiedOnCheck);return true;}
         if(plan.action==null){blocked(plan.result.status,item,plan.result.reason);return true;}
@@ -254,9 +249,13 @@ public final class BuildJob implements JobScheduler.Job {
         try{
             materials.debit(plan.action);uncertainMaterials=Math.addExact(uncertainMaterials,debit);ConstructionCapability.Outcome outcome;
             try{outcome=source.execute(plan.action);}
-            catch(IOException|RuntimeException error){problem(item,error);return true;}
+            catch(IOException|RuntimeException error){
+                // 写入端口抛错后实际副作用未知；保留本次预扣并停止整轮，不继续安装后续项。
+                problem(item,error);failed(new IOException("安装结果未知，保留现场与预扣材料",error));return true;
+            }
             if(outcome.disposition==ConstructionCapability.Disposition.UNKNOWN){
-                problem(item,new IOException("安装结果待确认，保留现场与预扣材料："+outcome.reason));return true;
+                IOException error=new IOException("安装结果待确认，保留现场与预扣材料："+outcome.reason);
+                problem(item,error);failed(error);return true;
             }
             materials.settle(plan.action,outcome);account(plan.action,outcome);
             complete=outcome.completed;if(complete){progress.complete(item.ordinal);placedActions=Math.incrementExact(placedActions);}
@@ -303,11 +302,11 @@ public final class BuildJob implements JobScheduler.Job {
             catch(java.util.concurrent.CancellationException cancelled){/* 停止后的预取取消，仍归还整批预留。 */}
         }
         closeSource();
-        if(active!=null){release(active);active=null;}if(preparing!=null){release(preparing);preparing=null;}
         if(cleanup==null)cleanup=lane.submit(()->{backend.close();return null;},v->false,2,false,true);
         if(!cleanup.result.isDone())return JobStep.WAIT;
         RestoreWorkerLane.Ticket<Void> ticket=cleanup;cleanup=null;
         try{receive(ticket);}catch(ExecutionException error){recordFailure(error.getCause());}
+        if(active!=null){release(active);active=null;}if(preparing!=null){release(preparing);preparing=null;}
         finish();dirty=true;return JobStep.DONE;
     }
     public CompletableFuture<Void> shutdown(){
@@ -336,6 +335,7 @@ public final class BuildJob implements JobScheduler.Job {
     }
     private void finishShutdown(){
         cleanup.result.whenComplete((value,error)->{
+            if(active!=null){release(active);active=null;}if(preparing!=null){release(preparing);preparing=null;}
             if(error!=null)recordFailure(error);
             finish();measurement.finish(state.name(),diagnostics());
         });

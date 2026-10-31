@@ -42,6 +42,7 @@ public final class ConstructionBackend implements BuildJob.Backend {
     private BasicFileAttributes version;
     private List<ConstructionData.Target> candidates=Collections.emptyList();
     private int cursor;
+    private final ConstructionPreparation preparation=new ConstructionPreparation();
     private long ordinal,rows,bodyRows;
     private BodyReader.AttachmentScanCursor attachments;
     private RecordRef attachment;
@@ -91,8 +92,12 @@ public final class ConstructionBackend implements BuildJob.Backend {
             ConstructionData.Target candidate=candidates.get(cursor);
             // 每片只预留一份现场工作集，解码瞬时也不能借用它；空片不持有这份成本。
             long remaining=Math.max(0,available-bytes-worldWorkBytes);
-            ConstructionData.Prepared prepared=ConstructionPreparation.prepare(body,Collections.singletonList(candidate),remaining,ConstructionPreparation.TARGET_BYTES,interpreter,facts.transform);
-            minimum=Math.addExact(worldWorkBytes,prepared.minimum);if(prepared.targets.isEmpty())break;
+            ConstructionData.Prepared prepared=preparation.prepare(body,candidate,remaining,ConstructionPreparation.TARGET_BYTES,interpreter,facts.transform,deadline);
+            minimum=Math.addExact(worldWorkBytes,prepared.minimum);
+            if(prepared.targets.isEmpty()){
+                if(selected.isEmpty())bytes=prepared.bytes;else preparation.clear();
+                break;
+            }
             ConstructionData.Target target=prepared.targets.get(0);ContentRecord content=target.content;
             ConstructionData.Interpretation interpretation=target.interpretation;
             ConstructionData.Capability capability=registry.find(interpretation==null?content.contract:interpretation.identity);
@@ -128,7 +133,7 @@ public final class ConstructionBackend implements BuildJob.Backend {
         unchanged();return new BuildJob.Segment(Collections.emptyList(),0,minimum,exhausted,rows,skipped,references);
     }
     @Override public void close()throws IOException{
-        candidates=Collections.emptyList();cursor=0;
+        preparation.clear();candidates=Collections.emptyList();cursor=0;
         try{if(body!=null)body.close();}finally{body=null;
             if(!reported&&interpreter!=null){reported=true;contentLog.accept("instance="+facts.id+" observed="+ordinal+" explained="+explained+" gaps="+contentGaps+" otherGaps="+otherGaps);}
         }

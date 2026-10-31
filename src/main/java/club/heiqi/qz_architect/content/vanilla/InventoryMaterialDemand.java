@@ -28,7 +28,9 @@ public final class InventoryMaterialDemand {
 
     private static Resolution resolve(Unit unit, Items itemResolver) throws IOException {
         if (!unit.members.isEmpty()) return Resolution.unresolved();
-        SemanticValue inventory = field(unit.content.value, "data", SemanticValue.Type.PROPERTIES);
+        return resolveInventory(field(unit.content.value,"data",SemanticValue.Type.PROPERTIES),itemResolver);
+    }
+    public static Resolution resolveInventory(SemanticValue inventory,Items itemResolver)throws IOException{
         SemanticValue slots = field(inventory, "slots", SemanticValue.Type.INT);
         SemanticValue items = field(inventory, "items", SemanticValue.Type.LIST);
         if (slots == null || slots.bits() < 0 || items == null || inventory.propertyValues().size() != 2)

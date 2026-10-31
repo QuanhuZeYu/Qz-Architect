@@ -256,13 +256,17 @@ final class MalisisDoorsDoorModels {
 
     private static boolean garage(MalisisDoorsModelContext c, AppearanceMesh.Builder out) {
         int x = x(c), y = y(c), z = z(c), dir = c.metadata & 3;
-        int top = y, bottom = y;
-        // 邻接来自蓝图快照，扫描上界取已准备邻格数。
-        int limit = c.access.part.neighbors.size();
-        for (int i = 0; i < limit && top < Integer.MAX_VALUE && garageMatches(c, x, top + 1, z); i++) top++;
-        for (int i = 0; i < limit && bottom > Integer.MIN_VALUE && garageMatches(c, x, bottom - 1, z); i++) bottom--;
-        NBTTagCompound data = top == y ? c.data : c.access.fields(x, top, z);
-        boolean open = opened(data, c.access.getBlockMetadata(x, top, z));
+        club.heiqi.qz_architect.client.PreviewPart.Garage structure=c.access.part.garages.get(
+            new club.heiqi.qz_architect.client.PreviewPart.Key(x,y,z));
+        if(structure==null||structure.problem!=null)throw new MalisisDoorsModelContext.ModelUnavailable(
+            structure==null?"车库门完整结构关系未知":structure.problem);
+        if(structure.top.x!=x||structure.top.z!=z||structure.bottom.x!=x||structure.bottom.z!=z||structure.top.y<structure.bottom.y)
+            throw new MalisisDoorsModelContext.ModelUnavailable("当前宿主无法呈现车库门目标结构轴");
+        int top=Math.toIntExact(structure.top.y),bottom=Math.toIntExact(structure.bottom.y);
+        NBTTagCompound data=MalisisDoorsSnapshot.data(structure.data);
+        int topMetadata=c.access.part.blockContent.encode(structure.topState);
+        if(topMetadata<0)throw new MalisisDoorsModelContext.ModelUnavailable("当前宿主无法呈现车库门主格状态");
+        boolean open = opened(data,topMetadata);
         AppearanceMesh.Builder mesh = AppearanceMesh.builder();
         for (int side = 0; side < 6; side++) {
             IIcon icon = c.icon(c.block, (c.metadata & 7) | (y == top ? 8 : 0), side);
@@ -278,10 +282,6 @@ final class MalisisDoorsDoorModels {
         }
         c.transform(out, mesh.build(), setup);
         return true;
-    }
-
-    private static boolean garageMatches(MalisisDoorsModelContext c, int x, int y, int z) {
-        return c.access.getBlock(x, y, z) == c.block && (c.access.getBlockMetadata(x, y, z) & 3) == (c.metadata & 3);
     }
 
     private static int x(MalisisDoorsModelContext c) { return Math.toIntExact(c.context.getLocalX()); }

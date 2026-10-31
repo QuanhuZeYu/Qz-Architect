@@ -15,6 +15,7 @@ import club.heiqi.qz_architect.core.construction.ConstructionCapability.Placemen
 import club.heiqi.qz_architect.core.construction.ConstructionCapability.Outcome;
 import club.heiqi.qz_architect.core.construction.ConstructionCapability.Disposition;
 import club.heiqi.qz_architect.core.construction.ConstructionData.Actual;
+import club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation;
 import club.heiqi.qz_architect.core.construction.ConstructionData.Target;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.platform.forge.content.ForgeVanillaStateCodec;
@@ -40,12 +41,25 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         if(p[0]<-30000000||p[0]>=30000000||p[2]<-30000000||p[2]>=30000000||p[1]<0||p[1]>=world.getHeight())throw new IOException("建造世界坐标越界");
         return new int[]{Math.toIntExact(p[0]),Math.toIntExact(p[1]),Math.toIntExact(p[2])};
     }
+    private Target preparing;private boolean preparingWindow;private String preparationProblem="";
+    private List<int[]> regions=Collections.emptyList();
     @Override public boolean prepare(Target target)throws IOException{
+        return prepare(target,System.nanoTime()+club.heiqi.qz_architect.platform.forge.ForgeJobDriver.budgetNanos());
+    }
+    @Override public boolean prepare(Target target,long deadline)throws IOException{
         requireHost();if(world.captureBlockSnapshots)throw new IOException("世界正在捕获其他动作快照，不能发起建造");
-        int[] p=position(target);int minX=(p[0]-1)>>4,maxX=(p[0]+1)>>4,minZ=(p[2]-1)>>4,maxZ=(p[2]+1)>>4;
-        for(Target member:target.members){p=position(member);minX=Math.min(minX,(p[0]-1)>>4);maxX=Math.max(maxX,(p[0]+1)>>4);minZ=Math.min(minZ,(p[2]-1)>>4);maxZ=Math.max(maxZ,(p[2]+1)>>4);}
-        // 相邻格共用有界窗口与已有票据；宿主让出时由作业统一 release。
-        chunks.retainChunks(minX,minZ,maxX,maxZ);return true;
+        if(preparing!=target){
+            List<int[]> next=new ArrayList<>();region(next,target);
+            for(Target member:target.members)region(next,member);
+            regions=Collections.unmodifiableList(next);preparing=target;preparationProblem="";
+        }
+        // 自由组合可以相距很远；只准备各成员邻域，逐区块取得而不填满整组包围矩形。
+        preparingWindow=false;
+        try{boolean ready=chunks.retainRegions(regions,deadline);preparingWindow=!ready;return ready;}
+        catch(ForgeConstructionChunks.CapacityGap gap){preparationProblem=gap.getMessage();chunks.close();return true;}
+    }
+    private void region(List<int[]> result,Target target)throws IOException{
+        int[] p=position(target);result.add(new int[]{(p[0]-1)>>4,(p[2]-1)>>4,(p[0]+1)>>4,(p[2]+1)>>4});
     }
     private Actual at(Target target,int[] p)throws IOException{
         Block block=world.getBlock(p[0],p[1],p[2]);String name=(String)Block.blockRegistry.getNameForObject(block);
@@ -53,19 +67,38 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         boolean support=ForgeBlockInstallation.supported(world,p,target);
         int sourceToken=world.getBlockMetadata(p[0],p[1],p[2]);
         boolean tileEntity=world.getTileEntity(p[0],p[1],p[2])!=null;
-        return new Actual(target,name,content.observe(name,sourceToken,world.getTileEntity(p[0],p[1],p[2])), sourceToken,tileEntity,support,Collections.emptyList(),!tileEntity&&(block.isAir(world,p[0],p[1],p[2])||block.isReplaceable(world,p[0],p[1],p[2])));
+        Interpretation observed=content.observeContent(name,sourceToken,world.getTileEntity(p[0],p[1],p[2]));
+        String problem="";
+        if(target.interpretation!=null){
+            String installation=content.installationIdentity(target.interpretation);
+            Object available=installation==null?null:Block.blockRegistry.getObject(installation);
+            if(!(available instanceof Block)||!installation.equals(Block.blockRegistry.getNameForObject(available)))problem="当前宿主缺少目标方块安装能力";
+            else if(content.encode(target.interpretation)<0)problem="当前宿主不能编码目标语义姿态";
+            else {
+                for(club.heiqi.qz_architect.core.construction.ConstructionData.Material material:target.interpretation.materials){
+                    Object item=net.minecraft.item.Item.itemRegistry.getObject(material.identity);
+                    if(!(item instanceof net.minecraft.item.Item)||!material.identity.equals(net.minecraft.item.Item.itemRegistry.getNameForObject(item))){problem="当前宿主缺少目标材料物品能力："+material.identity;break;}
+                }
+            }
+        }
+        return new Actual(target,observed==null?content.semanticIdentity(name):observed.identity,
+            observed==null?null:observed.comparisonState(),sourceToken,tileEntity,support,Collections.emptyList(),
+            !tileEntity&&(block.isAir(world,p[0],p[1],p[2])||block.isReplaceable(world,p[0],p[1],p[2])),problem);
     }
     @Override public Actual read(Target target)throws IOException{
-        requireHost();boolean temporary=false;int[] p=position(target);if(!chunks.holds(p[0],p[2]))temporary=true;
-        for(Target member:target.members){int[] q=position(member);if(!chunks.holds(q[0],q[2]))temporary=true;}
-        if(temporary)prepare(target);
-        try{Actual current=at(target,p);List<Actual> members=new ArrayList<>();for(Target member:target.members)members.add(at(member,position(member)));
-            return new Actual(target,current.identity,current.state,current.sourceToken,current.tileEntity,current.solidSupport,members,current.replaceable);
-        }finally{if(temporary)chunks.close();}
+        requireHost();
+        if(preparing==target&&!preparationProblem.isEmpty())return new Actual(target,"",null,0,false,false,Collections.emptyList(),false,preparationProblem);
+        int[] p=position(target);if(!chunks.holds(p[0],p[2]))throw new IllegalStateException("建造现场在所需区块准备完成前读取");
+        Actual current=at(target,p);if(target.members.isEmpty())return current;
+        List<Actual> members=new ArrayList<>();for(Target member:target.members)members.add(at(member,position(member)));
+        return new Actual(target,current.identity,current.state,current.sourceToken,current.tileEntity,current.solidSupport,members,current.replaceable,current.problem);
     }
-    private static boolean same(Actual a,Actual b){return a.identity.equals(b.identity)&&a.sourceToken==b.sourceToken&&a.tileEntity==b.tileEntity&&a.solidSupport==b.solidSupport&&a.replaceable==b.replaceable;}
+    private static boolean same(Actual a,Actual b){return a.identity.equals(b.identity)&&java.util.Objects.equals(a.state,b.state)&&a.sourceToken==b.sourceToken&&a.tileEntity==b.tileEntity&&a.solidSupport==b.solidSupport&&a.replaceable==b.replaceable;}
     private static boolean air(Actual value){return value.identity.equals("minecraft:air")&&!value.tileEntity;}
-    private static boolean matches(Actual value,Placement target){return value.identity.equals(target.identity)&&target.state.equals(value.state)&&value.tileEntity==target.tileEntity;}
+    private static boolean matches(Actual value,Placement target){
+        club.heiqi.qz_architect.core.content.SemanticValue state=target.target.interpretation==null?target.state:target.target.interpretation.comparisonState();
+        return value.identity.equals(target.identity)&&state.equals(value.state)&&value.tileEntity==target.tileEntity;
+    }
     private static Outcome unchanged(String reason){return new Outcome(Disposition.UNCHANGED,false,Collections.emptyList(),Collections.emptyList(),reason);}
     @Override public Outcome execute(Action action)throws IOException{
         requireHost();if(world.captureBlockSnapshots)return unchanged("世界正在捕获其他动作，未发起写入");
@@ -78,12 +111,14 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             Actual before=at(member.target,p);if(!same(before,member.expected))return unchanged("现场已变化，未发起写入");
             allSatisfied&=matches(before,member);allAir&=before.replaceable;
             if(survival&&member.identity.equals("minecraft:air")&&!matches(before,member))return unchanged("生存建造保留目标空气格现场，未发起写入");
-            Block target=(Block)Block.blockRegistry.getObject(member.identity);
-            if(target==null||!member.identity.equals(Block.blockRegistry.getNameForObject(target)))throw new IOException("目标方块注册身份不可用："+member.identity);
-            int encoded=content.encode(member.identity,member.state);
-            if(encoded<0)throw new IOException("宿主版本不能编码目标语义状态："+member.identity);
-            metadata[prepared++]=encoded;metadataStorage.require(member.identity,encoded);
-            if(target.hasTileEntity(encoded)!=member.tileEntity)throw new IOException("目标状态与平台能力不符");
+            Interpretation intent=member.target.interpretation;
+            String installation=intent==null?member.identity:content.installationIdentity(intent);
+            Block target=installation==null?null:(Block)Block.blockRegistry.getObject(installation);
+            if(target==null||!installation.equals(Block.blockRegistry.getNameForObject(target)))return unchanged("目标方块安装能力不可用："+member.identity);
+            int encoded=intent==null?content.encode(member.identity,member.state):content.encode(intent);
+            if(encoded<0)return unchanged("宿主不能编码目标语义姿态："+member.identity);
+            metadata[prepared++]=encoded;metadataStorage.require(installation,encoded);
+            if(target.hasTileEntity(encoded)!=member.tileEntity)return unchanged("目标附加状态与宿主安装能力不符");
             boolean chest=member.identity.equals("minecraft:chest")||member.identity.equals("minecraft:trapped_chest");
             if(survival&&chest){
                 // 箱体安装回调会调整相邻箱体朝向；生存安装遇到邻箱时保留整组现场。
@@ -112,7 +147,8 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             accepted|=written;mutated|=!same(before,at(member.target,p));
             if(written&&world.getBlock(p[0],p[1],p[2])==blocks.get(i)){
                 world.setBlockMetadataWithNotify(p[0],p[1],p[2],metadata[i],0);
-                if(member.tileEntity)ForgeBlockInstallation.configure(world.getTileEntity(p[0],p[1],p[2]),member.identity,member.state,metadata[i]);
+                if(member.tileEntity)ForgeBlockInstallation.configure(world.getTileEntity(p[0],p[1],p[2]),
+                    (String)Block.blockRegistry.getNameForObject(blocks.get(i)),member.state,metadata[i]);
             }
         }
         for(int i=0;i<action.placements.size();i++){int[] p=positions.get(i);world.markBlockForUpdate(p[0],p[1],p[2]);world.notifyBlocksOfNeighborChange(p[0],p[1],p[2],blocks.get(i));}
@@ -122,6 +158,6 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         if(!accepted&&!mutated&&unchanged)return unchanged("平台拒绝写入且现场保持原状");
         return new Outcome(Disposition.UNKNOWN,false,Collections.emptyList(),Collections.emptyList(),"安装组结果不明，保留现场，已扣材料不退");
     }
-    @Override public void release(){if(Thread.currentThread()!=host)throw new IllegalStateException("区块释放必须在宿主线程");chunks.close();}
-    @Override public void close(){release();closed=true;}
+    @Override public void release(){if(Thread.currentThread()!=host)throw new IllegalStateException("区块释放必须在宿主线程");if(preparingWindow)return;preparing=null;regions=Collections.emptyList();preparationProblem="";chunks.close();}
+    @Override public void close(){preparingWindow=false;try{release();}finally{closed=true;}}
 }

@@ -20,7 +20,9 @@ public final class ForgeInventoryMaterialItems {
             || identity.text().length() > MaterialDemand.MAX_IDENTITY_LENGTH || count.bits() <= 0 || damage.bits() < 0) return null;
         SemanticValue source = field(item, "source", SemanticValue.Type.PROPERTIES);
         NBTTagCompound extra;
-        if (source == null) {
+        SemanticValue properties=field(item,"properties",SemanticValue.Type.PROPERTIES);
+        if(properties!=null){extra=ForgeSemanticNbt.compound(properties);}
+        else if (source == null) {
             SemanticValue plain = field(item, "plain", SemanticValue.Type.BOOLEAN);
             if (plain == null || plain.bits() == 0) return null;
             extra = new NBTTagCompound();

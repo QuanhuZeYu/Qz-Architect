@@ -1,13 +1,10 @@
 package club.heiqi.qz_architect.client.appearance;
 
-import club.heiqi.qz_architect.client.PreviewPart;
 import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsContracts;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.SemanticValue;
-import club.heiqi.qz_architect.core.space.SpatialTransform;
-import club.heiqi.qz_architect.platform.forge.content.MalisisDoorsStateCodec;
 
-/** MalisisDoors 自行解释来源身份、组成与外观资料需求，图形与世界仍各在所属域。 */
+/** MalisisDoors 选择外观提供者；内容、状态和资料统一消费共同目标输出。 */
 final class MalisisDoorsAppearanceTransform {
     private MalisisDoorsAppearanceTransform(){}
     static void register(String name){
@@ -17,21 +14,8 @@ final class MalisisDoorsAppearanceTransform {
             // 语义合同直接标识提供者；重名来源沿用已提取的模组独立快照裁决。
             boolean semantic=ContentRecord.ENTRY.equals(record.ref.partition)&&MalisisDoorsContracts.contract(record.contract)!=null;
             if(!semantic&&!name.startsWith("malisisdoors:")&&AppearanceSnapshots.field(data,"raw")==null)
-                return previous==null?new AppearanceTransforms.Result(record,data,null):previous.transform(part,key,record,transform);
-            return transform(part,key,record,transform,data);
+                return previous==null?VanillaAppearanceTransform.transform(part,key,record,transform):previous.transform(part,key,record,transform);
+            return VanillaAppearanceTransform.transform(part,key,record,transform);
         });
-    }
-    private static AppearanceTransforms.Result transform(PreviewPart part,PreviewPart.Key key,ContentRecord record,SpatialTransform transform,SemanticValue data){
-        String identity=identity(record);int before=metadata(record);
-        if(identity==null||before<0||MalisisDoorsContracts.source(identity)==null)return new AppearanceTransforms.Result(record,data,null);
-        String problem=MalisisDoorsSnapshot.transformProblem(identity,data);
-        if(problem!=null)return new AppearanceTransforms.Result(record,data,problem);
-        return VanillaAppearanceTransform.transform(part,key,record,transform);
-    }
-    private static String identity(ContentRecord record){
-        return record!=null&&ContentRecord.ENTRY.equals(record.ref.partition)?MalisisDoorsStateCodec.identity(record):ForgeAppearanceRecords.identity(record);
-    }
-    private static int metadata(ContentRecord record){
-        return record!=null&&ContentRecord.ENTRY.equals(record.ref.partition)?MalisisDoorsStateCodec.metadata(record):ForgeAppearanceRecords.metadata(record);
     }
 }

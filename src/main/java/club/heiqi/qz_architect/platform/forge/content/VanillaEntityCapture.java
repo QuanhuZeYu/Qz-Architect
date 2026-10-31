@@ -22,6 +22,8 @@ public final class VanillaEntityCapture {
             if (item==null) return false;
             // Pos 使用 Entity 的 posY+ySize 编码并原样保留；实际点采用宿主独立采集的位置。
             SemanticValue data=SemanticValue.properties(SemanticValue.property("item",item),
+                SemanticValue.property("properties",ForgeSemanticNbt.project(tag)),
+                SemanticValue.property("pose",club.heiqi.qz_architect.core.space.EntityPose.from(entity.x,entity.y,entity.z,entity.yaw,entity.pitch)),
                 SemanticValue.property("source",source(entity,entity.nbt)));
             assembler.entity(entity.source,entity.sequence,entity.x,entity.y,entity.z,entity.yaw,entity.pitch,VanillaContracts.DROPPED_ITEM,data);
             return true;
@@ -35,7 +37,12 @@ public final class VanillaEntityCapture {
                 || entity.x<0||entity.y<0||entity.z<0||entity.x>=batch.sizeX||entity.y>=batch.sizeY||entity.z>=batch.sizeZ) continue;
             Capability capability=registry.find(entity.identity);
             if (capability==null || !capability.interpret(entity,assembler))
-                assembler.entity(entity.source,entity.sequence,entity.x,entity.y,entity.z,entity.yaw,entity.pitch,"forge:entity_source",source(entity,entity.nbt));
+                assembler.entity(entity.source,entity.sequence,entity.x,entity.y,entity.z,entity.yaw,entity.pitch,"qz:entity",SemanticValue.properties(
+                    SemanticValue.property("identity",SemanticValue.text(entity.identity)),
+                    SemanticValue.property("properties",ForgeSemanticNbt.project(NbtSnapshot.decode(entity.nbt))),
+                    SemanticValue.property("pose",club.heiqi.qz_architect.core.space.EntityPose.from(entity.x,entity.y,entity.z,entity.yaw,entity.pitch)),
+                    SemanticValue.property("semantic_gap",SemanticValue.text("该实体扩展尚未声明行为与宿主输出能力")),
+                    SemanticValue.property("source",source(entity,entity.nbt))));
         }
     }
     private static SemanticValue source(ForgeCaptureSource.EntityCell entity,byte[] nbt) {

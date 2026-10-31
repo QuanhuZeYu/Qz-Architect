@@ -108,7 +108,9 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
             String machine = club.heiqi.qz_architect.platform.forge.content.GregTechCapture.basicMachineName(tile);
             // 逐格保守计入 Cell、集合引用与共享身份字符串；实现身份按 8 字节引用、32 字节字符串结构及 UTF-16 正文计费。
             // NBT 另计复制与序列化缓冲余量。
-            long base = 200L + identity.length() * 2L + version.length() * 2L + implementation.length() * 2L + (machine == null ? 0 : machine.length() * 2L);
+            club.heiqi.qz_architect.core.content.SemanticValue relations=identity.equals("malisisdoors:garage_door")?garageRelations(chunk,block,metadata,x,y,z):null;
+            int inventorySlots=tile instanceof net.minecraft.inventory.IInventory?((net.minecraft.inventory.IInventory)tile).getSizeInventory():-1;
+            long base = 208L + identity.length() * 2L + version.length() * 2L + implementation.length() * 2L + (machine == null ? 0 : machine.length() * 2L)+(relations==null?0:relations.memoryBytes());
             if (base > availableBytes - occupied) {
                 if (!cells.isEmpty()) break;
                 throw tooLarge(x, y, z, availableBytes);
@@ -126,12 +128,23 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
                 nbt = bytes.bytes();
             }
             occupied += base + (nbt == null ? 0 : nbt.length * 4L);
-            cells.add(new Cell(identity, metadata, nbt, version, x - (long) request.minX, y - (long) request.minY, z - (long) request.minZ, machine, implementation)); cursor++; collected = Math.incrementExact(collected);
+            cells.add(new Cell(identity, metadata, nbt, version, x - (long) request.minX, y - (long) request.minY, z - (long) request.minZ, machine, implementation,inventorySlots,relations)); cursor++; collected = Math.incrementExact(collected);
         }
         if (cells.isEmpty()) return null;
         Batch batch = new Batch(px, py, pz, start, total, cells.toArray(new Cell[0]), occupied);
 
         return batch;
+    }
+    private club.heiqi.qz_architect.core.content.SemanticValue garageRelations(Chunk chunk,Block block,int metadata,int x,int y,int z){
+        java.util.Map<String,club.heiqi.qz_architect.core.content.SemanticValue> fields=new java.util.TreeMap<>();boolean complete=true;
+        long lx=x-(long)request.minX,ly=y-(long)request.minY,lz=z-(long)request.minZ;
+        for(int direction:new int[]{-1,1}){int adjacent=y+direction;ExtendedBlockStorage[] sections=chunk.getBlockStorageArray();ExtendedBlockStorage section=adjacent>=0&&(adjacent>>4)<sections.length?sections[adjacent>>4]:null;
+            if(section==null||section.getBlockByExtId(x&15,adjacent&15,z&15)!=block||(section.getExtBlockMetadata(x&15,adjacent&15,z&15)&3)!=(metadata&3))continue;
+            if(adjacent<request.minY||adjacent>request.maxY){complete=false;continue;}
+            fields.put(direction<0?"below":"above",club.heiqi.qz_architect.core.content.SemanticValue.properties(club.heiqi.qz_architect.core.content.SemanticValue.property("x",club.heiqi.qz_architect.core.content.SemanticValue.longValue(lx)),club.heiqi.qz_architect.core.content.SemanticValue.property("y",club.heiqi.qz_architect.core.content.SemanticValue.longValue(ly+direction)),club.heiqi.qz_architect.core.content.SemanticValue.property("z",club.heiqi.qz_architect.core.content.SemanticValue.longValue(lz))));
+        }
+        fields.put("complete",club.heiqi.qz_architect.core.content.SemanticValue.bool(complete));
+        return club.heiqi.qz_architect.core.content.SemanticValue.properties(club.heiqi.qz_architect.core.content.SemanticValue.property("garage",club.heiqi.qz_architect.core.content.SemanticFields.value(fields)));
     }
     private boolean emptyPage(long deadline)throws IOException {
         int minX=Math.toIntExact(request.minX+px*BodyWriter.PAGE_SIZE),minY=Math.toIntExact(request.minY+py*BodyWriter.PAGE_SIZE),minZ=Math.toIntExact(request.minZ+pz*BodyWriter.PAGE_SIZE);
@@ -258,12 +271,17 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
         public final long x, y, z;
         public final int metadata;
         public final byte[] nbt;
+        public final int inventorySlots;
+        public final club.heiqi.qz_architect.core.content.SemanticValue relations;
         Cell(String identity, int metadata, byte[] nbt, String modVersion, long x, long y, long z, String machineName) {
             this(identity,metadata,nbt,modVersion,x,y,z,machineName,null);
         }
         Cell(String identity, int metadata, byte[] nbt, String modVersion, long x, long y, long z, String machineName, String implementation) {
+            this(identity,metadata,nbt,modVersion,x,y,z,machineName,implementation,-1,null);
+        }
+        Cell(String identity,int metadata,byte[] nbt,String modVersion,long x,long y,long z,String machineName,String implementation,int inventorySlots,club.heiqi.qz_architect.core.content.SemanticValue relations){
             this.identity=identity; this.metadata=metadata; this.nbt=nbt; this.modVersion=modVersion;
-            this.x=x; this.y=y; this.z=z; this.machineName=machineName; this.implementation=implementation;
+            this.x=x; this.y=y; this.z=z; this.machineName=machineName; this.implementation=implementation;this.inventorySlots=inventorySlots;this.relations=relations;
         }
     }
     public static final class EntityCell {

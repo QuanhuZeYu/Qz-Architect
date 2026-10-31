@@ -1,24 +1,25 @@
 package club.heiqi.qz_architect.platform.forge.construction;
 
 import java.io.IOException;
-import net.minecraft.item.Item;
 import net.minecraft.nbt.NBTTagCompound;
-import net.minecraft.nbt.NBTTagList;
 import club.heiqi.qz_architect.content.vanilla.VanillaContracts;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.RecordRefs;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.storage.ContentReader;
 import club.heiqi.qz_architect.platform.forge.content.NbtSnapshot;
-import club.heiqi.qz_architect.platform.forge.content.ForgeVanillaStateCodec;
+import club.heiqi.qz_architect.platform.forge.content.ForgeInventoryCodec;
 
-/** 优先使用完整来源；缺少完整来源时按已解释的原版字段重组，所需字段或契约解释失败时结束该格位恢复。 */
+/** 收集正式内容和来源备份；正式语义由共同核心解释，来源仅提供尚未覆盖的宿主字段。 */
 final class ForgeCreativeRestoreContent {
     static final class Cell {
         final String identity,implementation;final int metadata;final NBTTagCompound tag;
+        final ContentRecord semantic,sourceContext;final SemanticValue inventory;
         Cell(String identity,int metadata,NBTTagCompound tag){this(identity,metadata,tag,"");}
-        Cell(String identity,int metadata,NBTTagCompound tag,String implementation){
+        Cell(String identity,int metadata,NBTTagCompound tag,String implementation){this(identity,metadata,tag,implementation,null,null,null);}
+        Cell(String identity,int metadata,NBTTagCompound tag,String implementation,ContentRecord semantic,ContentRecord sourceContext,SemanticValue inventory){
             this.identity=identity;this.metadata=metadata;this.tag=tag;this.implementation=java.util.Objects.requireNonNull(implementation);
+            this.semantic=semantic;this.sourceContext=sourceContext;this.inventory=inventory;
         }
     }
     private ForgeCreativeRestoreContent(){}
@@ -62,61 +63,32 @@ final class ForgeCreativeRestoreContent {
         return cell(reader,x,y,z,body,attachments);
     }
     static Cell cell(ContentReader reader,long x,long y,long z,ContentRecord body,Attachments attachments)throws IOException {
-        SemanticValue[] annex=attachments.annex;
-        if(annex[0]!=null)return source(annex[0]);
-        if(body.ref.partition.equals(ContentRecord.SOURCE)){
-            if(!body.contract.equals("forge:block_source"))throw new IOException("未知方块来源契约："+body.contract);
-            return source(body.value);
-        }
-        if(attachments.unknown!=null)throw new IOException("旧来源尚不能重组附加契约："+attachments.unknown);
         if(body.ref.partition.equals(ContentRecord.COMPOSITE)){
-            ContentRecord member=null;
-            for(SemanticValue part:field(body.value,"parts").list()){
-                if(number(part,"x",SemanticValue.Type.LONG)==x&&number(part,"y",SemanticValue.Type.LONG)==y&&number(part,"z",SemanticValue.Type.LONG)==z){
-                    if(member!=null)throw new IOException("组合格位重复");member=reader.record(RecordRefs.read(field(part,"content")));
-                }
-            }
-            if(member==null)throw new IOException("组合缺少实际格位");body=member;
+            club.heiqi.qz_architect.core.construction.ConstructionData.Target position=
+                new club.heiqi.qz_architect.core.construction.ConstructionData.Target(x,y,z,body.ref);
+            body=club.heiqi.qz_architect.core.construction.ConstructionTargets.resolve(reader,position,body).content;
         }
-        if(!body.ref.partition.equals(ContentRecord.ENTRY))throw new IOException("格位缺少可恢复来源");
-        int metadata=metadata(body);Cell remaining=annex[1]==null?null:source(annex[1]);
-        if(remaining!=null&&(!remaining.identity.equals(body.contract)||remaining.metadata!=metadata))throw new IOException("来源与已解释方块状态矛盾");
-        NBTTagCompound tag=remaining==null?null:remaining.tag;
-        if(annex[2]!=null){
-            if(!body.contract.equals(VanillaContracts.CHEST)&&!body.contract.equals("minecraft:trapped_chest"))throw new IOException("未知库存所属方块");
-            if(tag==null)throw new IOException("旧箱体缺少原始TE来源");tag.setTag("Items",inventory(annex[2]));
-        }
-        return new Cell(body.contract,metadata,tag);
+        SemanticValue[] annex=attachments.annex;
+        SemanticValue backup=annex[0]!=null?annex[0]:body.ref.partition.equals(ContentRecord.SOURCE)?body.value:annex[1];
+        Cell saved=backup==null?null:source(backup);
+        ContentRecord context=backup==null?null:new ContentRecord(
+            new club.heiqi.qz_architect.core.content.RecordRef(ContentRecord.SOURCE,0),
+            "forge:block_source",backup);
+        NBTTagCompound tag=saved==null?null:saved.tag;
+        return new Cell(saved==null?body.contract:saved.identity,saved==null?0:saved.metadata,tag,"",body,context,annex[2]);
     }
-    private static int metadata(ContentRecord body)throws IOException {
-        int metadata=ForgeVanillaStateCodec.encode(body);
-        if(metadata<0)throw new IOException("宿主版本不能重组正式方块状态："+body.contract);
-        return metadata;
-    }
-    private static NBTTagList inventory(SemanticValue value)throws IOException {
-        if(number(value,"slots",SemanticValue.Type.INT)!=27)throw new IOException("未知箱体槽数");
-        NBTTagList list=new NBTTagList();boolean[] occupied=new boolean[27];
-        for(SemanticValue entry:field(value,"items").list()){
-            int slot=Math.toIntExact(number(entry,"slot",SemanticValue.Type.INT));if(slot<0||slot>=27||occupied[slot])throw new IOException("库存槽越界或重复");occupied[slot]=true;
-            NBTTagCompound item=item(field(entry,"item"));item.setByte("Slot",(byte)slot);list.appendTag(item);
-        }return list;
-    }
-    static NBTTagCompound item(SemanticValue value)throws IOException {
-        String identity=text(value,"identity");Item item=(Item)Item.itemRegistry.getObject(identity);
-        if(item==null||!identity.equals(Item.itemRegistry.getNameForObject(item)))throw new IOException("物品注册身份不可用："+identity);
-        int count=Math.toIntExact(number(value,"count",SemanticValue.Type.INT)),damage=Math.toIntExact(number(value,"damage",SemanticValue.Type.INT));
-        if(count<=0||count>127||damage<0||damage>32767)throw new IOException("旧物品语义超出来源NBT表示范围");
-        NBTTagCompound tag=raw(field(value,"source"));tag.setShort("id",(short)Item.getIdFromItem(item));tag.setByte("Count",(byte)count);tag.setShort("Damage",(short)damage);return tag;
-    }
-    static NBTTagCompound entity(ContentRecord record)throws IOException {
+    static NBTTagCompound item(SemanticValue value)throws IOException {return ForgeInventoryCodec.itemTag(value);}
+    static NBTTagCompound entity(ContentRecord record,club.heiqi.qz_architect.core.space.SpatialTransform transform)throws IOException {
         if(!record.ref.partition.equals(ContentRecord.ENTITY))throw new IOException("实体来源分区错误");
-        SemanticValue data=field(record.value,"data"),source;
-        if(record.contract.equals("forge:entity_source"))source=data;
-        else if(record.contract.equals(VanillaContracts.DROPPED_ITEM))source=field(data,"source");
-        else throw new IOException("实体缺少完整来源："+record.contract);
-        platform(source);NBTTagCompound tag=raw(field(source,"data"));String identity=text(source,"identity");
-        if(tag.hasKey("id",8)&&!identity.equals(tag.getString("id")))throw new IOException("实体来源身份矛盾");tag.setString("id",identity);
-        if(record.contract.equals(VanillaContracts.DROPPED_ITEM)&&!tag.hasKey("Item",10))tag.setTag("Item",item(field(data,"item")));
-        return tag;
+        SemanticValue data=field(record.value,"data");
+        SemanticValue saved=record.contract.equals("forge:entity_source")?data:optional(data,"source");
+        NBTTagCompound source=saved==null?null:raw(field(saved,"data"));
+        club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent host=
+            club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.snapshot();
+        club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation target=host.semantics().interpret(record,transform);
+        try{return host.encodeEntity(target,source);}
+        catch(club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.HostEncodingGap missing){
+            throw new club.heiqi.qz_architect.core.construction.CreativeRestoreJob.CapabilityGap(missing.getMessage(),missing);
+        }
     }
 }
