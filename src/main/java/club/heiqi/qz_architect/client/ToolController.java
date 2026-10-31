@@ -352,8 +352,9 @@ public final class ToolController {
         Minecraft mc = Minecraft.getMinecraft();
         Vec3 eye = mc.thePlayer.getPosition(1), look = mc.thePlayer.getLook(1);
         MovingObjectPosition hit = mc.thePlayer.rayTrace(mc.playerController.getBlockReachDistance(), 1);
+        // 命中方块本身作为蓝图基准格，包含地面或地基的蓝图沿目标格对齐。
         if (hit != null && hit.typeOfHit == MovingObjectPosition.MovingObjectType.BLOCK)
-            return new long[] { hit.blockX, Math.addExact((long) hit.blockY, 1), hit.blockZ };
+            return new long[] { hit.blockX, hit.blockY, hit.blockZ };
         return new long[] { (long) Math.floor(eye.xCoord + look.xCoord * 5),
             (long) Math.floor(eye.yCoord + look.yCoord * 5), (long) Math.floor(eye.zCoord + look.zCoord * 5) };
     }

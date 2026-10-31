@@ -117,18 +117,6 @@ final class MaterialGridView<T, K> {
         return node.own(() -> targets.remove(target, node));
     }
 
-    void focus(K item) {
-        SceneNode old = page.runtime()
-            .focusRouter()
-            .focused()
-            .get();
-        BooleanSupplier current = page.runtime()
-            .focusRouter()
-            .captureRange()::current;
-        pending = new Focus<>(new Target<>(item, "detail"), old, null, current);
-        reveal(item);
-    }
-
     private int gap() {
         return Math.max(6, PanelStyle.em(page) / 2);
     }

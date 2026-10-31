@@ -451,7 +451,6 @@ qz_architect.tools.materials_column_status=Status
 qz_architect.tools.materials_column_actions=Actions
 qz_architect.tools.materials_column_reference=Reference
 qz_architect.tools.materials_table=Materials table
-qz_architect.tools.materials_table_hint=One material per row. Select a row, then open Details to load or withdraw quantities. Scroll horizontally to view more columns.
 qz_architect.tools.materials_select_row=Select material: %s
 qz_architect.tools.materials_load_row=Load
 qz_architect.tools.materials_load_named=Load material: %s

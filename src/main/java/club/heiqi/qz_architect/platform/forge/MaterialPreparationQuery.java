@@ -11,17 +11,16 @@ import java.util.function.Supplier;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.world.WorldServer;
 
-import club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.qz_architect.core.material.MaterialPreparation;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession.Outcome;
 import club.heiqi.qz_architect.storage.construction.CompletionPages;
 
-/** 活跃订阅持有一页需求；库存只重叠合，动态在消费期间连续交付有界扫描轮次。 */
+/** 活跃订阅持有一页需求；库存只重叠合，所属事实失效后才交付下一轮有界扫描。 */
 final class MaterialPreparationQuery implements MaterialDemandService.Subscription {
 
-    private static final long REFRESH_NANOS = 500_000_000L;
+    private static final long OVERLAY_NANOS = 500_000_000L;
     private final MaterialDemandService demands;
     private final InstanceMaterialService supply;
     private final Supplier<InstanceFacts> current;
@@ -35,9 +34,9 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
     private InstanceDemandSelection selection;
     private MaterialDemandService.PreparedPage latest;
     private Consumer<Outcome<MaterialPreparation.Page>> reply;
-    private String query, requestedCursor;
+    private String query;
     private MaterialPreparation.Filter filter;
-    private long containerRevision = -1, nextRefresh, nextOverlay;
+    private long containerRevision = -1, nextOverlay;
     private boolean finished, observing, inFlight, stalePublished, resetting, resetPage;
     private QueryProbe probe;
 
@@ -62,7 +61,6 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
         this.query = query;
         this.filter = java.util.Objects.requireNonNull(filter);
         this.reply = reply;
-        requestedCursor = cursor;
         if (!observing) { demands.observe(this); observing = true; }
         round(cursor);
         return this;
@@ -118,7 +116,6 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
                                 return;
                             }
                             if (resetting) { resetPage = true; resetting = false; }
-                            nextRefresh = System.nanoTime() + REFRESH_NANOS;
                         }
                         latest = received;
                         publish(result);
@@ -150,7 +147,7 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
                 item.available, demand.complete && demand.unsupported == 0);
             if (filter.accepts(row)) rows.add(row);
         }
-        nextOverlay = System.nanoTime() + REFRESH_NANOS;
+        nextOverlay = System.nanoTime() + OVERLAY_NANOS;
         return new MaterialPreparation.Page(rows, containerRevision, demand.unresolved,
             locked.getAsBoolean() || !verified, demand.nextCursor, demand.complete, demands.publication(),
             demand.processedCells, demand.totalCells, demand.processedExtras, demand.totalExtras,
@@ -167,12 +164,10 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
                 || !latest.current() && !stalePublished)) {
                 publish(page());
             }
-            if (!inFlight && ((fixed.construction.tracking == Tracking.DYNAMIC && now >= nextRefresh)
-                || latest != null && !latest.current() && selection != null && selection.progressReady())) {
-                if (selection != null) { selection.invalidateHost(); selection.retireHost(); }
+            if (!inFlight && latest != null && !latest.current() && selection != null && selection.progressReady()) {
+                selection.invalidateHost();
                 selection = null;
                 // 游标只属于旧轮次；新世界快照从同一查询首页连续发布。
-                requestedCursor = null;
                 resetting = true;
                 round(null);
             }

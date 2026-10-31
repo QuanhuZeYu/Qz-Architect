@@ -299,8 +299,11 @@ public final class CompletionPages implements AutoCloseable {
             if (failure == null) failure = error; else failure.addSuppressed(error);
         }
         if (failure != null) { owner.failed = true; owner.failure = failure; throw failure; }
-        owner.persisted = confirmed;
-        owner.revision.version.value.incrementAndGet();
+        // checkpoint 只发布新完成事实的持久化边沿；空批次保持材料快照有效。
+        if (owner.persisted != confirmed) {
+            owner.persisted = confirmed;
+            owner.revision.version.value.incrementAndGet();
+        }
     }
 
     @Override
@@ -316,7 +319,6 @@ public final class CompletionPages implements AutoCloseable {
         if (writable) {
             if (failure == null && !owner.failed) { WRITERS.remove(path, owner); owner.revision.close(); }
             else owner.failed = true;
-            owner.revision.version.value.incrementAndGet();
         }
         if (failure != null) throw failure;
     }

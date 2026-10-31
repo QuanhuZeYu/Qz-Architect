@@ -21,8 +21,8 @@ final class StaticInstanceDemandSelection extends InstanceDemandSelection {
     private CompletionPages progress;
 
     StaticInstanceDemandSelection(InstanceFacts facts, Path progressRoot, MaterialDemandResolver.Snapshot resolver,
-        LongSupplier currentResolverRevision, Runnable wake) {
-        super(facts, progressRoot, resolver, currentResolverRevision, wake);
+        LongSupplier currentResolverRevision, LongSupplier currentContentRevision, Runnable wake) {
+        super(facts, progressRoot, resolver, currentResolverRevision, currentContentRevision, wake);
         progressPath = CompletionPages.file(progressRoot, facts);
         version = CompletionPages.observe(progressRoot, facts);
         revision = version.value();

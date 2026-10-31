@@ -26,17 +26,19 @@ abstract class InstanceDemandSelection implements MaterialDemandResolver.Selecti
     protected volatile long unsupported;
     protected volatile boolean changed, closed, finished;
     private final MaterialDemandResolver.Snapshot resolver;
-    private final LongSupplier currentResolverRevision;
-    private final long semanticRevision;
+    private final LongSupplier currentResolverRevision, currentContentRevision;
+    private final long semanticRevision, contentRevision;
     private final String key = UUID.randomUUID().toString(), basis;
     private final ConstructionPreparation preparation = new ConstructionPreparation();
     protected boolean readingPreparation;
 
     InstanceDemandSelection(InstanceFacts facts, Path progressRoot, MaterialDemandResolver.Snapshot resolver,
-        LongSupplier currentResolverRevision, Runnable wake) {
+        LongSupplier currentResolverRevision, LongSupplier currentContentRevision, Runnable wake) {
         this.facts = facts;
         this.resolver = resolver;
         this.currentResolverRevision = currentResolverRevision;
+        this.currentContentRevision = currentContentRevision;
+        contentRevision = currentContentRevision.getAsLong();
         this.wake = wake;
         basis = CompletionPages.file(progressRoot, facts).toString();
         semanticRevision = club.heiqi.qz_architect.core.content.ContentSemantics.currentRevision();
@@ -52,11 +54,16 @@ abstract class InstanceDemandSelection implements MaterialDemandResolver.Selecti
     @Override
     public boolean invalid() {
         return closed || changed || currentResolverRevision.getAsLong() != resolver.revision
+            || currentContentRevision.getAsLong() != contentRevision
             || semanticRevision != club.heiqi.qz_architect.core.content.ContentSemantics.currentRevision();
     }
 
     boolean closed() { return closed; }
     boolean scanning() { return !finished && !closed; }
+    boolean reusable(InstanceFacts current, Path progressRoot) {
+        return finished && !invalid() && tracking() == current.construction.tracking
+            && basis.equals(CompletionPages.file(progressRoot, current).toString());
+    }
     boolean progressReady() { return true; }
     protected boolean accepts() { return true; }
 

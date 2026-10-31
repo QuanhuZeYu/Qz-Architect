@@ -53,6 +53,8 @@ final class MaterialDemandService implements AutoCloseable {
             value.closeHost();
             return true;
         });
+        // 已完成快照归有界缓存拥有；搜索、分页、补料与重新打开页面复用同一事实依据。
+        for (InstanceDemandSelection value : selections) if (value.reusable(facts, progressRoot)) return value;
         // 已完成轮次只保留有界缓存的失效监听，扫描用途额度只计算在途流。
         int scanning = 0;
         for (InstanceDemandSelection value : selections) if (value.scanning()) scanning++;
@@ -60,8 +62,9 @@ final class MaterialDemandService implements AutoCloseable {
         MaterialDemandResolver.Snapshot fixed = resolver().snapshot();
         InstanceDemandSelection value = facts.construction.tracking
             == club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking.STATIC
-                ? new StaticInstanceDemandSelection(facts, progressRoot, fixed, resolver::revision, this::wake)
-                : new DynamicInstanceDemandSelection(facts, world, progressRoot, fixed, resolver::revision, this::wake);
+                ? new StaticInstanceDemandSelection(facts, progressRoot, fixed, resolver::revision, contentRevision::get, this::wake)
+                : new DynamicInstanceDemandSelection(facts, world, progressRoot, fixed, resolver::revision, contentRevision::get,
+                    this::wake);
         selections.add(value);
         return value;
     }
@@ -151,17 +154,6 @@ final class MaterialDemandService implements AutoCloseable {
             reply);
     }
 
-    Subscription matching(Path card, BlueprintIdentity identity, List<MaterialDemand.Row> candidates,
-        Consumer<Outcome<MaterialDemand.Page>> reply) {
-        List<MaterialDemand.Row> snapshot = new ArrayList<>(candidates);
-        return read(
-            identity,
-            fixed -> cache.matching(card, identity, fixed, snapshot),
-            false,
-            (page, keys) -> page,
-            reply);
-    }
-
     /** 不透明精确键由工作者逐项计算；宿主只按键查库存。 */
     static final class PreparedPage {
 
@@ -176,17 +168,6 @@ final class MaterialDemandService implements AutoCloseable {
             this.demand = demand;
             this.keys = java.util.Collections.unmodifiableList(new ArrayList<>(keys));
         }
-    }
-
-    Subscription preparation(Path card, BlueprintIdentity identity, String query, String cursor,
-        Consumer<Outcome<PreparedPage>> reply) {
-        return preparation(card, identity, query, cursor, false, reply);
-    }
-
-    /** 生成库存和自动结算只使用此入口，partial 从不交给执行方。 */
-    Subscription preparationExact(Path card, BlueprintIdentity identity, String query, String cursor,
-        Consumer<Outcome<PreparedPage>> reply) {
-        return preparation(card, identity, query, cursor, true, reply);
     }
 
     Subscription remaining(Path card, BlueprintIdentity identity, MaterialDemandResolver.Selection selection,
@@ -211,17 +192,6 @@ final class MaterialDemandService implements AutoCloseable {
             if (selection instanceof InstanceDemandSelection) ((InstanceDemandSelection) selection).retireHost();
             throw failure;
         }
-    }
-
-    private Subscription preparation(Path card, BlueprintIdentity identity, String query, String cursor,
-        boolean exactOnly, Consumer<Outcome<PreparedPage>> reply) {
-        validateQuery(query, cursor);
-        return read(
-            identity,
-            fixed -> cache.page(card, identity, fixed, query, cursor, exactOnly),
-            true,
-            PreparedPage::new,
-            reply);
     }
 
     private static void validateQuery(String query, String cursor) {
@@ -252,7 +222,7 @@ final class MaterialDemandService implements AutoCloseable {
             if (closed) throw new IllegalArgumentException("材料查询会话已关闭");
             if (requests.size() >= MAX_PENDING) {
                 if (selection != null) worker.execute(() -> {
-                    try { selection.close(); } catch (IOException error) { ServerRuntime.LOG.error("材料选择器释放失败", error); }
+                    try { closeUnused(selection); } catch (IOException error) { ServerRuntime.LOG.error("材料选择器释放失败", error); }
                 });
                 reply.accept(Outcome.failed("材料查询正在处理，请稍后重试"));
                 return () -> {};
@@ -270,6 +240,12 @@ final class MaterialDemandService implements AutoCloseable {
             scheduleLocked();
             return request;
         }
+    }
+
+    private static void closeUnused(MaterialDemandResolver.Selection selection) throws IOException {
+        // 请求尚未打开也可能引用已完成缓存；只有缓存淘汰可以关闭这份共享快照。
+        if (selection instanceof InstanceDemandSelection && ((InstanceDemandSelection) selection).finished) return;
+        selection.close();
     }
 
     private final class Request<T> implements Subscription {
@@ -358,7 +334,7 @@ final class MaterialDemandService implements AutoCloseable {
                 MaterialDemandCache.Query closing = reader;
                 reader = null;
                 closing.close();
-            } else if (selection != null && !terminal) selection.close();
+            } else if (selection != null && !terminal) closeUnused(selection);
         }
 
         Runnable delivery() {
@@ -457,7 +433,8 @@ final class MaterialDemandService implements AutoCloseable {
                     request.deliverPrepared(deadline);
                     if (!request.terminal && !request.cancelled) {
                         request.open();
-                        group.add(request);
+                        // 游标可采用同目标的另一份完成快照；工作片只合并实际共享的计算。
+                        if (group.isEmpty() || request.reader.selection() == group.get(0).reader.selection()) group.add(request);
                     }
                 } catch (IOException | RuntimeException failure) {
                     request.fail(failure);

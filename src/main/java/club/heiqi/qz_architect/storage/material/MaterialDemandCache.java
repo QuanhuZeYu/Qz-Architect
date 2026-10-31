@@ -60,15 +60,23 @@ public final class MaterialDemandCache implements AutoCloseable {
                 && (selection == null ? candidate.selection == null
                     : candidate.selection != null && selection.basis().equals(candidate.selection.basis()))) {
                 entry = candidate;
-                if (selection != null && selection != candidate.selection) selection.close();
                 break;
             }
         if (entry == null) entry = entry(card, identity, resolver, next != null, selection);
-        if (next != null && (!entry.done || !entry.id.equals(next.id)
+        if (next != null && (!entry.done || entry.invalid || !entry.id.equals(next.id)
+            || entry.resolverRevision != resolver.revision || !entry.stamp.equals(Stamp.read(card))
+            || entry.selection != null && entry.selection.invalid()
             || !next.proof.equals(digest(entry.secret + ":" + digest(query) + ":" + next.offset)))) throw stale();
+        // 游标接管只归还尚未入缓存的新用途；另一份完成缓存可能仍被其他请求引用。
+        if (selection != null && selection != entry.selection && !owns(selection)) selection.close();
         Query result = new Query(entry, query, next == null ? 0 : next.offset, exactOnly, null);
         entry.users.add(result);
         return result;
+    }
+
+    private boolean owns(MaterialDemandResolver.Selection selection) {
+        for (Entry entry : entries.values()) if (entry.selection == selection) return true;
+        return false;
     }
 
     /** 自动补料只在整个缓存和候选扫描都精确完成后回执。 */

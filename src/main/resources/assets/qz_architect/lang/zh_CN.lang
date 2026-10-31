@@ -451,7 +451,6 @@ qz_architect.tools.materials_column_status=状态
 qz_architect.tools.materials_column_actions=操作
 qz_architect.tools.materials_column_reference=总需参考
 qz_architect.tools.materials_table=材料表格
-qz_architect.tools.materials_table_hint=每种材料占一行；点击选择，详情中按数量补料或取回。列超出窗口时可横向滚动。
 qz_architect.tools.materials_select_row=选择材料：%s
 qz_architect.tools.materials_load_row=补料
 qz_architect.tools.materials_load_named=补充材料：%s

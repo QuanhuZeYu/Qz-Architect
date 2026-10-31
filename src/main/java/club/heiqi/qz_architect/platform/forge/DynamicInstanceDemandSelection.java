@@ -48,8 +48,9 @@ final class DynamicInstanceDemandSelection extends InstanceDemandSelection imple
     }
 
     DynamicInstanceDemandSelection(InstanceFacts facts, WorldServer world, Path progressRoot,
-        MaterialDemandResolver.Snapshot resolver, LongSupplier currentResolverRevision, Runnable wake) {
-        super(facts, progressRoot, resolver, currentResolverRevision, wake);
+        MaterialDemandResolver.Snapshot resolver, LongSupplier currentResolverRevision, LongSupplier currentContentRevision,
+        Runnable wake) {
+        super(facts, progressRoot, resolver, currentResolverRevision, currentContentRevision, wake);
         this.world = world;
         capabilities = content.construction(facts.transform);
         source = new ForgeConstructionWorld(facts, world, ConstructionStatus.Mode.SURVIVAL, content);
@@ -60,6 +61,12 @@ final class DynamicInstanceDemandSelection extends InstanceDemandSelection imple
         }
         world.addWorldAccess(this);
         net.minecraftforge.common.MinecraftForge.EVENT_BUS.register(this);
+    }
+
+    @Override
+    public boolean invalid() {
+        return super.invalid() || content.revision()
+            != club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.currentRevision();
     }
 
     @Override
@@ -151,7 +158,6 @@ final class DynamicInstanceDemandSelection extends InstanceDemandSelection imple
             } catch (IOException | IllegalArgumentException failure) {
                 unsupported++;
                 value.result = value.full.uncertain();
-                changed = true;
                 ServerRuntime.LOG.error("实例动态材料检查失败 instance=" + facts.id + " cell=" + value.target.x
                     + "," + value.target.y + "," + value.target.z, failure);
             }
@@ -176,6 +182,13 @@ final class DynamicInstanceDemandSelection extends InstanceDemandSelection imple
         source.close();
     }
 
+    // 调音仅标记 TileEntity 所属区块为脏，需从正式事件补足现场变化通知。
+    @cpw.mods.fml.common.eventhandler.SubscribeEvent(priority = cpw.mods.fml.common.eventhandler.EventPriority.LOWEST)
+    public void noteChanged(net.minecraftforge.event.world.NoteBlockEvent.Change event) {
+        if (event.world == world && (event.getNote() != event.oldNote || event.getOctave() != event.oldOctave))
+            dirty(event.x, event.y, event.z, event.x, event.y, event.z);
+    }
+
     @cpw.mods.fml.common.eventhandler.SubscribeEvent
     public void chunkLoaded(net.minecraftforge.event.world.ChunkEvent.Load event) { chunkChanged(event); }
     @cpw.mods.fml.common.eventhandler.SubscribeEvent
@@ -187,8 +200,11 @@ final class DynamicInstanceDemandSelection extends InstanceDemandSelection imple
     }
 
     private void dirty(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
-        if (observed != 0 && maxX >= low[0] && minX <= high[0] && maxY >= low[1] && minY <= high[1]
-            && maxZ >= low[2] && minZ <= high[2]) changed = true;
+        if (!changed && observed != 0 && maxX >= low[0] && minX <= high[0] && maxY >= low[1] && minY <= high[1]
+            && maxZ >= low[2] && minZ <= high[2]) {
+            changed = true;
+            wake.run();
+        }
     }
     @Override public void markBlockForUpdate(int x, int y, int z) { dirty(x, y, z, x, y, z); }
     @Override public void markBlockForRenderUpdate(int x, int y, int z) { dirty(x, y, z, x, y, z); }
