@@ -38,7 +38,7 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
     private String query, requestedCursor;
     private MaterialPreparation.Filter filter;
     private long containerRevision = -1, nextRefresh, nextOverlay;
-    private boolean finished, observing, inFlight, stalePublished;
+    private boolean finished, observing, inFlight, stalePublished, resetting, resetPage;
 
     MaterialPreparationQuery(MaterialDemandService demands, InstanceMaterialService supply,
         Supplier<InstanceFacts> current, EntityPlayerMP player, Path card, BooleanSupplier locked,
@@ -81,56 +81,71 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
             validate();
             if (selection == null) selection = demands.selection(fixed, world, progressRoot);
             inFlight = true;
+            // 先撤销上一页的操作资格，再接纳可能同步完成或失败的后继读取。
+            if (latest != null && latest.demand.complete) reply.accept(Outcome.ok(page()));
             MaterialDemandService.Subscription subscription = demands.remaining(card, fixed.content, selection,
                 query, cursor, false, outcome -> {
                     if (finished) return;
                     if (!outcome.success()) { fail(outcome.error); return; }
                     try {
                         validate();
-                        latest = outcome.value;
-                        if (latest.selection instanceof InstanceDemandSelection)
-                            selection = (InstanceDemandSelection) latest.selection;
-                        stalePublished = false;
-                        MaterialDemand.Page demand = latest.demand;
-                        if (demand.complete) {
-                            inFlight = false;
-                            reading = null;
-                            nextRefresh = System.nanoTime() + REFRESH_NANOS;
-                        }
-                        MaterialPreparation.Page result = page();
-                        if (demand.complete && result.rows.isEmpty() && demand.nextCursor != null) {
-                            round(demand.nextCursor);
+                        MaterialDemandService.PreparedPage received = outcome.value;
+                        if (received.selection instanceof InstanceDemandSelection)
+                            selection = (InstanceDemandSelection) received.selection;
+                        MaterialDemand.Page demand = received.demand;
+                        inFlight = !demand.complete;
+                        // 同一查询的后继轮次先在后台累积；完整显示页只由后继完整页替换。
+                        if (latest != null && latest.demand.complete && inFlight) {
+                            if (!stalePublished) reply.accept(Outcome.ok(page()));
                             return;
                         }
+                        MaterialPreparation.Page result = page(received, inFlight, resetPage || resetting);
+                        if (demand.complete) {
+                            reading = null;
+                            if (result.rows.isEmpty() && demand.nextCursor != null) {
+                                // 筛选尚有后续候选页时，旧显示页继续保留到真正可交付的结果。
+                                round(demand.nextCursor);
+                                return;
+                            }
+                            if (resetting) { resetPage = true; resetting = false; }
+                            nextRefresh = System.nanoTime() + REFRESH_NANOS;
+                        }
+                        latest = received;
                         reply.accept(Outcome.ok(result));
                     } catch (IOException | IllegalArgumentException failure) { fail(failure.getMessage()); }
                 });
             reading = inFlight ? subscription : null;
             if (finished) subscription.close();
-        } catch (IllegalArgumentException failure) { fail(failure.getMessage()); }
+        } catch (IOException | IllegalArgumentException failure) { fail(failure.getMessage()); }
     }
 
     private MaterialPreparation.Page page() throws IOException {
+        return page(latest, inFlight, resetPage);
+    }
+
+    private MaterialPreparation.Page page(MaterialDemandService.PreparedPage value, boolean scanning,
+        boolean firstPage) throws IOException {
         InstanceFacts facts = validate();
-        MaterialDemand.Page demand = latest.demand;
+        MaterialDemand.Page demand = value.demand;
         containerRevision = supply.revision(facts);
-        boolean current = latest.current();
+        boolean current = value.current();
         stalePublished = !current;
         long unverified = Math.max(demand.unverified, current ? 0 : 1);
         boolean verified = demand.complete && unverified == 0 && demand.unloaded == 0;
-        List<MaterialPreparation.Item> source = supply.preparation(facts, player, latest, MaterialPreparation.Filter.ALL);
+        boolean refreshing = demand.complete && (scanning || !current);
+        List<MaterialPreparation.Item> source = supply.preparation(facts, player, value, MaterialPreparation.Filter.ALL);
         List<MaterialPreparation.Item> rows = new ArrayList<>(source.size());
         for (MaterialPreparation.Item item : source) {
-            MaterialPreparation.Item value = new MaterialPreparation.Item(item.material, item.key, item.stored,
-                item.available, verified && demand.unsupported == 0);
-            if (filter.accepts(value)) rows.add(value);
+            MaterialPreparation.Item row = new MaterialPreparation.Item(item.material, item.key, item.stored,
+                item.available, demand.complete && demand.unsupported == 0);
+            if (filter.accepts(row)) rows.add(row);
         }
         nextOverlay = System.nanoTime() + REFRESH_NANOS;
         return new MaterialPreparation.Page(rows, containerRevision, demand.unresolved,
             locked.getAsBoolean() || !verified, demand.nextCursor, demand.complete, demands.publication(),
             demand.processedCells, demand.totalCells, demand.processedExtras, demand.totalExtras,
             demand.processedMergeRows, demand.tracking, demand.remaining, unverified, demand.unloaded,
-            demand.conflicts, demand.unsupported);
+            demand.conflicts, demand.unsupported, refreshing, firstPage);
     }
 
     void pump(long deadline) {
@@ -148,6 +163,7 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
                 selection = null;
                 // 游标只属于旧轮次；新世界快照从同一查询首页连续发布。
                 requestedCursor = null;
+                resetting = true;
                 round(null);
             }
         } catch (IOException | IllegalArgumentException failure) { fail(failure.getMessage()); }

@@ -56,9 +56,9 @@ final class MaterialWorkspaceView {
             actions,
             () -> text.text("refresh"),
             PanelStyle.ActionStyle.STANDARD,
-            SceneCommand.of(() -> supply.canRead() || model.canRead(), () -> {
+            SceneCommand.of(() -> supply.canRead() || model.canRefresh(), () -> {
                 if (supply.canRead()) supply.refresh();
-                if (model.canRead()) model.refresh();
+                if (model.canRefresh()) model.refresh();
             }));
         ui.button(
             actions,

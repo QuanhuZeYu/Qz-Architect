@@ -57,7 +57,10 @@ public final class MaterialPreparation {
         }
     }
 
-    /** 同一页数量在服务器宿主线程取得，转移携带该库存版本，筛选覆盖整个查询。 */
+    /**
+     * 同一显示页的数量在宿主线程取得，complete 表示该快照统计完整；后继重扫保留显示并置 refreshing。
+     * 当前操作资格由 locked 与校验未知量独立裁决，转移仍携带库存版本；resetPage 明确替换后的分页归属。
+     */
     public static final class Page {
 
         public final club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking tracking;
@@ -68,6 +71,10 @@ public final class MaterialPreparation {
         public final boolean locked, complete;
         public final long revision, processedCells, totalCells, processedExtras, totalExtras, processedMergeRows;
         public final String nextCursor;
+        /** 正在生成后继需求；已完成显示快照保留，材料操作资格独立关闭。 */
+        public final boolean refreshing;
+        /** 显示页来自订阅自动重算后的首页，客户端同步归还旧游标与页号。 */
+        public final boolean resetPage;
 
         public Page(List<Item> rows, long containerRevision, long unresolved, boolean locked, String nextCursor) {
             this(rows, containerRevision, unresolved, locked, nextCursor, true, 0, 0, 0, 0, 0, 0);
@@ -86,6 +93,28 @@ public final class MaterialPreparation {
             long totalExtras, long processedMergeRows,
             club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking tracking, boolean remaining,
             long unverified, long unloaded, long conflicts, long unsupported) {
+            this(rows, containerRevision, unresolved, locked, nextCursor, complete, revision, processedCells, totalCells,
+                processedExtras, totalExtras, processedMergeRows, tracking, remaining, unverified, unloaded, conflicts,
+                unsupported, false);
+        }
+
+        public Page(List<Item> rows, long containerRevision, long unresolved, boolean locked, String nextCursor,
+            boolean complete, long revision, long processedCells, long totalCells, long processedExtras,
+            long totalExtras, long processedMergeRows,
+            club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking tracking, boolean remaining,
+            long unverified, long unloaded, long conflicts, long unsupported, boolean refreshing) {
+            this(rows, containerRevision, unresolved, locked, nextCursor, complete, revision, processedCells, totalCells,
+                processedExtras, totalExtras, processedMergeRows, tracking, remaining, unverified, unloaded, conflicts,
+                unsupported, refreshing, false);
+        }
+
+        public Page(List<Item> rows, long containerRevision, long unresolved, boolean locked, String nextCursor,
+            boolean complete, long revision, long processedCells, long totalCells, long processedExtras,
+            long totalExtras, long processedMergeRows,
+            club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking tracking, boolean remaining,
+            long unverified, long unloaded, long conflicts, long unsupported, boolean refreshing, boolean resetPage) {
+            this.resetPage = resetPage;
+            this.refreshing = refreshing;
             this.tracking = java.util.Objects.requireNonNull(tracking);
             this.remaining = remaining;
             this.unverified = unverified;
@@ -104,7 +133,7 @@ public final class MaterialPreparation {
             this.rows = Collections.unmodifiableList(new ArrayList<>(rows));
             this.containerRevision = containerRevision;
             this.unresolved = unresolved;
-            this.locked = locked || !complete;
+            this.locked = locked || !complete || refreshing;
             this.nextCursor = nextCursor;
             this.complete = complete;
             this.revision = revision;

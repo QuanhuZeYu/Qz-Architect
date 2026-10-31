@@ -18,6 +18,11 @@ final class MaterialTrackingView {
         }, false);
         ui.text(parent, () -> {
             MaterialPreparation.Page page = model.snapshot.get();
+            return page == null || !page.remaining || !page.complete ? ""
+                : text.text(page.refreshing ? "materials_refreshing" : "materials_current");
+        }, true);
+        ui.text(parent, () -> {
+            MaterialPreparation.Page page = model.snapshot.get();
             return page == null || !page.remaining ? "" : text.text("materials_verification",
                 page.unverified, page.unloaded, page.conflicts, page.unsupported);
         }, true);

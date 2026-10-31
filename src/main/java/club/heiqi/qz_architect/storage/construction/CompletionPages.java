@@ -25,7 +25,13 @@ public final class CompletionPages implements AutoCloseable {
 
     private static final int MAGIC = 0x515a4350, HEADER = 16, PAGE_BYTES = 512, PAGE_BITS = PAGE_BYTES * 8;
     private static final int MAX_PAGES = 256;
-    public static final long WORK_BYTES = 64L * (PAGE_BYTES + 128) + 512;
+    /** 页缓存属于共享有界工作区；单项仅持有页引用与位编号，不重复占用页数组。 */
+    public static final long CACHE_BYTES = MAX_PAGES * (PAGE_BYTES + 128L);
+
+    public static long workBytes(ConstructionData.Target target) {
+        // 同时覆盖 pin 中两个临时去重集合、持久句柄、引用列表与装箱位编号。
+        return Math.addExact(256L, Math.multiplyExact(1L + target.members.size(), 256L));
+    }
     private static final java.util.concurrent.ConcurrentHashMap<Path, Owner> WRITERS = new java.util.concurrent.ConcurrentHashMap<>();
     private static final Map<Path, Version> VERSIONS = new LinkedHashMap<>();
     private static final class Version {

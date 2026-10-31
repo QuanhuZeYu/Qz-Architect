@@ -14,7 +14,6 @@ import club.heiqi.qz_architect.core.construction.BuildJob;
 import club.heiqi.qz_architect.core.construction.ConstructionCapability;
 import club.heiqi.qz_architect.core.construction.ConstructionData;
 import club.heiqi.qz_architect.core.construction.ConstructionOrder;
-import club.heiqi.qz_architect.core.construction.ConstructionTargets;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.ContentRegistry;
 import club.heiqi.qz_architect.core.content.RecordRef;
@@ -34,7 +33,7 @@ public final class ConstructionBackend implements BuildJob.Backend {
     private final BlueprintLibrary library;
     private final ContentRegistry<ConstructionData.Capability> registry;
     private final ConstructionOrder order;
-    private final long worldWorkBytes;
+    private final long cellBytes;
     private final Set<String> supportingAttachments;
     private final ConstructionData.Interpreter interpreter;
     private final java.util.function.Consumer<String> contentLog;
@@ -68,8 +67,8 @@ public final class ConstructionBackend implements BuildJob.Backend {
         this.interpreter = interpreter;
         this.contentLog = contentLog;
         if (cellBytes <= 0) throw new IllegalArgumentException("现场值的内存上界必须为正数");
-        // read 持有根与组成现场；execute 的 before 与写后 at 复核可同时驻留，再预留两个现场值。
-        worldWorkBytes = Math.multiplyExact(cellBytes, ConstructionTargets.MAX_MEMBERS + 3L);
+        // 宿主逐项执行，现场峰值按本批实际最大成员数计算；普通格位不承担64成员的最坏成本。
+        this.cellBytes = cellBytes;
         this.facts = facts;
         this.library = library;
         this.registry = registry;
@@ -169,15 +168,17 @@ public final class ConstructionBackend implements BuildJob.Backend {
     public BuildJob.Segment next(long available, long workNanos) throws IOException {
         unchanged();
         long deadline = System.nanoTime() + workNanos, bytes = 0, minimum = 512;
+        long worldBytes = Math.multiplyExact(cellBytes, 3L);
+        long pageBytes = completions == null ? 0 : CompletionPages.CACHE_BYTES;
         if (bodyDone) return supplementary(available, deadline);
         List<BuildJob.Work> selected = new ArrayList<>();
         while (selected.size() < MAXIMUM_ROWS) {
             active();
             if (!candidates()) break;
             ConstructionData.Target candidate = candidates.get(cursor);
-            // 每片只预留一份现场工作集，解码瞬时也不能借用它；空片不持有这份成本。
-            long progressBytes = completions == null ? 0 : CompletionPages.WORK_BYTES;
-            long remaining = Math.max(0, available - bytes - worldWorkBytes - progressBytes);
+            // 共享工作区每片预留一次；解码阶段也保留此前已选项目的现场峰值。
+            long progressBytes = completions == null ? 0 : CompletionPages.workBytes(candidate);
+            long remaining = Math.max(0, available - bytes - worldBytes - pageBytes - progressBytes);
             ConstructionData.Prepared prepared = preparation.prepare(
                 body,
                 candidate,
@@ -186,13 +187,22 @@ public final class ConstructionBackend implements BuildJob.Backend {
                 interpreter,
                 facts.transform,
                 deadline);
-            minimum = Math.addExact(Math.addExact(worldWorkBytes, progressBytes), prepared.minimum);
+            minimum = Math.addExact(Math.addExact(worldBytes, pageBytes),
+                Math.addExact(progressBytes, prepared.minimum));
             if (prepared.targets.isEmpty()) {
                 if (selected.isEmpty()) bytes = prepared.bytes;
                 else preparation.clear();
                 break;
             }
             ConstructionData.Target target = prepared.targets.get(0);
+            progressBytes = completions == null ? 0 : CompletionPages.workBytes(target);
+            long nextWorldBytes = Math.max(worldBytes, Math.multiplyExact(cellBytes, target.members.size() + 3L));
+            minimum = Math.addExact(Math.addExact(nextWorldBytes, pageBytes),
+                Math.addExact(progressBytes, prepared.minimum));
+            long needed = Math.addExact(Math.addExact(nextWorldBytes, pageBytes),
+                Math.addExact(bytes, Math.addExact(prepared.bytes, progressBytes)));
+            if (needed > available) break;
+            worldBytes = nextWorldBytes;
             ContentRecord content = target.content;
             ConstructionData.Interpretation interpretation = target.interpretation;
             ConstructionData.Capability capability = registry
@@ -227,7 +237,7 @@ public final class ConstructionBackend implements BuildJob.Backend {
             if (System.nanoTime() >= deadline) break;
         }
         if (bodyDone && ordinal != bodyRows) throw new IOException("生存建造格位没有覆盖完整蓝图");
-        if (!selected.isEmpty()) bytes = Math.addExact(bytes, worldWorkBytes);
+        if (!selected.isEmpty()) bytes = Math.addExact(bytes, Math.addExact(worldBytes, pageBytes));
         unchanged();
         return new BuildJob.Segment(selected, bytes, minimum, false, rows, 0, 0);
     }

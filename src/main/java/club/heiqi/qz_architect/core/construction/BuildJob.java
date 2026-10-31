@@ -145,6 +145,7 @@ public final class BuildJob implements JobScheduler.Job {
     private boolean opened, exhausted, buildOn, sourceClosed, dirty;
     private long processed, missing, conflicts, unsupported, problems, references;
     private long batches, prefetchBatches, hostWhileBackgroundSteps;
+    private long readHint = 512, maximumBatchRows, maximumBatchBytes;
     private long readTickets, readSlices, readContinuations, emptyReadSlices;
     private volatile State state = State.RUNNING;
     private CloseReason closeReason = CloseReason.NONE;
@@ -422,9 +423,12 @@ public final class BuildJob implements JobScheduler.Job {
                 budget.release(preparing.held - segment.bytes);
                 preparing.held = segment.bytes;
                 preparing.minimum = Math.max(1, segment.minimum);
+                readHint = preparing.minimum;
                 if (!segment.rows.isEmpty()) {
                     preparing.segment = segment;
                     batches++;
+                    maximumBatchRows = Math.max(maximumBatchRows, segment.rows.size());
+                    maximumBatchBytes = Math.max(maximumBatchBytes, segment.bytes);
                 } else if (segment.exhausted) {
                     exhausted = true;
                     release(preparing);
@@ -478,7 +482,9 @@ public final class BuildJob implements JobScheduler.Job {
         if (preparing == null) preparing = new Batch();
         if (preparing.reading != null || preparing.segment != null) return;
         if (preparing.minimum > budget.limit()) throw new IOException("单项生存建造资料超过当前快照额度");
-        long maximum = Math.max(preparing.minimum, budget.limit() / 2);
+        // 上一目标的下界只作温启动申请提示，真实硬门槛仍由当前目标声明。
+            long maximum = Math.max(preparing.minimum,
+                Math.max(budget.limit() / 2, Math.min(readHint, budget.limit())));
         if (preparing.held < preparing.minimum) {
             long added = budget.acquire(
                 this,
@@ -727,6 +733,12 @@ public final class BuildJob implements JobScheduler.Job {
         return "mode=SURVIVAL batches=" + batches
             + " prefetchBatches="
             + prefetchBatches
+            + " maximumBatchRows="
+            + maximumBatchRows
+            + " maximumBatchBytes="
+            + maximumBatchBytes
+            + " readHint="
+            + readHint
             + " readTickets="
             + readTickets
             + " readSlices="

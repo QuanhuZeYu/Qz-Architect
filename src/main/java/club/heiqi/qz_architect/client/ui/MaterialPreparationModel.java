@@ -76,15 +76,19 @@ final class MaterialPreparationModel implements AutoCloseable {
     }
 
     boolean canRead() {
-        return available() && !loading.get();
+        MaterialPreparation.Page page = snapshot.get();
+        return available() && !loading.get() && problem.get().isEmpty() && (page == null || !page.refreshing);
     }
+
+    boolean canRefresh() { return available() && !loading.get(); }
 
     boolean canTransfer() {
         MaterialPreparation.Page page = snapshot.get();
         InstanceFacts latest = session.instances().find(instance.id);
         return latest != null && latest.revision == targetRevision && latest.transform == targetTransform
             && latest.construction.tracking == tracking
-            && !reference.get() && active && canRead() && page != null && page.complete && !page.locked
+            && !reference.get() && active && canRead()
+            && page != null && page.complete && !page.locked
             && page.unverified == 0 && page.unloaded == 0 && supply.canTransfer();
     }
 
@@ -150,7 +154,9 @@ final class MaterialPreparationModel implements AutoCloseable {
 
     // 库存回读可能晚于新查询输入；沿用最新请求意图，避免旧页游标覆盖新查询。
     void refresh() {
-        request(requestedCursor, requestedIndex, false);
+        MaterialPreparation.Page page = snapshot.get();
+        boolean restart = !problem.get().isEmpty() || page != null && page.refreshing;
+        request(restart ? null : requestedCursor, restart ? 0 : requestedIndex, false);
     }
 
     void next() {
@@ -250,12 +256,15 @@ final class MaterialPreparationModel implements AutoCloseable {
                     partial[0] |= !page.complete;
                     inFlight = !page.complete;
                     loading.set(!page.complete);
-                    cursor = partial[0] ? null : pageCursor;
+                    // 同一意图的手动刷新/补料回读同样保留完整显示，局部候选只关闭操作资格。
+                    if (!page.complete && snapshot.get() != null && snapshot.get().complete) return;
+                    boolean firstPage = partial[0] || page.resetPage;
+                    cursor = firstPage ? null : pageCursor;
                     rows.set(page.rows);
                     snapshot.set(page);
                     next.set(page.complete ? page.nextCursor : null);
                     unresolved.set(page.unresolved);
-                    index.set(partial[0] ? 0 : pageIndex);
+                    index.set(firstPage ? 0 : pageIndex);
                     known.set(page.complete);
                     if (page.complete) {
                         requestedCursor = cursor;
@@ -268,9 +277,12 @@ final class MaterialPreparationModel implements AutoCloseable {
                             replacement = item;
                             break;
                         }
-                        selected.set(replacement);
+                        // 选择是用户意图；仅当前完整结果可确认材料已退出查询。
+                        if (replacement != null || page.complete && !page.refreshing && page.unverified == 0)
+                            selected.set(replacement);
                     }
-                    if (page.complete && page.rows.isEmpty() && index.get() > 0) request(null, 0, true);
+                    if (page.complete && !page.refreshing && page.unverified == 0
+                        && page.rows.isEmpty() && index.get() > 0) request(null, 0, true);
                 });
             subscription = totalReference ? MaterialReferenceQuery.open(session, instance.id, query, pageCursor, requestedTracking, reply)
                 : port.materialPreparation(instance.id, query, filter.get(), pageCursor, reply);
