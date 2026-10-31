@@ -224,7 +224,7 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         requireHost();
         if (world.captureBlockSnapshots) return unchanged("世界正在捕获其他动作，未发起写入");
         if (action.force && mode != Mode.CREATIVE) throw new IOException("生存实例不得执行强制覆盖");
-        boolean survival = mode == Mode.SURVIVAL, allSatisfied = true, allAir = true;
+        boolean survival = mode == Mode.SURVIVAL, allAir = true;
         List<int[]> positions = new ArrayList<>();
         List<Block> blocks = new ArrayList<>();
         int[] metadata = new int[action.placements.size()];
@@ -237,7 +237,6 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             if (!chunks.holds(p[0], p[2])) throw new IOException("动作必需区块未持有占用");
             Actual before = at(member.target, p);
             if (!same(before, member.expected)) return unchanged("现场已变化，未发起写入");
-            allSatisfied &= matches(before, member);
             allAir &= before.replaceable;
             if (survival && member.identity.equals("minecraft:air") && !matches(before, member))
                 return unchanged("生存建造保留目标空气格现场，未发起写入");
@@ -272,17 +271,16 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         }
         // 宿主的可替换判定包含高草等正常放置空间；旧箱体和不可替换方块仍由整组保留。
         if (survival) {
-            if (allSatisfied) return unchanged("安装组已经满足，未发起写入");
             if (!allAir) return unchanged("生存安装组包含不可替换方块，保留整组现场");
         }
-        boolean mutated = false, accepted = false;
+        boolean accepted = false;
         for (int i = 0; i < action.placements.size(); i++) {
             Placement member = action.placements.get(i);
             int[] p = positions.get(i);
             Actual before = at(member.target, p);
             // 前一个成员的宿主回调也可能改变后续格位；写入前再次核对可替换事实与观测凭证。
             if (survival && (!before.replaceable || !same(before, member.expected)))
-                return accepted || mutated
+                return accepted
                     ? new Outcome(
                         Disposition.UNKNOWN,
                         false,
@@ -290,15 +288,19 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
                         Collections.emptyList(),
                         "安装期间成员被改变，保留现场，已扣材料不退")
                     : unchanged("写入前现场已变化，未发起写入");
-            if (matches(before, member)) continue;
+            if (!survival && matches(before, member)) continue;
             // 创造配置保留当前 TE 与库存；组合安装完全部成员后统一通知，保护床的完整组成。
             boolean written;
             if (!survival && member.tileEntity && before.identity.equals(member.identity) && before.tileEntity)
                 written = world.setBlockMetadataWithNotify(p[0], p[1], p[2], metadata[i], 0);
             else written = world.setBlock(p[0], p[1], p[2], blocks.get(i), metadata[i], 0);
-            accepted |= written;
-            mutated |= !same(before, at(member.target, p));
-            if (written && world.getBlock(p[0], p[1], p[2]) == blocks.get(i)) {
+            if (!written) return accepted
+                ? new Outcome(Disposition.UNKNOWN, false, Collections.emptyList(), Collections.emptyList(),
+                    "宿主只受理了部分组合安装动作，保留预扣")
+                : unchanged("宿主未受理安装动作");
+            accepted = true;
+            // 受理回执即自身执行事实；世界后续变化由动态材料观察承担。
+            if (written) {
                 world.setBlockMetadataWithNotify(p[0], p[1], p[2], metadata[i], 0);
                 if (member.tileEntity) ForgeBlockInstallation.configure(
                     world.getTileEntity(p[0], p[1], p[2]),
@@ -307,26 +309,18 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
                     metadata[i]);
             }
         }
-        for (int i = 0; i < action.placements.size(); i++) {
-            int[] p = positions.get(i);
-            world.markBlockForUpdate(p[0], p[1], p[2]);
-            world.notifyBlocksOfNeighborChange(p[0], p[1], p[2], blocks.get(i));
+        Throwable updateProblem = null;
+        try {
+            for (int i = 0; i < action.placements.size(); i++) {
+                int[] p = positions.get(i);
+                world.markBlockForUpdate(p[0], p[1], p[2]);
+                world.notifyBlocksOfNeighborChange(p[0], p[1], p[2], blocks.get(i));
+            }
+        } catch (RuntimeException error) {
+            // 写入已受理，后续通知异常只附在回执上，不撤回自身执行记录或重新扣料。
+            updateProblem = new IOException("安装已执行，宿主后续更新异常", error);
         }
-        boolean complete = true, unchanged = true;
-        for (int i = 0; i < action.placements.size(); i++) {
-            Placement member = action.placements.get(i);
-            Actual after = at(member.target, positions.get(i));
-            complete &= matches(after, member);
-            unchanged &= same(after, member.expected);
-        }
-        if (complete) return new Outcome(Disposition.APPLIED, true, action.materials, action.returned, "");
-        if (!accepted && !mutated && unchanged) return unchanged("平台拒绝写入且现场保持原状");
-        return new Outcome(
-            Disposition.UNKNOWN,
-            false,
-            Collections.emptyList(),
-            Collections.emptyList(),
-            "安装组结果不明，保留现场，已扣材料不退");
+        return new Outcome(Disposition.APPLIED, true, action.materials, action.returned, "", updateProblem);
     }
 
     @Override

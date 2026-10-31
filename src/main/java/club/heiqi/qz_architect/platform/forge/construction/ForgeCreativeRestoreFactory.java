@@ -46,9 +46,11 @@ public final class ForgeCreativeRestoreFactory {
             context);
         if (ArchitectDiagnostics.debugEnabled()) ServerRuntime.LOG.info("[construction-debug] start " + context);
         final club.heiqi.qz_architect.core.construction.ConstructionStatus.Stage[] previous = { null };
+        ForgeCreativeRestoreBackend backend = new ForgeCreativeRestoreBackend(facts, library, access);
+        access.onProblem(backend::problem);
         return new CreativeRestoreJob(
             facts.id,
-            new ForgeCreativeRestoreBackend(facts, library, access),
+            backend,
             access,
             worker,
             scheduler,

@@ -37,6 +37,7 @@ public final class BuiltinContentSemantics {
             @Override
             public SemanticValue transform(ContentSemantics context, String identity, SemanticValue state,
                 SpatialTransform transform) throws IOException {
+                state = defaults(identity, state);
                 SemanticValue next = MalisisDoorsContracts.contract(identity) == null
                     ? VanillaSpatialState.transform(state, transform)
                     : MalisisDoorsState.transform(identity, state, transform);
@@ -116,8 +117,25 @@ public final class BuiltinContentSemantics {
         ContentSemantics.register(GregTechContracts.BASIC_MACHINE, "qz:gregtech", null, capability);
     }
 
+    /** 旧正式记录允许省略缺省字段；解释时显式化，保证目标与宿主观察共享比较语义。 */
+    private static SemanticValue defaults(String identity, SemanticValue state) {
+        VanillaSpatialContracts.Kind kind = VanillaSpatialContracts.kind(identity);
+        if (kind == null || state == null || state.type != SemanticValue.Type.PROPERTIES) return state;
+        boolean isotropic = kind == VanillaSpatialContracts.Kind.ISOTROPIC;
+        boolean upright = kind == VanillaSpatialContracts.Kind.UPRIGHT || kind == VanillaSpatialContracts.Kind.CONNECTED
+            || kind == VanillaSpatialContracts.Kind.FIXED;
+        if ((isotropic || upright) && SemanticFields.get(state, "variant") == null)
+            state = SemanticFields.with(state, "variant", SemanticValue.intValue(0));
+        if ((upright || (identity.equals("minecraft:dirt") && SemanticFields.integer(state, "variant", 0) == 2))
+            && SemanticFields.get(state, "up") == null)
+            state = SemanticFields.with(state, "up", SemanticValue.text("up"));
+        if (SemanticFields.get(state, "block_entity") == null)
+            state = SemanticFields.with(state, "block_entity", SemanticValue.bool(VanillaSpatialContracts.blockEntity(identity)));
+        return state;
+    }
+
     private static Interpretation resolve(ContentRecord record) throws IOException {
-        SemanticValue state = record.value;
+        SemanticValue state = defaults(record.contract, record.value);
         Definition definition = MalisisDoorsContracts.contract(record.contract);
         List<Material> materials = new ArrayList<>(), returned = new ArrayList<>();
         boolean dependent = false;

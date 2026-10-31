@@ -10,7 +10,7 @@ import club.heiqi.qz_architect.core.construction.ConstructionStatus.Mode;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 
-/** 内容适配解释恢复意图，平台在宿主线程提供已加载现场及真实结果，材料退款归结算端口裁决。 */
+/** 内容适配解释安装意图，平台提供事前现场及动作回执，材料结算独立于最终世界状态。 */
 public interface ConstructionCapability extends ConstructionData.Capability {
 
     enum Disposition {
@@ -46,7 +46,7 @@ public interface ConstructionCapability extends ConstructionData.Capability {
         public final ConstructionData.Actual expected;
         public final boolean force;
         public final List<ConstructionData.Material> materials;
-        /** 已确认安装完成才产生的容器或副产物；未知结果保留预扣而不生成。 */
+        /** 安装动作受理后产生的容器或副产物；用量未知时保留预扣。 */
         public final List<ConstructionData.Material> returned;
         public final List<Placement> placements;
 
@@ -93,9 +93,17 @@ public interface ConstructionCapability extends ConstructionData.Capability {
         public final boolean completed;
         public final List<ConstructionData.Material> used, returned;
         public final String reason;
+        /** 动作已受理后的宿主更新异常，保留执行事实并独立反馈。 */
+        public final Throwable problem;
 
         public Outcome(Disposition disposition, boolean completed, List<ConstructionData.Material> used,
             List<ConstructionData.Material> returned, String reason) {
+            this(disposition, completed, used, returned, reason, null);
+        }
+
+        public Outcome(Disposition disposition, boolean completed, List<ConstructionData.Material> used,
+            List<ConstructionData.Material> returned, String reason, Throwable problem) {
+            this.problem = problem;
             this.disposition = Objects.requireNonNull(disposition);
             this.completed = completed;
             this.used = Collections.unmodifiableList(new ArrayList<>(used));
@@ -120,5 +128,11 @@ public interface ConstructionCapability extends ConstructionData.Capability {
         void release();
     }
 
+    /** 静态动作以目标为准，现场只提供写入前准入条件；扩展须明确声明静态安装能力。 */
+    default Plan planStatic(ContentRecord target, ConstructionData.Actual actual, Mode mode, boolean force) {
+        return new Plan(ConstructionData.Result.of(ConstructionData.Status.UNSUPPORTED, "内容尚未声明静态安装能力"), null);
+    }
+
+    /** 动态动作可按事前现场满足情况跳过。 */
     Plan plan(ContentRecord target, ConstructionData.Actual actual, Mode mode, boolean force);
 }

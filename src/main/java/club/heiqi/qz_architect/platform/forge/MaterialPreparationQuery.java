@@ -88,6 +88,8 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
                     try {
                         validate();
                         latest = outcome.value;
+                        if (latest.selection instanceof InstanceDemandSelection)
+                            selection = (InstanceDemandSelection) latest.selection;
                         stalePublished = false;
                         MaterialDemand.Page demand = latest.demand;
                         if (demand.complete) {
@@ -142,7 +144,7 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
             }
             if (!inFlight && ((fixed.construction.tracking == Tracking.DYNAMIC && now >= nextRefresh)
                 || latest != null && !latest.current() && selection != null && selection.progressReady())) {
-                if (selection != null) selection.retireHost();
+                if (selection != null) { selection.invalidateHost(); selection.retireHost(); }
                 selection = null;
                 // 游标只属于旧轮次；新世界快照从同一查询首页连续发布。
                 requestedCursor = null;

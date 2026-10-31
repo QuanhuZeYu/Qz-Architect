@@ -5,6 +5,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+
+import club.heiqi.qz_architect.core.construction.ConstructionFailure;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -39,9 +41,9 @@ import club.heiqi.qz_architect.storage.png.PngCardReader;
  */
 final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
 
-    private static final int[] PHASES = { 0, 1, 3, 4, 5, 2 };
+    private static final int[] PHASES = { 0, 1, 3, 4, 2 };
     private static final Stage[] STAGES = { Stage.BLOCKS, Stage.TILE_ENTITIES, Stage.LIGHTING, Stage.NOTIFICATIONS,
-        Stage.VERIFYING, Stage.ENTITIES };
+        Stage.ENTITIES };
     private final InstanceFacts facts;
     private final BlueprintLibrary library;
     private final ForgeCreativeRestoreWorld world;
@@ -133,7 +135,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
             return;
         }
         // 前瞻时后台 stage 可能领先宿主；动作错误自身已携带真实 phase 与坐标。
-        ServerRuntime.LOG.error("创造复原跳过错误 instance=" + facts.id + " errors=" + errors, error);
+        if (errors <= 32) ServerRuntime.LOG.error("创造复原跳过错误 instance=" + facts.id + " errors=" + errors, error);
     }
 
     @Override
@@ -501,6 +503,8 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
                             metadata,
                             tag != null ? tag : tile ? new NBTTagCompound() : null);
                         applied = true;
+                    } catch (ConstructionFailure failure) {
+                        throw failure;
                     } catch (IOException | RuntimeException error) {
                         throw new IOException(
                             "恢复动作结果未知 phase=" + phase + " block=" + identity + " @ " + x + "," + y + "," + z,
@@ -601,7 +605,6 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
                     byte[] location = new Work(4, item.x, item.y, item.z, item.identity, item.metadata, null, item.tile)
                         .encode();
                     append(4, location);
-                    append(5, location);
                 }
                 work.set(cursor++, null);
             }

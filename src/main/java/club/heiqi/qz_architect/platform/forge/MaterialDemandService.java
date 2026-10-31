@@ -53,8 +53,15 @@ final class MaterialDemandService implements AutoCloseable {
             value.closeHost();
             return true;
         });
-        if (selections.size() >= 8) throw new IllegalArgumentException("实例材料观察用途已达上限");
-        InstanceDemandSelection value = new InstanceDemandSelection(facts, world, progressRoot, resolver().snapshot(), resolver::revision, this::wake);
+        // 已完成轮次只保留有界缓存的失效监听，扫描用途额度只计算在途流。
+        int scanning = 0;
+        for (InstanceDemandSelection value : selections) if (value.scanning()) scanning++;
+        if (scanning >= 8) throw new IllegalArgumentException("实例材料观察用途已达上限");
+        MaterialDemandResolver.Snapshot fixed = resolver().snapshot();
+        InstanceDemandSelection value = facts.construction.tracking
+            == club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking.STATIC
+                ? new StaticInstanceDemandSelection(facts, progressRoot, fixed, resolver::revision, this::wake)
+                : new DynamicInstanceDemandSelection(facts, world, progressRoot, fixed, resolver::revision, this::wake);
         selections.add(value);
         return value;
     }
@@ -74,7 +81,12 @@ final class MaterialDemandService implements AutoCloseable {
         observers.removeIf(MaterialPreparationQuery::closed);
         for (MaterialPreparationQuery observer : new ArrayList<>(observers)) observer.pump(deadline);
         for (InstanceDemandSelection value : new ArrayList<>(selections)) value.pump(deadline);
-        selections.removeIf(InstanceDemandSelection::closed);
+        selections.removeIf(value -> {
+            if (!value.closed()) return false;
+            // 后台可在 pump 返回后关闭快照；移出宿主列表之前始终完成宿主注销。
+            value.closeHost();
+            return true;
+        });
     }
 
     MaterialDemandService(Path directory, SessionWorker worker, Consumer<Runnable> post, BooleanSupplier active) {

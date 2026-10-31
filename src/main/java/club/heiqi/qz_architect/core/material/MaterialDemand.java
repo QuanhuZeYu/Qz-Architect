@@ -5,7 +5,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
-/** 按整份蓝图语义汇总材料总需求，世界核对、库存结算与执行进度分别归建造职责维护。 */
+/** 汇总目标语义材料；静态执行记录和动态宿主检查分别选择需求，精确库存独立叠合。 */
 public final class MaterialDemand {
 
     public static final int MAX_ROWS = 64;

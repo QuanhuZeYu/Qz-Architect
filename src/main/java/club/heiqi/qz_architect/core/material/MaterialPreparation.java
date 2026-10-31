@@ -5,7 +5,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
-/** 备料按蓝图总需对照精确库存；施工剩余量归建造职责，物品键由平台提供。 */
+/** 备料按所选系统需求对照精确库存；静态执行页与动态宿主观察分别提供需求，物品键由平台提供。 */
 public final class MaterialPreparation {
 
     private MaterialPreparation() {}

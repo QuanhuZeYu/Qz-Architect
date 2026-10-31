@@ -1,6 +1,8 @@
 package club.heiqi.qz_architect.platform.forge.construction;
 
 import java.io.IOException;
+
+import club.heiqi.qz_architect.core.construction.ConstructionFailure;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -25,7 +27,7 @@ import cpw.mods.fml.relauncher.ReflectionHelper;
 
 /**
  * 宿主直接写区块存储恢复原始快照；setBlock 的 onBlockAdded/breakBlock 回调归常规放置流程。
- * 初始 TE 与格位一同安装，方块齐备后重装最终 TE，随后发布邻居更新并核验。
+ * 初始 TE 与格位一同安装，方块齐备后重装最终 TE，随后发布邻居更新并单列局部异常。
  */
 final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess {
 
@@ -48,7 +50,11 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
     private int baseX, baseY, baseZ;
     private boolean closed, modified, relightAll, lightWindow, flushing, shuttingDown, preparingWindow;
     private int flushPhase, flushColumn, flushLight, flushUpdate;
-    private IOException flushFailure;
+    private java.util.function.Consumer<Throwable> itemProblem;
+
+    void onProblem(java.util.function.Consumer<Throwable> listener) {
+        itemProblem = java.util.Objects.requireNonNull(listener);
+    }
 
     ForgeCreativeRestoreWorld(InstanceFacts facts, WorldServer world) {
         if (world == null || world.isRemote || world.provider.dimensionId != facts.dimension)
@@ -63,8 +69,8 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
     }
 
     private void requireHost() throws IOException {
-        if (Thread.currentThread() != host) throw new IllegalStateException("创造恢复世界操作必须在服务器线程");
-        if (closed) throw new IOException("创造恢复世界端口已关闭");
+        if (Thread.currentThread() != host) throw new ConstructionFailure("创造恢复世界操作必须在服务器线程");
+        if (closed) throw new ConstructionFailure("创造恢复世界端口已关闭");
         if (world.captureBlockSnapshots) throw new IOException("世界正在捕获其他操作，不能恢复原始数据");
     }
 
@@ -90,7 +96,7 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
                     deadline)) return false;
                 acquireUnit(x, y, z);
             } else if (baseX != (x & ~15) || baseY != (y & ~15) || baseZ != (z & ~15))
-                throw new IOException("恢复动作跨单元前尚未提交更新");
+                throw new ConstructionFailure("恢复动作跨单元前尚未提交更新");
             if ((stage == 0 || stage == 1 || stage == 3 || stage == 4) && !lightWindow) {
                 if (!lightChunks.retainRegions(
                     java.util.Collections.singletonList(
@@ -147,7 +153,6 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
                 initial.markDirty();
             }
         } else if (stage == 1) {
-            verify(x, y, z, block, metadata, false);
             TileEntity tile = TileEntity.createAndLoadEntity(tag);
             if (tile == null) throw new IOException("TE类型不可用：" + tag.getString("id"));
             queueUpdate(x, y, z, true);
@@ -155,18 +160,10 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
             chunk.setChunkModified();
             world.setTileEntity(x, y, z, tile);
             tile.markDirty();
-            if (world.getTileEntity(x, y, z) != tile) throw new IOException("平台未接受原始TE：" + x + "," + y + "," + z);
         } else if (stage == 4) {
             queueUpdate(x, y, z, false);
             world.notifyBlocksOfNeighborChange(x, y, z, block);
-        } else if (stage == 5) verify(x, y, z, block, metadata, tag != null);
-        else throw new IOException("未知创造恢复阶段");
-    }
-
-    private void verify(int x, int y, int z, Block block, int metadata, boolean tile) throws IOException {
-        if (world.getBlock(x, y, z) != block || world.getBlockMetadata(x, y, z) != metadata)
-            throw new IOException("恢复后方块状态不符：" + x + "," + y + "," + z);
-        if (tile && world.getTileEntity(x, y, z) == null) throw new IOException("恢复后TE缺失：" + x + "," + y + "," + z);
+        } else throw new IOException("未知创造恢复阶段");
     }
 
     private void spawn(NBTTagCompound tag) throws IOException {
@@ -180,7 +177,7 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
         Entity entity = EntityList.createEntityFromNBT(tag, world);
         if (entity == null) throw new IOException("实体类型不可用：" + tag.getString("id"));
         // readFromNBT 按 Pos 重建位置，悬挂实体按 Tile 锚点重建包围盒；生成时沿用该结果。
-        if (!world.spawnEntityInWorld(entity) || entity.isDead)
+        if (!world.spawnEntityInWorld(entity))
             throw new IOException("平台未接受恢复实体：" + tag.getString("id"));
     }
 
@@ -297,7 +294,8 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
                     try {
                         relightColumn(index, top);
                     } catch (IOException | RuntimeException error) {
-                        flushFailure = collect(flushFailure, error);
+                        itemProblem.accept(new IOException("列光照更新失败，继续后续内容 @ "
+                            + (baseX + (index & 15)) + "," + (baseZ + (index >> 4)), error));
                     }
                     continue;
                 }
@@ -317,7 +315,8 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
                 try {
                     updateLight(baseX + (cell & 15), baseY + (cell >> 8), baseZ + ((cell >> 4) & 15));
                 } catch (IOException | RuntimeException error) {
-                    flushFailure = collect(flushFailure, error);
+                    itemProblem.accept(new IOException("单格世界更新失败，继续后续内容 @ "
+                        + (baseX + (cell & 15)) + "," + (baseY + (cell >> 8)) + "," + (baseZ + ((cell >> 4) & 15)), error));
                 }
             } else {
                 if (shuttingDown) {
@@ -336,14 +335,15 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
                 try {
                     world.markBlockForUpdate(baseX + (cell & 15), baseY + (cell >> 8), baseZ + ((cell >> 4) & 15));
                 } catch (RuntimeException error) {
-                    flushFailure = collect(flushFailure, error);
+                    itemProblem.accept(new IOException("单格世界更新失败，继续后续内容 @ "
+                        + (baseX + (cell & 15)) + "," + (baseY + (cell >> 8)) + "," + (baseZ + ((cell >> 4) & 15)), error));
                 }
             }
         }
     }
 
     private void finishFlush() throws IOException {
-        IOException failure = flushFailure;
+        IOException failure = null;
         chunk = null;
         section = null;
         updates.clear();
@@ -358,7 +358,6 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
         flushColumn = 0;
         flushLight = 0;
         flushUpdate = 0;
-        flushFailure = null;
         try {
             chunks.close();
         } catch (RuntimeException error) {
@@ -369,7 +368,7 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
         } catch (RuntimeException error) {
             failure = collect(failure, error);
         }
-        if (failure != null) throw failure;
+        if (failure != null) throw new ConstructionFailure("创造复原区块资源释放失败", failure);
     }
 
     private void preflight(String identity, int metadata, NBTTagCompound tag) throws IOException {

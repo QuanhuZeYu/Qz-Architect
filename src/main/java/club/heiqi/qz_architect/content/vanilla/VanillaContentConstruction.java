@@ -90,6 +90,12 @@ final class VanillaContentConstruction implements ConstructionCapability {
         if (root.dependent) return new Plan(Result.of(Status.CONFLICT, "该附属状态由所属主内容生成，等待现场更新"), null);
         if (root.identity.equals("minecraft:air") && !(mode == Mode.CREATIVE && force))
             return new Plan(Result.of(Status.CONFLICT, "目标空气格的现场须由玩家清理"), null);
+        return installation(actual, placements, mode, force, planning, conflict);
+    }
+
+    private Plan installation(Actual actual, List<Placement> placements, Mode mode, boolean force,
+        boolean planning, boolean conflict) {
+        Interpretation root = content(actual.target);
         List<Material> materials = new ArrayList<>(), returned = new ArrayList<>();
         if (mode == Mode.SURVIVAL) for (Placement member : placements) {
             Interpretation value = content(member.target);
@@ -108,6 +114,26 @@ final class VanillaContentConstruction implements ConstructionCapability {
     @Override
     public Result compare(ContentRecord target, Actual actual, Mode mode) {
         return evaluate(actual, mode, false, false).result;
+    }
+
+    @Override
+    public Plan planStatic(ContentRecord target, Actual actual, Mode mode, boolean force) {
+        Interpretation root = content(actual.target);
+        if (!actual.problem.isEmpty()) return new Plan(Result.of(Status.UNSUPPORTED, actual.problem), null);
+        for (Actual member : actual.members)
+            if (!member.problem.isEmpty()) return new Plan(Result.of(Status.UNSUPPORTED, member.problem), null);
+        if (root.state == null || !root.problem.isEmpty())
+            return new Plan(Result.of(Status.UNSUPPORTED, root.problem), null);
+        if (root.identity.equals("minecraft:air")) return new Plan(Result.of(Status.SATISFIED, ""), null);
+        List<Placement> placements = placements(actual);
+        if (placements.isEmpty())
+            return new Plan(Result.of(Status.UNSUPPORTED, "安装组成缺少实际捕获且相互对应的成员"), null);
+        if (root.dependent)
+            return new Plan(Result.of(Status.CONFLICT, "该附属状态由所属主内容生成，等待现场更新"), null);
+        boolean conflict = false;
+        for (Placement member : placements)
+            conflict |= !member.expected.solidSupport || !member.expected.replaceable;
+        return installation(actual, placements, mode, force, true, conflict);
     }
 
     @Override

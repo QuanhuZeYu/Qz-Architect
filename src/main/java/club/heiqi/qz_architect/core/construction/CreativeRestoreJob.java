@@ -36,7 +36,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
 
         void apply() throws IOException;
 
-        /** 0方块、1最终TE、2实体、3光照、4通知、5核验、6类型预检。 */
+        /** 0方块、1最终TE、2实体、3光照、4通知、6类型预检。 */
         default int phase() {
             return -1;
         }
@@ -415,14 +415,17 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
                 Operation operation = active.operations.get(active.cursor);
                 try {
                     if (!operation.prepare(deadline)) return JobStep.CONTINUE;
+                } catch (ConstructionFailure failure) {
+                    throw failure;
                 } catch (CapabilityGap gap) {
                     active.cursor++;
                     completed = Math.incrementExact(completed);
                     backend.problem(gap);
                     return JobStep.CONTINUE;
                 } catch (IOException | RuntimeException error) {
-                    record(new IOException("恢复动作准备失败 phase=" + operation.phase(), error));
-                    backend.cancel();
+                    active.cursor++;
+                    completed = Math.incrementExact(completed);
+                    backend.problem(new IOException("恢复动作准备失败，继续后续项目 phase=" + operation.phase(), error));
                     return JobStep.CONTINUE;
                 }
                 active.cursor++;
@@ -433,11 +436,10 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
                     worldDirty = true;
                     operation.apply();
                     success = true;
+                } catch (ConstructionFailure failure) {
+                    throw failure;
                 } catch (IOException | RuntimeException error) {
-                    IOException unknown = new IOException("恢复动作结果未知，停止后续动作 phase=" + operation.phase(), error);
-                    backend.problem(unknown);
-                    record(unknown);
-                    backend.cancel();
+                    backend.problem(new IOException("恢复动作异常，保留已执行部分并继续后续项目 phase=" + operation.phase(), error));
                 } finally {
                     completed = Math.incrementExact(completed);
                     measurement.operation(started, operation.phase(), success);

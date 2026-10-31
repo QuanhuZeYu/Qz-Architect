@@ -1,0 +1,206 @@
+package club.heiqi.qz_architect.platform.forge;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.function.LongSupplier;
+
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.world.IWorldAccess;
+import net.minecraft.world.WorldServer;
+
+import club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking;
+import club.heiqi.qz_architect.core.construction.ConstructionData;
+import club.heiqi.qz_architect.core.construction.ConstructionStatus;
+import club.heiqi.qz_architect.core.content.ContentRegistry;
+import club.heiqi.qz_architect.core.instance.InstanceFacts;
+import club.heiqi.qz_architect.core.material.MaterialDemand;
+import club.heiqi.qz_architect.core.material.MaterialDemandResolver;
+import club.heiqi.qz_architect.core.material.MaterialDemandResolver.Resolution;
+import club.heiqi.qz_architect.platform.forge.construction.ForgeConstructionWorld;
+
+/** 动态材料独立持有宿主观察及失效监听，后台只交接有界单元。 */
+final class DynamicInstanceDemandSelection extends InstanceDemandSelection implements IWorldAccess {
+
+    private static final int MAX_PENDING = 128;
+    private final ContentRegistry<ConstructionData.Capability> capabilities;
+    private final ForgeConstructionWorld source;
+    private final WorldServer world;
+    private final ArrayDeque<Pending> pending = new ArrayDeque<>(), ready = new ArrayDeque<>();
+    private final long[] low = new long[3], high = new long[3];
+    private long bytes;
+    private int outstanding;
+    private volatile long unloaded, conflicts, observed;
+    private volatile boolean blocked;
+    private boolean hostClosed;
+
+    private static final class Pending {
+        final ConstructionData.Target target;
+        final Resolution full;
+        final long bytes;
+        Resolution result;
+        Pending(ConstructionData.Target target, Resolution full, long bytes) {
+            this.target = target;
+            this.full = full;
+            this.bytes = bytes;
+        }
+    }
+
+    DynamicInstanceDemandSelection(InstanceFacts facts, WorldServer world, Path progressRoot,
+        MaterialDemandResolver.Snapshot resolver, LongSupplier currentResolverRevision, Runnable wake) {
+        super(facts, progressRoot, resolver, currentResolverRevision, wake);
+        this.world = world;
+        capabilities = content.construction(facts.transform);
+        source = new ForgeConstructionWorld(facts, world, ConstructionStatus.Mode.SURVIVAL, content);
+        long[] a = facts.transform.cell(0, 0, 0), b = facts.transform.cell(facts.sizeX - 1, facts.sizeY - 1, facts.sizeZ - 1);
+        for (int axis = 0; axis < 3; axis++) {
+            low[axis] = Math.min(a[axis], b[axis]) - 1;
+            high[axis] = Math.max(a[axis], b[axis]) + 1;
+        }
+        world.addWorldAccess(this);
+        net.minecraftforge.common.MinecraftForge.EVENT_BUS.register(this);
+    }
+
+    @Override
+    public Tracking tracking() { return Tracking.DYNAMIC; }
+    @Override
+    public long unloaded() { return unloaded; }
+    @Override
+    public long conflicts() { return conflicts; }
+    @Override
+    public boolean waiting() { return blocked && !readingPreparation; }
+
+    @Override
+    protected boolean accepts() {
+        synchronized (pending) {
+            if (outstanding >= MAX_PENDING || bytes >= MAX_BYTES) { blocked = true; return false; }
+            return true;
+        }
+    }
+
+    @Override
+    protected Resolution select(ConstructionData.Target target, Resolution full) {
+        long held = targetBytes(target);
+        for (MaterialDemand.Row row : full.rows) held = Math.addExact(held, row.memoryBytes());
+        if (held > MAX_BYTES) { unsupported++; return full.uncertain(); }
+        synchronized (pending) {
+            if (bytes + held > MAX_BYTES) { blocked = true; return null; }
+            bytes = Math.addExact(bytes, held);
+            outstanding++;
+            pending.addLast(new Pending(target, full, held));
+        }
+        return Resolution.empty();
+    }
+
+    private static long targetBytes(ConstructionData.Target target) {
+        long held = 256L + target.content.value.memoryBytes();
+        if (target.interpretation != null) held = Math.addExact(held, target.interpretation.memoryBytes());
+        for (ConstructionData.Target member : target.members) {
+            held = Math.addExact(held, 256L + member.content.value.memoryBytes());
+            if (member.interpretation != null) held = Math.addExact(held, member.interpretation.memoryBytes());
+        }
+        return held;
+    }
+
+    @Override
+    public Resolution poll() {
+        synchronized (pending) {
+            Pending value = ready.pollFirst();
+            if (value == null) return null;
+            bytes -= value.bytes;
+            outstanding--;
+            blocked = false;
+            return value.result;
+        }
+    }
+
+    @Override
+    public boolean pending() {
+        synchronized (pending) {
+            boolean waiting = outstanding != 0;
+            blocked = waiting && ready.isEmpty();
+            return waiting;
+        }
+    }
+
+    @Override
+    void pump(long deadline) {
+        if (closed) { closeHost(); return; }
+        boolean published = false;
+        while (System.nanoTime() < deadline) {
+            Pending value;
+            synchronized (pending) { value = pending.pollFirst(); }
+            if (value == null) break;
+            observed++;
+            try {
+                ConstructionData.Actual actual = source.observeLoaded(value.target);
+                if (actual == null) { unloaded++; value.result = value.full.uncertain(); }
+                else {
+                    ConstructionData.Capability capability = capabilities.find(value.target.interpretation == null
+                        ? value.target.content.contract : value.target.interpretation.identity);
+                    ConstructionData.Result result = capability == null
+                        ? ConstructionData.Result.of(ConstructionData.Status.UNSUPPORTED, "内容尚无现场检查能力")
+                        : capability.compare(value.target.content, actual, ConstructionStatus.Mode.SURVIVAL);
+                    value.result = result.status == ConstructionData.Status.SATISFIED
+                        ? value.full.afterPlacement() : value.full;
+                    if (result.status == ConstructionData.Status.CONFLICT) conflicts++;
+                    if (result.status == ConstructionData.Status.UNSUPPORTED) value.result = value.full.uncertain();
+                    if (!value.result.resolved) unsupported++;
+                }
+            } catch (IOException | IllegalArgumentException failure) {
+                unsupported++;
+                value.result = value.full.uncertain();
+                changed = true;
+                ServerRuntime.LOG.error("实例动态材料检查失败 instance=" + facts.id + " cell=" + value.target.x
+                    + "," + value.target.y + "," + value.target.z, failure);
+            }
+            synchronized (pending) { if (!closed) ready.addLast(value); blocked = false; }
+            published = true;
+        }
+        if (published) wake.run();
+    }
+
+    @Override
+    public void close() throws IOException {
+        super.close();
+        synchronized (pending) { pending.clear(); ready.clear(); bytes = 0; outstanding = 0; blocked = false; }
+    }
+
+    @Override
+    void closeHost() {
+        if (hostClosed) return;
+        hostClosed = true;
+        world.removeWorldAccess(this);
+        net.minecraftforge.common.MinecraftForge.EVENT_BUS.unregister(this);
+        source.close();
+    }
+
+    @cpw.mods.fml.common.eventhandler.SubscribeEvent
+    public void chunkLoaded(net.minecraftforge.event.world.ChunkEvent.Load event) { chunkChanged(event); }
+    @cpw.mods.fml.common.eventhandler.SubscribeEvent
+    public void chunkUnloaded(net.minecraftforge.event.world.ChunkEvent.Unload event) { chunkChanged(event); }
+    private void chunkChanged(net.minecraftforge.event.world.ChunkEvent event) {
+        if (event.world != world) return;
+        int x = event.getChunk().xPosition << 4, z = event.getChunk().zPosition << 4;
+        dirty(x, Integer.MIN_VALUE, z, x + 15, Integer.MAX_VALUE, z + 15);
+    }
+
+    private void dirty(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+        if (observed != 0 && maxX >= low[0] && minX <= high[0] && maxY >= low[1] && minY <= high[1]
+            && maxZ >= low[2] && minZ <= high[2]) changed = true;
+    }
+    @Override public void markBlockForUpdate(int x, int y, int z) { dirty(x, y, z, x, y, z); }
+    @Override public void markBlockForRenderUpdate(int x, int y, int z) { dirty(x, y, z, x, y, z); }
+    @Override public void markBlockRangeForRenderUpdate(int x, int y, int z, int ex, int ey, int ez) { dirty(x, y, z, ex, ey, ez); }
+    @Override public void playSound(String name, double x, double y, double z, float volume, float pitch) {}
+    @Override public void playSoundToNearExcept(EntityPlayer player, String name, double x, double y, double z, float volume, float pitch) {}
+    @Override public void spawnParticle(String name, double x, double y, double z, double dx, double dy, double dz) {}
+    @Override public void onEntityCreate(Entity entity) {}
+    @Override public void onEntityDestroy(Entity entity) {}
+    @Override public void playRecord(String name, int x, int y, int z) {}
+    @Override public void broadcastSound(int sound, int x, int y, int z, int data) {}
+    @Override public void playAuxSFX(EntityPlayer player, int effect, int x, int y, int z, int data) {}
+    @Override public void destroyBlockPartially(int breaker, int x, int y, int z, int progress) {}
+    @Override public void onStaticEntitiesChanged() {}
+}

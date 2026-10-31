@@ -28,6 +28,8 @@ public final class MaterialDemandResolver {
         default boolean waiting() { return false; }
         default Resolution poll() { return null; }
         default boolean pending() { return false; }
+        /** 扫描完成后只保留快照失效依据，生命周期归缓存而非单次分页请求。 */
+        default void finished() {}
         default boolean invalid() { return false; }
         club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking tracking();
         default long unloaded() { return 0; }

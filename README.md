@@ -32,7 +32,7 @@ Minecraft 1.7.10 Forge／GTNH 的单人蓝图工具，提供捕获、PNG 蓝图�
 
 ## 数据与配置
 
-蓝图库位于游戏根 `qz-architect/cards/`，以 PNG 卡片跨世界共享，读取按需校验实际访问内容。实例保存到 `<save>/qz-architect/singleplayer-instances.dat`，实例材料沿世界保存生命周期写入 `<save>/data/qz-architect-instance-materials.dat`。静态完成记录按实例和稳定目标分页存储，世界保存、完成批次与退出通过后台刷新，保存失败明确反馈。原地演进保持协议版本及已有用户数据，既有旧 `instances.dat` 与库存资料继续保留；读取失败保留原资料并报告原因。
+蓝图库位于游戏根 `qz-architect/cards/`，以 PNG 卡片跨世界共享，读取按需校验实际访问内容。实例保存到 `<save>/qz-architect/singleplayer-instances.dat`，实例材料沿世界保存生命周期写入 `<save>/data/qz-architect-instance-materials.dat`。静态执行记录按实例和稳定目标分页存储，世界保存、完成批次与退出通过后台刷新，保存失败明确反馈。旧版位图曾包含现场已满足项，这部分沿历史含义保留；新版只追加自身执行事实。原地演进保持协议版本及已有用户数据，既有旧 `instances.dat` 与库存资料继续保留；读取失败保留原资料并报告原因。
 
 主菜单 Mod 列表的 **Qz Architect → Config** 与游戏内“配置”共用设置页。修改和恢复默认先调整草稿，保存后在后台写入游戏根 `config/qz-architect.properties` 并生效；取消、关闭或 Esc 丢弃未提交草稿。`debugProbes` 控制开发命令和预览诊断，`buildEfficiencyProbe` 控制新施工作业的效率采集，默认均关闭。日志以 `[capture-efficiency]`、`[construction-efficiency]` 和 `[construction-result]` 提供捕获、施工效率与结果反馈。
 

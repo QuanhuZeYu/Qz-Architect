@@ -21,7 +21,7 @@ import club.heiqi.qz_architect.core.job.JobStep;
 
 /**
  * 生存建造按既定顺序流式施工，两批资料共享后台所有者和快照额度。
- * 世界复核、预扣、放置与结算在同一宿主机会完成；停止只清理资料，保留实际副作用。
+ * 事前准入、预扣、执行与结算在同一宿主机会完成；单项问题继续，停止只清理资料。
  */
 public final class BuildJob implements JobScheduler.Job {
 
@@ -131,7 +131,7 @@ public final class BuildJob implements JobScheduler.Job {
     public final RoundProgress progress;
     private final ConstructionCapability.Source source;
     private final Backend backend;
-    private final Materials materials;
+    private final BuildExecutor executor;
     private final JobScheduler scheduler;
     private final SnapshotBudget budget;
     private final Listener listener;
@@ -143,9 +143,8 @@ public final class BuildJob implements JobScheduler.Job {
     private RestoreWorkerLane.Ticket<Void> opening, cleanup;
     private Batch active, preparing;
     private boolean opened, exhausted, buildOn, sourceClosed, dirty;
-    private long processed, placedActions, satisfiedOnCheck, missing, conflicts, unsupported, problems, references;
-    private long usedMaterials, returnedMaterials, uncertainMaterials, batches, prefetchBatches,
-        hostWhileBackgroundSteps;
+    private long processed, missing, conflicts, unsupported, problems, references;
+    private long batches, prefetchBatches, hostWhileBackgroundSteps;
     private long readTickets, readSlices, readContinuations, emptyReadSlices;
     private volatile State state = State.RUNNING;
     private CloseReason closeReason = CloseReason.NONE;
@@ -178,13 +177,22 @@ public final class BuildJob implements JobScheduler.Job {
     }
 
     public BuildJob(InstanceFacts facts, ConstructionCapability.Source source, Backend backend, Materials materials,
+        ConstructionExecution execution,
         RoundProgress progress, ExecutorService worker, JobScheduler scheduler, SnapshotBudget budget,
         Listener listener, ConstructionMeasurement measurement, LongSupplier readBudget) {
         this.facts = facts;
         this.source = Objects.requireNonNull(source);
         this.backend = Objects.requireNonNull(backend);
         backend.onReady(() -> scheduler.wake(this));
-        this.materials = Objects.requireNonNull(materials);
+        executor = new BuildExecutor(source, Objects.requireNonNull(materials), Objects.requireNonNull(execution),
+            progress, measurement, new BuildExecutor.Listener() {
+                @Override
+                public void blocked(ConstructionData.Status status, Work item, String reason) {
+                    BuildJob.this.blocked(status, item, reason);
+                }
+                @Override
+                public void problem(Work item, Throwable error) { BuildJob.this.problem(item, error); }
+            });
         this.progress = Objects.requireNonNull(progress);
         this.scheduler = Objects.requireNonNull(scheduler);
         this.budget = Objects.requireNonNull(budget);
@@ -213,16 +221,16 @@ public final class BuildJob implements JobScheduler.Job {
         if (failure != null) diagnostics.add(Diagnostic.exception(Diagnostic.Kind.FAILURE, "", failure));
         ConstructionStatus.Statistics statistics = new ConstructionStatus.Statistics(
             current.completed,
-            placedActions,
-            satisfiedOnCheck,
+            executor.placedActions,
+            executor.satisfiedOnCheck,
             missing,
             conflicts,
             unsupported,
             problems,
             references,
-            usedMaterials,
-            returnedMaterials,
-            uncertainMaterials);
+            executor.usedMaterials,
+            executor.returnedMaterials,
+            executor.uncertainMaterials);
         Stage stage = state == State.STOPPING ? Stage.CLOSING
             : state.busy() ? (opened ? Stage.BUILDING : Stage.PREPARING) : Stage.FINISHED;
         return new ConstructionStatus(
@@ -255,9 +263,9 @@ public final class BuildJob implements JobScheduler.Job {
             + " total="
             + progress.snapshot().rows
             + " placedActions="
-            + placedActions
+            + executor.placedActions
             + " satisfiedOnCheck="
-            + satisfiedOnCheck
+            + executor.satisfiedOnCheck
             + " missing="
             + missing
             + " conflicts="
@@ -269,11 +277,11 @@ public final class BuildJob implements JobScheduler.Job {
             + " references="
             + references
             + " usedMaterials="
-            + usedMaterials
+            + executor.usedMaterials
             + " returnedMaterials="
-            + returnedMaterials
+            + executor.returnedMaterials
             + " uncertainMaterials="
-            + uncertainMaterials
+            + executor.uncertainMaterials
             + " closeReason="
             + closeReason;
     }
@@ -283,11 +291,11 @@ public final class BuildJob implements JobScheduler.Job {
     }
 
     public long usedMaterials() {
-        return usedMaterials;
+        return executor.usedMaterials;
     }
 
     public long returnedMaterials() {
-        return returnedMaterials;
+        return executor.returnedMaterials;
     }
 
     public void build() {
@@ -437,7 +445,7 @@ public final class BuildJob implements JobScheduler.Job {
             if (!exhausted && (active == null || !active.segment.exhausted)) prefetch();
             if (active != null) {
                 if (preparing != null && preparing.reading != null) hostWhileBackgroundSteps++;
-                if (!advanceConstruction(active.segment.rows.get(active.cursor), deadline)) return JobStep.CONTINUE;
+                if (!executor.advance(active.segment.rows.get(active.cursor), deadline)) return JobStep.CONTINUE;
                 active.cursor++;
                 processed = Math.incrementExact(processed);
                 dirty = true;
@@ -445,7 +453,8 @@ public final class BuildJob implements JobScheduler.Job {
             }
             if (exhausted) {
                 RoundProgress.Snapshot completion = progress.snapshot();
-                closeReason = completion.completed == completion.rows ? CloseReason.COMPLETED : CloseReason.PARTIAL;
+                closeReason = completion.completed == completion.rows && problems == 0
+                    ? CloseReason.COMPLETED : CloseReason.PARTIAL;
                 stop();
                 return JobStep.CONTINUE;
             }
@@ -511,90 +520,6 @@ public final class BuildJob implements JobScheduler.Job {
         if (active != null) prefetchBatches++;
     }
 
-    /** 每项独立核对与结算；预期缺口结束该项，读取失败与写入结果未知停止整轮并保留现场和预扣。 */
-    private boolean advanceConstruction(Work item, long deadline) {
-        if (facts.construction.tracking == ConstructionConfig.Tracking.STATIC
-            && item.completion != null && item.completion.done()) {
-            progress.complete(item.ordinal);
-            return true;
-        }
-        if (item.capability == null) {
-            blocked(ConstructionData.Status.UNSUPPORTED, item, "尚无内容安装解释");
-            return true;
-        }
-        ConstructionData.Actual current;
-        try {
-            if (!source.prepare(item.target, deadline)) return false;
-            current = source.read(item.target);
-        } catch (IOException | RuntimeException error) {
-            problem(item, error);
-            failed(new IOException("施工现场读取失败", error));
-            return true;
-        }
-        ConstructionCapability.Plan plan = item.capability
-            .plan(item.content, current, ConstructionStatus.Mode.SURVIVAL, false);
-        if (plan.result.status == ConstructionData.Status.SATISFIED) {
-            if (item.completion != null) item.completion.complete();
-            progress.complete(item.ordinal);
-            satisfiedOnCheck = Math.incrementExact(satisfiedOnCheck);
-            return true;
-        }
-        if (plan.action == null) {
-            blocked(plan.result.status, item, plan.result.reason);
-            return true;
-        }
-        if (!materials.available(plan.action)) {
-            blocked(ConstructionData.Status.NEEDED, item, "材料不足");
-            return true;
-        }
-        long debit = quantity(plan.action.materials), started = measurement.stamp();
-        boolean complete = false;
-        try {
-            materials.debit(plan.action);
-            uncertainMaterials = Math.addExact(uncertainMaterials, debit);
-            ConstructionCapability.Outcome outcome;
-            try {
-                outcome = source.execute(plan.action);
-            } catch (IOException | RuntimeException error) {
-                // 写入端口抛错后实际副作用未知；保留本次预扣并停止整轮，不继续安装后续项。
-                problem(item, error);
-                failed(new IOException("安装结果未知，保留现场与预扣材料", error));
-                return true;
-            }
-            if (outcome.disposition == ConstructionCapability.Disposition.UNKNOWN) {
-                IOException error = new IOException("安装结果待确认，保留现场与预扣材料：" + outcome.reason);
-                problem(item, error);
-                failed(error);
-                return true;
-            }
-            materials.settle(plan.action, outcome);
-            account(plan.action, outcome);
-            complete = outcome.completed;
-            if (complete) {
-                if (item.completion != null) item.completion.complete();
-                progress.complete(item.ordinal);
-                placedActions = Math.incrementExact(placedActions);
-            } else blocked(ConstructionData.Status.CONFLICT, item, outcome.reason);
-        } finally {
-            measurement.operation(started, 0, complete, plan.action.placements.size());
-        }
-        return true;
-    }
-
-    private static long quantity(Iterable<ConstructionData.Material> items) {
-        long total = 0;
-        for (ConstructionData.Material item : items) total = Math.addExact(total, item.count);
-        return total;
-    }
-
-    private void account(ConstructionCapability.Action action, ConstructionCapability.Outcome outcome) {
-        long debit = quantity(action.materials), used = quantity(outcome.used);
-        uncertainMaterials = Math.subtractExact(uncertainMaterials, debit);
-        usedMaterials = Math.addExact(usedMaterials, used);
-        returnedMaterials = Math
-            .addExact(returnedMaterials, Math.addExact(Math.subtractExact(debit, used), quantity(outcome.returned)));
-    }
-
     private void blocked(ConstructionData.Status status, Work item, String reason) {
         String identity = bounded(
             item.target.interpretation == null ? item.content.contract : item.target.interpretation.identity,
@@ -627,7 +552,8 @@ public final class BuildJob implements JobScheduler.Job {
             Diagnostic.Kind.ITEM,
             "(" + item.target.x + "," + item.target.y + "," + item.target.z + ") " + item.content.contract,
             error);
-        listener.problem(this, item, error);
+        // 单项故障可覆盖超大结构；保留有界样本，终态计数覆盖全部项目。
+        if (problems <= MAX_BLOCKED_GROUPS) listener.problem(this, item, error);
     }
 
     private void failed(Throwable error) {

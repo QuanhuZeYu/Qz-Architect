@@ -2,6 +2,8 @@ package club.heiqi.qz_architect.platform.forge.construction;
 
 import java.io.IOException;
 
+import club.heiqi.qz_architect.core.construction.ConstructionFailure;
+
 import net.minecraft.world.ChunkCoordIntPair;
 import net.minecraft.world.WorldServer;
 import net.minecraftforge.common.ForgeChunkManager;
@@ -28,7 +30,7 @@ public final class ForgeConstructionChunks implements AutoCloseable {
     }
 
     private void requireHost() {
-        if (Thread.currentThread() != host) throw new IllegalStateException("建造区块占用必须在服务器宿主线程");
+        if (Thread.currentThread() != host) throw new ConstructionFailure("建造区块占用必须在服务器宿主线程");
     }
 
     public boolean holds(int x, int z) {
@@ -60,7 +62,7 @@ public final class ForgeConstructionChunks implements AutoCloseable {
         requireHost();
         if (holds(x, z)) return;
         if (tickets.size() >= 64) throw new CapacityGap("安装组区块占用超限");
-        if (mod == null) throw new IOException("建造区块加载回调尚未注册");
+        if (mod == null) throw new ConstructionFailure("建造区块加载回调尚未注册");
         Ticket next = ForgeChunkManager.requestTicket(mod, world, ForgeChunkManager.Type.NORMAL);
         if (next == null) throw new CapacityGap("Forge 未提供建造区块票据，请检查服务器区块加载配置");
         Ticket ticket = next;
@@ -77,7 +79,8 @@ public final class ForgeConstructionChunks implements AutoCloseable {
             try {
                 close();
             } catch (RuntimeException cleanup) {
-                failure.addSuppressed(cleanup);
+                cleanup.addSuppressed(failure);
+                throw new ConstructionFailure("区块申请失败后无法释放占用", cleanup);
             }
             throw failure;
         }
@@ -93,7 +96,7 @@ public final class ForgeConstructionChunks implements AutoCloseable {
         java.util.Set<ChunkCoordIntPair> wanted = new java.util.LinkedHashSet<>();
         if (regions.size() > 64) throw new CapacityGap("区块占用区域数量超限");
         for (int[] region : regions) {
-            if (region.length != 4) throw new IllegalArgumentException("区块区域参数无效");
+            if (region.length != 4) throw new ConstructionFailure("区块区域参数无效");
             long width = (long) region[2] - region[0] + 1, depth = (long) region[3] - region[1] + 1;
             if (width <= 0 || depth <= 0 || width > 64 || depth > 64 || width * depth > 64)
                 throw new CapacityGap("区块占用区域超过有界上限");
@@ -114,7 +117,8 @@ public final class ForgeConstructionChunks implements AutoCloseable {
             ChunkCoordIntPair at = releasing.peekFirst();
             Ticket ticket = tickets.get(at);
             if (ticket != null) {
-                ForgeChunkManager.releaseTicket(ticket);
+                try { ForgeChunkManager.releaseTicket(ticket); }
+                catch (RuntimeException failure) { throw new ConstructionFailure("切换施工区域时无法释放区块占用", failure); }
                 tickets.remove(at);
             }
             releasing.removeFirst();
@@ -151,6 +155,6 @@ public final class ForgeConstructionChunks implements AutoCloseable {
         requested = java.util.Collections.emptySet();
         releasing.clear();
         loading.clear();
-        if (failed != null) throw failed;
+        if (failed != null) throw new ConstructionFailure("施工区块资源释放失败", failed);
     }
 }

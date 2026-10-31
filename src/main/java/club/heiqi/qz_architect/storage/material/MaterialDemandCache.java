@@ -111,6 +111,7 @@ public final class MaterialDemandCache implements AutoCloseable {
                 MaterialDemandRows.Run run = entry.computation.takeResult();
                 entry.rows = run.path;
                 entry.done = true;
+                if (entry.selection != null) entry.selection.finished();
                 entry.computation.close();
             }
         }

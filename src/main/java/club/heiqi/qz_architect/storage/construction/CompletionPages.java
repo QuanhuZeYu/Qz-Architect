@@ -83,7 +83,10 @@ public final class CompletionPages implements AutoCloseable {
     private final FileChannel file;
     private final Map<Long, Page> pages = new LinkedHashMap<>(32, .75f, true);
 
-    /** 排序、显示和 tracking 都不进入键；同一实际目标在切模式后继续使用同一完成文件。 */
+    /**
+     * 排序、显示和 tracking 都不进入键；同一实际目标在切模式后继续使用同一执行文件。
+     * 旧位图曾合并现场已满足与自身执行，保留历史位；新版只由执行回执追加，避免隐式重做。
+     */
     public static Path file(Path root, InstanceFacts facts) {
         try {
             MessageDigest hash = MessageDigest.getInstance("SHA-256");

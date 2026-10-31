@@ -68,6 +68,9 @@ public final class ForgeConstructionFactory {
                     .completionPath(facts.construction.tracking == club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking.STATIC
                         ? club.heiqi.qz_architect.storage.construction.CompletionPages.file(progressRoot, facts) : null),
             stock,
+            facts.construction.tracking == club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking.STATIC
+                ? club.heiqi.qz_architect.core.construction.ConstructionExecution.staticOnce()
+                : club.heiqi.qz_architect.core.construction.ConstructionExecution.dynamic(),
             progress,
             worker,
             scheduler,
