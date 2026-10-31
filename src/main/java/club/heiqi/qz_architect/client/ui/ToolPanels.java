@@ -13,7 +13,11 @@ public final class ToolPanels {
     }
 
     public static void openLibrary(ClientRuntime client, long[] target, double[] look) {
-        LibraryPage.open(client, target, look);
+        LibraryPage.open(client, target, look, false);
+    }
+
+    public static void openInstances(ClientRuntime client, long[] target, double[] look) {
+        LibraryPage.open(client, target, look, true);
     }
 
     public static void openInstance(ClientRuntime client, java.util.UUID instance) {

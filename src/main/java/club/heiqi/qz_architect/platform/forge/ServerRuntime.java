@@ -611,10 +611,11 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         });
     }
 
-    private void authorize(InstanceFacts facts) {
+    private EntityPlayerMP authorize(InstanceFacts facts) {
         EntityPlayerMP player = owner();
         if (!facts.owner.equals(player.getUniqueID()) || facts.dimension != player.dimension)
             throw new IllegalArgumentException("请在实例所在维度操作自己的实例");
+        return player;
     }
 
     // 变更持有队首直到保存结果回到宿主；下一候选基于成功发布的事实生成。
@@ -834,17 +835,33 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
                 authorize(facts);
                 if (constructionBusy(instance)) throw new IllegalArgumentException("请先停止该实例的建造作业");
                 ensureMaterials();
-                if (!materialData.container(instance)
-                    .empty()) throw new IllegalArgumentException("请先取回实例余料再移除实例");
-                club.heiqi.qz_architect.core.instance.InstanceSnapshot candidate = instances.remove(facts.id);
-                save(candidate, instance, result -> {
-                    if (result.success()) {
-                        materialData.removeDeletedEmpty(instance);
-                        restores.removed(instance);
-                        if (survival != null) survival.removed(instance);
+                // changing 由 mutate 持有到余料释放及删除保存全部收尾；逐项恢复时重验玩家与建造锁。
+                scheduler.add(materialSupply.release(facts, () -> {
+                    requireReady();
+                    InstanceFacts current = instance(instance);
+                    EntityPlayerMP player = authorize(current);
+                    if (constructionBusy(instance)) throw new IllegalArgumentException("请先停止该实例的建造作业");
+                    return player;
+                }, () -> !closed, problem -> {
+                    if (!problem.isEmpty()) {
+                        try {
+                            reply.accept(Outcome.failed("实例保留，未释放的库存保留：" + problem));
+                        } finally {
+                            nextMutation();
+                        }
+                        return;
                     }
-                    reply.accept(result);
-                });
+                    // 已成功掉落的数量归世界；删除保存失败时仍保留实例，不回滚或再次生成这些物品。
+                    club.heiqi.qz_architect.core.instance.InstanceSnapshot candidate = instances.remove(facts.id);
+                    save(candidate, instance, result -> {
+                        if (result.success()) {
+                            materialData.removeDeletedEmpty(instance);
+                            restores.removed(instance);
+                            if (survival != null) survival.removed(instance);
+                        }
+                        reply.accept(result);
+                    });
+                }));
             } catch (IllegalArgumentException error) {
                 try {
                     reply.accept(Outcome.failed(error.getMessage()));

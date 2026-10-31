@@ -37,7 +37,7 @@ final class LibraryPage {
 
     private LibraryPage() {}
 
-    static void open(ClientRuntime client, long[] target, double[] look) {
+    static void open(ClientRuntime client, long[] target, double[] look, boolean instances) {
         Minecraft mc = Minecraft.getMinecraft();
         if (mc.theWorld == null || mc.thePlayer == null) return;
         GuiScreen origin = mc.currentScreen;
@@ -53,7 +53,7 @@ final class LibraryPage {
                 || player.dimension != dimension
                 || client.session() != session) return;
             mc.displayGuiScreen(null);
-            mc.displayGuiScreen(new Screen(client, point, direction));
+            mc.displayGuiScreen(new Screen(client, point, direction, instances));
         });
     }
 
@@ -62,12 +62,12 @@ final class LibraryPage {
         private final ClientRuntime client;
         private final Surface[] surface;
 
-        Screen(ClientRuntime client, long[] target, double[] look) {
-            this(client, target, look, new Surface[1]);
+        Screen(ClientRuntime client, long[] target, double[] look, boolean instances) {
+            this(client, target, look, instances, new Surface[1]);
         }
 
-        private Screen(ClientRuntime client, long[] target, double[] look, Surface[] surface) {
-            super(client.uiDomain(), page -> surface[0] = new Surface(page, client, target, look));
+        private Screen(ClientRuntime client, long[] target, double[] look, boolean instances, Surface[] surface) {
+            super(client.uiDomain(), page -> surface[0] = new Surface(page, client, target, look, instances));
             this.client = client;
             this.surface = surface;
         }
@@ -102,13 +102,13 @@ final class LibraryPage {
         private InstancePanel interaction;
         private boolean closed, closing;
 
-        Surface(ScenePageContext page, ClientRuntime client, long[] target, double[] look) {
+        Surface(ScenePageContext page, ClientRuntime client, long[] target, double[] look, boolean instances) {
             this.page = page;
             this.client = client;
             ui = new PanelStyle(page, ToolText::trackedText);
             model = new LibraryBrowser(page, client, target, look);
             instanceTab = page.domain()
-                .signal(false);
+                .signal(instances);
             search = new SceneEditState(page.domain(), "");
             activeInstance = page.domain()
                 .signal(Collections.emptyList());

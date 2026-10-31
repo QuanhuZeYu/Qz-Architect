@@ -335,7 +335,8 @@ public final class ToolController {
         UUID instance = ClientInstancePicking.pick(session.instances(), runtime.workspace(), mc.thePlayer.dimension,
             eye, mc.thePlayer.getLook(1), reach, blockDistance);
         if (instance == null) {
-            ClientRuntime.tell(ToolText.text("interaction_no_target"));
+            // 可视条件约束世界点选；隐藏实例通过既有实例列表重新进入工作台。
+            ToolPanels.openInstances(runtime, placementTarget(), look());
             return;
         }
         ToolPanels.openInstance(runtime, instance);

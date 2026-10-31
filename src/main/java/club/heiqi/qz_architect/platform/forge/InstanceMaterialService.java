@@ -5,17 +5,25 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.item.EntityItem;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.item.ItemStack;
 
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.instance.MaterialContainer;
 import club.heiqi.qz_architect.core.instance.Materials;
+import club.heiqi.qz_architect.core.job.JobScheduler;
+import club.heiqi.qz_architect.core.job.JobStep;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.qz_architect.core.material.MaterialPreparation;
 import club.heiqi.qz_architect.platform.forge.instance.ForgeMaterialItems;
 import club.heiqi.qz_architect.platform.forge.instance.ForgeStoredItems;
+import club.heiqi.qz_architect.platform.forge.instance.MergedMaterialItem;
 
 /** 服务器宿主线程负责材料转移；玩家槽位与实例容器在同一机会更新，版本与精确键校验过期意图。 */
 final class InstanceMaterialService {
@@ -272,6 +280,93 @@ final class InstanceMaterialService {
             demand.unresolved,
             false,
             "");
+    }
+
+    /** 调用方持续持有实例变更锁；成功生成才扣除当前项，失败保留实例与尚未转移的库存。 */
+    JobScheduler.Job release(InstanceFacts facts, Supplier<EntityPlayerMP> current, BooleanSupplier active,
+        Consumer<String> completed) {
+        return new DropRelease(facts, current, active, completed);
+    }
+
+    private final class DropRelease implements JobScheduler.Job {
+
+        private final InstanceFacts facts;
+        private final MaterialContainer container;
+        private final Supplier<EntityPlayerMP> current;
+        private final BooleanSupplier active;
+        private final Consumer<String> completed;
+        private boolean finished;
+        private String dropping = "";
+
+        DropRelease(InstanceFacts facts, Supplier<EntityPlayerMP> current, BooleanSupplier active,
+            Consumer<String> completed) {
+            this.facts = facts;
+            this.container = data.container(facts.id);
+            this.current = current;
+            this.active = active;
+            this.completed = completed;
+        }
+
+        @Override
+        public JobStep advance(long deadline) {
+            if (finished) return JobStep.DONE;
+            if (!active.getAsBoolean()) return finish("单人会话已关闭，余料沿世界保存");
+            try {
+                while (System.nanoTime() < deadline) {
+                    EntityPlayerMP player = current.get();
+                    MaterialContainer.Entry entry = container.first();
+                    if (entry == null) return finish("");
+                    dropping = entry.item.key;
+                    ItemStack prototype = ForgeStoredItems.restore(entry.item, 1);
+                    if (prototype == null) return finish("物品当前无法精确重建：" + entry.item.identity);
+                    boolean merged = prototype.isStackable() && !prototype.isItemDamaged();
+                    long amount = merged ? entry.count : 1;
+                    // 扣减版本先验证，避免实体已生成后才发现库存版本不能继续递增。
+                    Math.incrementExact(container.revision());
+                    Entity dropped;
+                    if (merged) dropped = new MergedMaterialItem(player.worldObj, player.posX, player.posY,
+                        player.posZ, entry.item, prototype, amount);
+                    else {
+                        EntityItem ordinary = new EntityItem(player.worldObj, player.posX, player.posY,
+                            player.posZ, prototype);
+                        dropped = ordinary;
+                        // Forge 的默认替换会先成功生成自定义实体再返回 false；在本边界直接取得实际生成对象。
+                        if (prototype.getItem().hasCustomEntity(prototype)) {
+                            Entity custom = prototype.getItem().createEntity(player.worldObj, ordinary, prototype);
+                            if (custom != null) dropped = custom;
+                        }
+                    }
+                    if (dropped instanceof EntityItem) ((EntityItem) dropped).delayBeforeCanPickup = 10;
+                    final boolean spawned;
+                    try {
+                        spawned = player.worldObj.spawnEntityInWorld(dropped);
+                    } catch (RuntimeException failure) {
+                        // 世界先加入实体再通知跟踪器；后置通知失败时，已归世界的这一份仍须从库存扣除。
+                        if (player.worldObj.loadedEntityList.contains(dropped)) container.remove(entry.item.key, amount);
+                        throw failure;
+                    }
+                    if (!spawned) return finish("世界拒绝生成物品：" + entry.item.identity);
+                    container.remove(entry.item.key, amount);
+                }
+                return JobStep.CONTINUE;
+            } catch (IllegalArgumentException failure) {
+                return finish(failure.toString());
+            } catch (IOException | ArithmeticException failure) {
+                ServerRuntime.LOG.error("取消实例余料释放失败 instance=" + facts.id + " key=" + dropping, failure);
+                return finish(failure.toString());
+            } catch (RuntimeException failure) {
+                ServerRuntime.LOG.error("取消实例余料释放异常 instance=" + facts.id + " key=" + dropping, failure);
+                return finish("物品生成异常：" + failure.getMessage());
+            }
+        }
+
+        private JobStep finish(String problem) {
+            if (!finished) {
+                finished = true;
+                completed.accept(problem);
+            }
+            return JobStep.DONE;
+        }
     }
 
     private void changed(EntityPlayerMP player) {
