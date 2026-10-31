@@ -234,12 +234,16 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         List<int[]> positions = new ArrayList<>();
         List<Block> blocks = new ArrayList<>();
         int[] metadata = new int[action.placements.size()];
-        int prepared = 0;
+        // 整组位置先准备完整，成员的邻接检查才能安全访问后续格位。
         for (Placement member : action.placements) {
             int[] p = position(member.target);
             for (int[] prior : positions)
                 if (prior[0] == p[0] && prior[1] == p[1] && prior[2] == p[2]) throw new IOException("安装组包含重复格位");
             positions.add(p);
+        }
+        int prepared = 0;
+        for (Placement member : action.placements) {
+            int[] p = positions.get(prepared);
             if (!chunks.holds(p[0], p[2])) throw new IOException("动作必需区块未持有占用");
             Actual before = at(member.target, p);
             if (!same(before, member.expected)) return unchanged("现场已变化，未发起写入");
@@ -262,11 +266,16 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             boolean chest = member.identity.equals("minecraft:chest")
                 || member.identity.equals("minecraft:trapped_chest");
             if (survival && chest) {
-                // 箱体安装回调会调整相邻箱体朝向；生存安装遇到邻箱时保留整组现场。
+                String pairing = ForgeChestInstallation.problem(action.placements, positions, member, p);
+                if (!pairing.isEmpty()) return unchanged(pairing);
+                // 组内成员由整体动作受理；组外旧箱继续保持完整。
                 int[][] neighbors = { { p[0] - 1, p[2] }, { p[0] + 1, p[2] }, { p[0], p[2] - 1 }, { p[0], p[2] + 1 } };
                 for (int[] neighbor : neighbors) {
                     chunks.acquire(neighbor[0], neighbor[1]);
-                    if (world.getBlock(neighbor[0], p[1], neighbor[1]) == target) return unchanged("相邻箱体会受安装回调影响，保留现场");
+                    if (world.getBlock(neighbor[0], p[1], neighbor[1]) == target
+                        && !ForgeChestInstallation.contains(action.placements, positions, member.identity,
+                            neighbor[0], p[1], neighbor[1]))
+                        return unchanged("组外相邻箱体会受安装回调影响，保留现场");
                 }
             }
             if (chest && before.identity.equals(member.identity)
@@ -324,6 +333,8 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         }
         Throwable updateProblem = null;
         try {
+            // 第二箱的 onBlockAdded 会改动第一箱方向；全组就位后统一恢复目标朝向。
+            ForgeChestInstallation.orient(world, action.placements, positions, metadata);
             for (int i = 0; i < action.placements.size(); i++) {
                 int[] p = positions.get(i);
                 world.markBlockForUpdate(p[0], p[1], p[2]);

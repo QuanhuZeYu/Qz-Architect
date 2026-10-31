@@ -24,6 +24,10 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
 
         Interpretation interpret(ContentRecord record) throws IOException;
 
+        default ConstructionData.Neighborhood neighborhood(Interpretation content) {
+            return null;
+        }
+
         default SemanticValue transform(String identity, SemanticValue state, SpatialTransform transform)
             throws IOException {
             return club.heiqi.qz_architect.content.vanilla.VanillaSpatialState.transform(state, transform);
@@ -136,6 +140,12 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     public String sourceContract(ContentRecord record) {
         for (InputMapper input : inputs) if (input.accepts(record)) return input.sourceContract(record);
         return null;
+    }
+
+    @Override
+    public ConstructionData.Neighborhood neighborhood(Interpretation content) {
+        Capability capability = registry.find(content.identity);
+        return capability == null ? null : capability.neighborhood(content);
     }
 
     @Override

@@ -24,15 +24,18 @@ public final class ConstructionPreparation {
     private ConstructionData.Target pending;
     private ContentRecord outer;
     private ConstructionTargets.GroupSelection group;
+    private ConstructionNeighborhood neighborhood;
     private boolean groupReady;
 
     long retainedBytes() {
-        return group == null ? outer == null ? 0 : recordBytes(outer) : group.retainedBytes();
+        return neighborhood != null ? neighborhood.retainedBytes()
+            : group == null ? outer == null ? 0 : recordBytes(outer) : group.retainedBytes();
     }
 
     public void clear() {
         if (group != null) group.close();
         group = null;
+        neighborhood = null;
         outer = null;
         pending = null;
         groupReady = false;
@@ -46,7 +49,7 @@ public final class ConstructionPreparation {
         return prepare((BodyReader) reader, candidate, available, structures, interpreter, transform, deadline);
     }
 
-    private static final class NeedsBytes extends IOException {
+    static final class NeedsBytes extends IOException {
 
         private static final long serialVersionUID = 1L;
         final long minimum;
@@ -56,11 +59,11 @@ public final class ConstructionPreparation {
         }
     }
 
-    private static void admit(long bytes, long available) throws NeedsBytes {
+    static void admit(long bytes, long available) throws NeedsBytes {
         if (bytes > available) throw new NeedsBytes(bytes);
     }
 
-    private static final class Allowance {
+    static final class Allowance {
 
         static final Allowance EMPTY = new Allowance(0, 0);
         final long sources, interpretation;
@@ -76,7 +79,7 @@ public final class ConstructionPreparation {
     }
 
     /** 来源附件也先按正式帧预留；其真实投影规模由解释器扫描来源记录计算，不使用固定倍数。 */
-    private static Allowance allowance(BodyReader reader, ConstructionData.Target position, ContentRecord record,
+    static Allowance allowance(BodyReader reader, ConstructionData.Target position, ContentRecord record,
         ConstructionData.Interpreter interpreter, long base, long available) throws IOException {
         if (interpreter == null) return Allowance.EMPTY;
         long interpretation = interpreter.interpretationBytes(record);
@@ -124,6 +127,7 @@ public final class ConstructionPreparation {
                     outer = null;
                 }
             }
+            if (neighborhood != null) return advanceNeighborhood(deadline, available);
             ConstructionData.Target target;
             long structures, interpretations = 0;
             if (group != null) {
@@ -172,6 +176,14 @@ public final class ConstructionPreparation {
                     content = ConstructionTargets
                         .interpret(reader, candidate.x, candidate.y, candidate.z, outer, interpreter, transform);
                     if (content.memoryBytes() > interpretations) throw new IllegalStateException("内容解释超过逐条声明的内存上界");
+                    ConstructionData.Neighborhood rule = interpreter.neighborhood(content);
+                    if (rule != null) {
+                        ConstructionData.Target origin = new ConstructionData.Target(candidate.x, candidate.y,
+                            candidate.z, candidate.ref, outer, Collections.emptyList(), 0, content);
+                        neighborhood = new ConstructionNeighborhood(reader, origin, rule, interpreter, transform,
+                            Math.addExact(Math.addExact(semantic, structures), extras), targetBytes);
+                        return advanceNeighborhood(deadline, available);
+                    }
                     if (content.hasCompanion) {
                         long x = Math.addExact(candidate.x, content.companionX),
                             y = Math.addExact(candidate.y, content.companionY),
@@ -243,7 +255,16 @@ public final class ConstructionPreparation {
         }
     }
 
-    private static long recordBytes(ContentRecord record) {
+    private ConstructionData.Prepared advanceNeighborhood(long deadline, long available) throws IOException {
+        if (!neighborhood.advance(deadline, available))
+            return new ConstructionData.Prepared(Collections.emptyList(), neighborhood.retainedBytes(),
+                neighborhood.minimumBytes());
+        ConstructionData.Prepared prepared = neighborhood.result();
+        clear();
+        return prepared;
+    }
+
+    static long recordBytes(ContentRecord record) {
         return Math.addExact(
             192L + 2L * (record.contract.length() + record.ref.partition.length()),
             record.value.memoryBytes());

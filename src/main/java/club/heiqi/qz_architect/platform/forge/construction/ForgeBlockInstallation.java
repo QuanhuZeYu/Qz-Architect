@@ -28,7 +28,10 @@ final class ForgeBlockInstallation {
         if (content.hasCompanion && !content.primary()) return true;
         club.heiqi.qz_architect.content.vanilla.VanillaSpatialContracts.Kind kind = club.heiqi.qz_architect.content.vanilla.VanillaSpatialContracts
             .kind(identity);
-        if (content.hasCompanion && content.primary() && !solid(world, p, ForgeDirection.DOWN)) return false;
+        // 双格植物沿宿主种植条件验收；耕地顶面并非实心面，不能套用门的支撑规则。
+        if (content.hasCompanion && content.primary()
+            && kind != club.heiqi.qz_architect.content.vanilla.VanillaSpatialContracts.Kind.PLANT
+            && !solid(world, p, ForgeDirection.DOWN)) return false;
         // FIXED 的 attachment 只限定外观姿态；只有真正附着的内容才据此查询支撑面。
         boolean mounted = kind == club.heiqi.qz_architect.content.vanilla.VanillaSpatialContracts.Kind.TORCH
             || kind == club.heiqi.qz_architect.content.vanilla.VanillaSpatialContracts.Kind.BUTTON

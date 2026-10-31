@@ -30,6 +30,12 @@ public final class BuiltinContentSemantics {
         ContentSemantics.Capability capability = new ContentSemantics.Capability() {
 
             @Override
+            public club.heiqi.qz_architect.core.construction.ConstructionData.Neighborhood neighborhood(
+                Interpretation content) {
+                return club.heiqi.qz_architect.content.vanilla.VanillaChestNeighborhood.forContent(content);
+            }
+
+            @Override
             public Interpretation interpret(ContentRecord record) throws IOException {
                 return resolve(record);
             }

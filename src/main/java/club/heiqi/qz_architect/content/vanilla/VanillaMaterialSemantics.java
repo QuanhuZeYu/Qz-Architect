@@ -144,6 +144,7 @@ public final class VanillaMaterialSemantics {
             case "sand":
             case "wool":
             case "stained_glass":
+            case "stained_glass_pane":
             case "monster_egg":
             case "stonebrick":
             case "stained_hardened_clay":

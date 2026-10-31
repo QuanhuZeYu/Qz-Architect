@@ -53,8 +53,23 @@ public final class ConstructionData {
         }
     }
 
+    /** 内容声明有限邻域，目标准备负责按额度读取；选择仅消费蓝图事实。 */
+    public interface Neighborhood {
+
+        int size();
+
+        int offset(int index, int axis);
+
+        Target select(Target origin, List<Target> neighbors,
+            club.heiqi.qz_architect.core.space.SpatialTransform transform);
+    }
+
     /** 内容提供者共同解释来源与正式记录；返回值只含语义，不含宿主编码或来源正文。 */
     public interface Interpreter {
+
+        default Neighborhood neighborhood(Interpretation content) {
+            return null;
+        }
 
         Interpretation interpret(ContentRecord record, club.heiqi.qz_architect.core.space.SpatialTransform transform)
             throws IOException;
@@ -159,6 +174,12 @@ public final class ConstructionData {
                     "ordinary_inventory",
                     "inventory_external",
                     "record_item");
+        }
+
+        public Interpretation withProblem(String reason) {
+            return new Interpretation(identity, state, tileEntity, materials, returned, role,
+                hasCompanion ? new int[] { companionX, companionY, companionZ } : null, dependent, reason,
+                localState, localBasis, components, relations, semanticComplete);
         }
 
         public boolean primary() {
