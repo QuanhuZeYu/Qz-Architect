@@ -15,7 +15,7 @@ import club.heiqi.uilib.ui.scene.node.SceneNode;
 import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
 import club.heiqi.uilib.ui.scene.semantics.SceneSemantics;
 
-/** 网格是主工作区；小窗按需打开辅助区，大窗并列详情、背包和库存入口。 */
+/** 材料表格默认占满主区；详情、背包与库存按需打开，宽窗保留表格供对照。 */
 final class MaterialWorkspaceView {
 
     private enum Auxiliary {
@@ -28,7 +28,7 @@ final class MaterialWorkspaceView {
     private final MaterialPreparationModel model;
     private final Signal<Auxiliary> mode;
     private final Signal<Boolean> auxiliary;
-    private final MaterialPreparationView cards;
+    private final MaterialPreparationView sheet;
     private final SceneNode node;
 
     MaterialWorkspaceView(ScenePageContext page, PanelStyle ui, PanelText text, MaterialPreparationModel model,
@@ -101,11 +101,11 @@ final class MaterialWorkspaceView {
             () -> model.reference.get() ? text.text("materials_reference_hint")
                 : PanelStyle.shortViewport(page) ? "" : text.text("materials_demand_hint"),
             true);
-        cards = new MaterialPreparationView(page, ui, text, model, supply, port, item -> {
+        sheet = new MaterialPreparationView(page, ui, text, model, supply, port, item -> {
             model.select(item);
             open(Auxiliary.DETAIL);
         });
-        SceneNode primary = cards.node()
+        SceneNode primary = sheet.node()
             .bind(NodeBinding.value(() -> wide() || !auxiliary.get(), SceneNode::visible));
         SceneNode side = PanelStyle.full(PanelStyle.column())
             .gap(6)
@@ -113,10 +113,9 @@ final class MaterialWorkspaceView {
         SceneNode sideActions = ui.actions(side);
         ui.button(
             sideActions,
-            () -> text.text("preparation_back"),
+            () -> text.text("materials_back_table"),
             PanelStyle.ActionStyle.STANDARD,
-            SceneCommand.of(() -> true, this::back))
-            .bind(NodeBinding.value(() -> !wide(), SceneNode::visible));
+            SceneCommand.of(() -> true, this::back));
         for (Auxiliary value : Auxiliary.values()) ui.choice(
             sideActions,
             () -> text.text(
@@ -141,7 +140,7 @@ final class MaterialWorkspaceView {
             MaterialSupplyView.inventory(page, ui, text, supply, port)
                 .bind(NodeBinding.value(() -> mode.get() == Auxiliary.INVENTORY, SceneNode::visible)));
         SceneNode secondary = ui.workspace(side)
-            .bind(NodeBinding.value(() -> wide() || auxiliary.get(), SceneNode::visible));
+            .bind(NodeBinding.value(auxiliary, SceneNode::visible));
         secondary.bind(
             NodeBinding.value(
                 this::wide,
@@ -167,11 +166,10 @@ final class MaterialWorkspaceView {
     }
 
     boolean back() {
-        if (!auxiliary.get() && model.selected.get() == null) return false;
+        if (!auxiliary.get()) return false;
         String key = model.selected.get() == null ? null : model.selected.get().key;
         auxiliary.set(false);
-        model.selected.set(null);
-        if (key != null) cards.focus(key);
+        if (key != null) sheet.focus(key);
         return true;
     }
 }

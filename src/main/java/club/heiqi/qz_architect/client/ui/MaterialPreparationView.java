@@ -12,7 +12,6 @@ import club.heiqi.uilib.ui.scene.control.ScenePagination;
 import club.heiqi.uilib.ui.scene.control.SceneSearchField;
 import club.heiqi.uilib.ui.scene.control.SceneSelect;
 import club.heiqi.uilib.ui.scene.control.SceneTextField;
-import club.heiqi.uilib.ui.scene.control.SceneTooltip;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.layout.SceneLayouts;
 import club.heiqi.uilib.ui.scene.layout.Size;
@@ -20,10 +19,10 @@ import club.heiqi.uilib.ui.scene.node.SceneNode;
 import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
 import club.heiqi.uilib.ui.scene.semantics.SceneSemantics;
 
-/** 一种精确材料对应一张备料卡片，数字与操作就近呈现。 */
+/** 查询与分页围绕材料表格组织，详情继续共享同一份材料事实。 */
 final class MaterialPreparationView {
 
-    private final MaterialGridView<MaterialPreparation.Item, String> grid;
+    private final MaterialTableView table;
     private final SceneNode node;
 
     MaterialPreparationView(ScenePageContext page, PanelStyle ui, PanelText text, MaterialPreparationModel model,
@@ -75,7 +74,7 @@ final class MaterialPreparationView {
                 search.node,
                 filter,
                 () -> new SceneLayouts.SplitOptions(PanelStyle.em(page) * 18, Math.max(6, PanelStyle.em(page) / 2))));
-        MaterialTrackingView.add(node, ui, text, model);
+        MaterialTrackingView.add(page, node, ui, text, model);
         ui.text(
             node,
             () -> model.unresolved.get() > 0 ? text.text("materials_partial", model.unresolved.get()) : "",
@@ -125,8 +124,8 @@ final class MaterialPreparationView {
             () -> text.text("materials_retry"),
             PanelStyle.ActionStyle.STANDARD,
             SceneCommand.of(model::canRefresh, model::refresh));
-        grid = new MaterialGridView<>(page, model.rows, item -> item.key);
-        node.add(grid.create(row -> card(page, ui, text, model, supply, port, row, choose)));
+        table = new MaterialTableView(page, ui, text, model, supply, port, choose);
+        node.add(table.node());
         node.add(
             ScenePagination.create(
                 page,
@@ -143,81 +142,7 @@ final class MaterialPreparationView {
     }
 
     void focus(String key) {
-        grid.focus(key);
-    }
-
-    private SceneNode card(ScenePageContext page, PanelStyle ui, PanelText text, MaterialPreparationModel model,
-        MaterialSupplyModel supply, InstancePort port, ReadableSignal<MaterialPreparation.Item> row,
-        Consumer<MaterialPreparation.Item> choose) {
-        String key = row.get().key;
-        SceneNode holder = PanelStyle.column(), card = ui.card(holder)
-            .bind(NodeBinding.value(() -> Math.max(4, PanelStyle.em(page) / 4), SceneNode::padding));
-        SceneNode content = PanelStyle.column()
-            .gap(4);
-        SceneNode heading = PanelStyle.row(8);
-        content.add(heading);
-        heading.add(
-            port.materialIcon(page, () -> row.get().material)
-                .bind(
-                    NodeBinding.value(
-                        () -> PanelStyle.em(page) * 5 / 2,
-                        (node, size) -> node.size(Size.fixed(size), Size.fixed(size)))));
-        SceneNode names = PanelStyle.cell(heading)
-            .clip(true);
-        ui.ellipsis(names, () -> port.materialName(row.get().material), false)
-            .size(Size.fill(1), Size.natural());
-        ui.ellipsis(names, () -> {
-            String feedback = feedback(text, supply, key);
-            return model.reference.get() ? text.text("materials_reference_hint")
-                : feedback.isEmpty() ? text.text(state(row.get())) : feedback;
-        }, true)
-            .size(Size.fill(1), Size.natural());
-        metrics(ui, text, content, row, () -> model.snapshot.get() != null && model.snapshot.get().remaining, model.reference);
-        SceneNode open = ui
-            .entry(
-                card,
-                () -> text.text("preparation_open", port.materialName(row.get().material)),
-                content,
-                () -> model.selected.get() != null && key.equals(model.selected.get().key),
-                SceneCommand.of(() -> true, () -> choose.accept(row.get())))
-            .size(Size.fill(1), Size.natural());
-        grid.track(key, "detail", open);
-        SceneTooltip.attach(
-            page,
-            open,
-            () -> SceneTooltip.Content.text(
-                port.materialTooltip(row.get().material) + "\n"
-                    + row.get().material.identity
-                    + "\n"
-                    + MaterialBackpackView
-                        .details(text, row.get().material.damage, row.get().material.dataBytes() > 0, key)));
-        SceneNode actions = ui.actions(card);
-        SceneNode load = ui.retainedButton(
-            actions,
-            () -> text.text(
-                !row.get().complete ? "preparation_counting"
-                    : row.get().missing == 0 ? "preparation_ready" : "preparation_load"),
-            PanelStyle.ActionStyle.PRIMARY,
-            () -> model.loadable(row.get()) > 0 && !supply.locked(),
-            SceneCommand.of(
-                () -> model.canTransfer() && model.loadable(row.get()) > 0,
-                () -> model.replenish(row.get(), row.get().missing)))
-            .bind(NodeBinding.value(() -> !model.reference.get(), SceneNode::visible));
-        grid.track(key, "load", load);
-        SceneTooltip.attach(
-            page,
-            load,
-            () -> SceneTooltip.Content
-                .text(text.text(supply.creative() ? "supply_create_hint" : "supply_replenish_hint")));
-        grid.track(
-            key,
-            "more",
-            ui.button(
-                actions,
-                () -> text.text("preparation_more"),
-                PanelStyle.ActionStyle.QUIET,
-                SceneCommand.of(() -> true, () -> choose.accept(row.get()))));
-        return holder;
+        table.focus(key);
     }
 
     static String state(MaterialPreparation.Item item) {
