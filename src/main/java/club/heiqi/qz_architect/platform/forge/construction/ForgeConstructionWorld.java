@@ -122,15 +122,21 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         boolean support = ForgeBlockInstallation.supported(world, p, target);
         int sourceToken = world.getBlockMetadata(p[0], p[1], p[2]);
         boolean tileEntity = world.getTileEntity(p[0], p[1], p[2]) != null;
-        Interpretation observed = content.observeContent(name, sourceToken, world.getTileEntity(p[0], p[1], p[2]));
-        String problem = "";
+        Interpretation observed = content
+            .observeContent(name, sourceToken, world.getTileEntity(p[0], p[1], p[2]), target.interpretation);
+        String problem = observed != null && name.equals(observed.identity)
+            && content.internalTileEntity(target.interpretation) ? observed.problem : "";
         if (target.interpretation != null) {
             String installation = content.installationIdentity(target.interpretation);
             Object available = installation == null ? null : Block.blockRegistry.getObject(installation);
+            int encoded = content.encode(target.interpretation);
             if (!(available instanceof Block) || !installation.equals(Block.blockRegistry.getNameForObject(available)))
                 problem = "当前宿主缺少目标方块安装能力";
-            else if (content.encode(target.interpretation) < 0) problem = "当前宿主不能编码目标语义姿态";
+            else if (encoded < 0) problem = "当前宿主不能编码目标语义姿态";
             else {
+                String installationProblem = content
+                    .installationProblem(target.interpretation, encoded, ((Block) available).hasTileEntity(encoded));
+                if (!installationProblem.isEmpty()) problem = installationProblem;
                 for (club.heiqi.qz_architect.core.construction.ConstructionData.Material material : target.interpretation.materials) {
                     Object item = net.minecraft.item.Item.itemRegistry.getObject(material.identity);
                     if (!(item instanceof net.minecraft.item.Item)
@@ -146,7 +152,7 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             observed == null ? content.semanticIdentity(name) : observed.identity,
             observed == null ? null : observed.comparisonState(),
             sourceToken,
-            tileEntity,
+            observed == null ? tileEntity : observed.tileEntity,
             support,
             Collections.emptyList(),
             !tileEntity && (block.isAir(world, p[0], p[1], p[2]) || block.isReplaceable(world, p[0], p[1], p[2])),
@@ -249,7 +255,10 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             if (encoded < 0) return unchanged("宿主不能编码目标语义姿态：" + member.identity);
             metadata[prepared++] = encoded;
             metadataStorage.require(installation, encoded);
-            if (target.hasTileEntity(encoded) != member.tileEntity) return unchanged("目标附加状态与宿主安装能力不符");
+            String installationProblem = intent == null
+                ? target.hasTileEntity(encoded) == member.tileEntity ? "" : "目标附加状态与宿主安装能力不符"
+                : content.installationProblem(intent, encoded, target.hasTileEntity(encoded));
+            if (!installationProblem.isEmpty()) return unchanged(installationProblem);
             boolean chest = member.identity.equals("minecraft:chest")
                 || member.identity.equals("minecraft:trapped_chest");
             if (survival && chest) {
@@ -263,7 +272,9 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             if (chest && before.identity.equals(member.identity)
                 && !(world.getTileEntity(p[0], p[1], p[2]) instanceof TileEntityChest))
                 return unchanged("箱体现场方块实体类型不支持");
-            boolean configuration = member.tileEntity && before.identity.equals(member.identity) && before.tileEntity;
+            boolean configuration = before.identity.equals(member.identity)
+                && (member.tileEntity && before.tileEntity || content.internalTileEntity(intent)
+                    && world.getBlock(p[0], p[1], p[2]) == target && world.getTileEntity(p[0], p[1], p[2]) != null);
             if (!survival && !action.force && !matches(before, member) && !configuration && !air(before))
                 return unchanged("现场主体冲突，未发起写入");
             if (!before.solidSupport) return unchanged("目标安装缺少支撑或放置条件，未发起写入");
@@ -291,7 +302,9 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             if (!survival && matches(before, member)) continue;
             // 创造配置保留当前 TE 与库存；组合安装完全部成员后统一通知，保护床的完整组成。
             boolean written;
-            if (!survival && member.tileEntity && before.identity.equals(member.identity) && before.tileEntity)
+            if (!survival && before.identity.equals(member.identity)
+                && (member.tileEntity && before.tileEntity || content.internalTileEntity(member.target.interpretation)
+                    && world.getBlock(p[0], p[1], p[2]) == blocks.get(i) && world.getTileEntity(p[0], p[1], p[2]) != null))
                 written = world.setBlockMetadataWithNotify(p[0], p[1], p[2], metadata[i], 0);
             else written = world.setBlock(p[0], p[1], p[2], blocks.get(i), metadata[i], 0);
             if (!written) return accepted

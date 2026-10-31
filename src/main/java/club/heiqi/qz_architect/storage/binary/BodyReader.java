@@ -237,22 +237,40 @@ public final class BodyReader implements ContentReader {
         }
     }
 
-    // 仅缓存估算事实，不保留大正文；固定条数覆盖相邻单元复用。
-    private final Map<Long, Long> memoryEstimates = new LinkedHashMap<Long, Long>(256, 0.75f, true) {
+    // 正式值扫描完成后才缓存元信息；小契约复用同次校验，来源分类不再二次解压整帧。
+    private static final long METADATA_BYTES = 1024L * 1024;
+    private long metadataBytes;
+    private final Map<Long, RecordMetadata> memoryEstimates = new LinkedHashMap<>(256, .75f, true);
 
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<Long, Long> entry) {
-            return size() > 4096;
+    private static final class RecordMetadata {
+
+        final long bytes, weight;
+        final String partition, contract;
+
+        RecordMetadata(long bytes, String partition, String contract) {
+            this.bytes = bytes; this.partition = partition; this.contract = contract;
+            weight = 192L + 2L * ((partition == null ? 0 : partition.length())
+                + (contract == null ? 0 : contract.length()));
         }
-    };
+    }
+
+    private void metadata(long id, RecordMetadata value) {
+        while (!memoryEstimates.isEmpty() && (memoryEstimates.size() >= 4096
+            || value.weight > METADATA_BYTES - metadataBytes)) {
+            Long oldest = memoryEstimates.keySet().iterator().next();
+            metadataBytes -= memoryEstimates.remove(oldest).weight;
+        }
+        memoryEstimates.put(id, value);
+        metadataBytes += value.weight;
+    }
 
     /** 先用固定小缓冲扫描正式值编码，再准入正文；包含保留树、构造临时及压缩/原始缓冲。 */
     @Override
     public long recordMemoryBytes(RecordRef ref) throws IOException {
         long id = ref.id;
         if (id < 0 || id >= recordCount) throw new IOException("悬空记录引用");
-        Long estimated = memoryEstimates.get(id);
-        if (estimated != null) return estimated;
+        RecordMetadata estimated = memoryEstimates.get(id);
+        if (estimated != null) return estimated.bytes;
         DataInputStream index = input(recordIndex + id * BodyWriter.RECORD_INDEX_SIZE, BodyWriter.RECORD_INDEX_SIZE);
         long offset = index.readLong();
         int length = index.readInt();
@@ -264,18 +282,18 @@ public final class BodyReader implements ContentReader {
                 : new java.util.zip.InflaterInputStream(packed, inflater, 8192);
             RawBytes raw = new RawBytes(decoded, header.rawLength);
             DataInputStream data = new DataInputStream(new java.io.BufferedInputStream(raw, 8192));
-            int partition = ValueCodec.skipText(data);
+            ValueCodec.TextScan partition = ValueCodec.scanText(data, 256);
             if (data.readLong() != id) throw new IOException("记录索引身份不符");
-            int contract = ValueCodec.skipText(data);
+            ValueCodec.TextScan contract = ValueCodec.scanText(data, 256);
             ValueCodec.MemorySize value = ValueCodec.scanMemory(data);
             if (data.read() != -1 || raw.remaining != 0
                 || packed.remaining != 0
                 || (inflater != null && (!inflater.finished() || inflater.getRemaining() != 0)))
                 throw new IOException("记录编码长度或结尾错误");
-            long texts = Math.addExact(partition, contract);
+            long texts = Math.addExact(partition.bytes, contract.bytes);
             long bytes = Math.addExact(1024L + 2L * texts, Math.addExact(value.retainedBytes, value.temporaryBytes));
             bytes = Math.addExact(bytes, Math.addExact((long) header.rawLength + header.storedLength, 3L * texts));
-            memoryEstimates.put(id, bytes);
+            metadata(id, new RecordMetadata(bytes, partition.text, contract.text));
             return bytes;
         } finally {
             if (inflater != null) inflater.end();
@@ -348,6 +366,13 @@ public final class BodyReader implements ContentReader {
     public String recordContract(RecordRef ref) throws IOException {
         long id = ref.id;
         if (id < 0 || id >= recordCount) throw new IOException("悬空记录引用：" + id);
+        RecordMetadata verified = memoryEstimates.get(id);
+        if (verified != null && verified.partition != null && verified.contract != null) {
+            if (!ref.partition.equals(verified.partition)) throw new IOException("引用目标身份不匹配");
+            if (!verified.contract.contains(":")) throw new IOException("契约缺少命名空间");
+            return verified.contract;
+        }
+        // 大文本不常驻元信息缓存，沿原有、已准入的正式正文路径读取。
         DataInputStream index = input(recordIndex + id * BodyWriter.RECORD_INDEX_SIZE, BodyWriter.RECORD_INDEX_SIZE);
         DataInputStream data = frame(index.readLong(), index.readInt());
         if (!ref.equals(readRef(data))) throw new IOException("引用目标身份不匹配");
@@ -913,6 +938,7 @@ public final class BodyReader implements ContentReader {
         cache.clear();
         cacheWeights.clear();
         memoryEstimates.clear();
+        metadataBytes = 0;
         cachedBytes = 0;
         source.close();
     }

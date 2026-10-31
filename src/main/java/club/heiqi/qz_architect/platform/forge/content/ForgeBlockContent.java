@@ -111,8 +111,12 @@ public final class ForgeBlockContent {
             Definition definition = MalisisDoorsContracts.source(identity);
             if (definition != null && block.getClass()
                 .getName()
-                .startsWith("net.malisis.doors.")) add(definition.contract, new HostCodec(identity, true));
-            else add(identity, new HostCodec(identity, false));
+                .startsWith("net.malisis.doors.")) {
+                    add(definition.contract, new HostCodec(identity, true));
+                    VanillaSpatialContracts.Kind kind = VanillaSpatialContracts.kind(identity);
+                    if (kind == VanillaSpatialContracts.Kind.DOOR || kind == VanillaSpatialContracts.Kind.TRAPDOOR)
+                        add(identity, new HostCodec(identity, true, true));
+                } else add(identity, new HostCodec(identity, false));
         }
         if (registered("gregtech:gt.blockmachines") != null) {
             try {
@@ -211,19 +215,62 @@ public final class ForgeBlockContent {
         return adapter == null ? -1 : adapter.encode(state);
     }
 
+    private HostCodec projection(String identity) {
+        Adapter adapter = registry.find(identity);
+        return adapter instanceof HostCodec && ((HostCodec) adapter).projections != null ? (HostCodec) adapter : null;
+    }
+
+    /** 宿主内部实体是实现载体；内容配置、安装工厂与实际成员角色在同一适配器裁决。 */
+    public String installationProblem(Interpretation target, int metadata, boolean provider) {
+        HostCodec projected = projection(target.identity);
+        if (projected == null) return provider == target.tileEntity ? "" : "目标附加状态与宿主安装能力不符";
+        String problem = projected.configurationProblem(target, metadata);
+        if (!problem.isEmpty()) return problem;
+        if (!provider || target.tileEntity && !projected.hasInternalTile(metadata))
+            return "替换宿主不能承载目标门配置";
+        for (String key : new String[] { "door_movement", "door_sound" }) {
+            String requested = SemanticFields.text(target.state, key);
+            if (requested == null) continue;
+            try {
+                Object option = Class.forName("net.malisis.doors.door.DoorRegistry")
+                    .getMethod(key.equals("door_movement") ? "getMovement" : "getSound", String.class)
+                    .invoke(null, requested);
+                if (option == null) return "替换宿主缺少目标门配置能力：" + key;
+            } catch (ClassNotFoundException | NoSuchMethodException | IllegalAccessException error) {
+                return "替换宿主门配置端口不可用：" + key;
+            } catch (java.lang.reflect.InvocationTargetException error) {
+                throw new IllegalStateException("读取宿主门配置注册失败：" + key, error.getCause());
+            }
+        }
+        return "";
+    }
+
+    public boolean internalTileEntity(Interpretation target) {
+        return target != null && projection(target.identity) != null;
+    }
+
     public int metadata(ContentRecord record) throws IOException {
         return encode(semantics.interpret(record, SpatialTransform.identity(1, 1, 1)));
     }
 
     public Interpretation observeContent(String hostIdentity, int metadata, TileEntity tile) throws IOException {
+        return observeContent(hostIdentity, metadata, tile, null);
+    }
+
+    /** 同一实际宿主可按目标已声明的原版门契约观察；默认观察仍采用宿主的正式契约。 */
+    public Interpretation observeContent(String hostIdentity, int metadata, TileEntity tile, Interpretation target)
+        throws IOException {
+        Adapter adapter = target == null || !hostIdentity.equals(target.identity) ? null : registry.find(target.identity);
+        boolean vanillaProjection = adapter instanceof HostCodec && ((HostCodec) adapter).projections != null;
         NBTTagCompound data = null;
-        String identity = semanticIdentity(hostIdentity);
+        String identity = vanillaProjection ? target.identity : semanticIdentity(hostIdentity);
         if (tile != null && (hostIdentity.equals("minecraft:flower_pot") || hostIdentity.equals("minecraft:skull")
             || hostIdentity.equals("minecraft:noteblock"))) {
             data = new NBTTagCompound();
             tile.writeToNBT(data);
         }
-        Definition observed = MalisisDoorsContracts.contract(identity);
+        Definition observed = vanillaProjection ? MalisisDoorsContracts.source(hostIdentity)
+            : MalisisDoorsContracts.contract(identity);
         if (tile != null && observed != null
             && (observed.family == MalisisDoorsContracts.Family.DOOR
                 || observed.family == MalisisDoorsContracts.Family.TRAPDOOR
@@ -236,6 +283,8 @@ public final class ForgeBlockContent {
                 if (descriptor != null) descriptor.getClass()
                     .getMethod("writeNBT", NBTTagCompound.class)
                     .invoke(descriptor, data);
+                // centered 是实体自身字段，descriptor 只保存运动、声音等配置。
+                data.setBoolean("centered", (Boolean) tile.getClass().getMethod("isCentered").invoke(tile));
             } catch (ReflectiveOperationException error) {
                 throw new IOException("读取门配置失败：" + identity, error);
             }
@@ -246,8 +295,22 @@ public final class ForgeBlockContent {
                 new ContentRecord(new RecordRef(ContentRecord.ENTRY, 0), GregTechContracts.BASIC_MACHINE, machine),
                 SpatialTransform.identity(1, 1, 1));
         }
-        SemanticValue state = ForgeSourceInput.observe(identity, metadata, data);
-        state = SemanticFields.with(state, "block_entity", SemanticValue.bool(tile != null));
+        SemanticValue state = vanillaProjection ? adapter.observe(metadata, data)
+            : ForgeSourceInput.observe(identity, metadata, data);
+        boolean semanticTile = tile != null;
+        if (vanillaProjection) {
+            HostCodec projected = (HostCodec) adapter;
+            if ((tile != null) != projected.hasInternalTile(metadata)) state = SemanticFields.with(
+                state, "semantic_gap", SemanticValue.text("替换宿主门的内部实体与成员角色不符"));
+            // schema 只选所要求的配置字段；字段值始终由真实 descriptor 读取。
+            semanticTile = target.tileEntity && tile != null;
+        }
+        if (target != null && identity.equals(target.identity)) {
+            // 已有完整 ENTRY 只比较其声明的配置维度；新增配置不使旧蓝图凭空增加需求。
+            for (String key : HostCodec.DOOR_CONFIGURATION)
+                if (SemanticFields.get(target.state, key) == null) state = SemanticFields.without(state, key);
+        }
+        state = SemanticFields.with(state, "block_entity", SemanticValue.bool(semanticTile));
         return semantics.interpret(
             new ContentRecord(new RecordRef(ContentRecord.ENTRY, 0), identity, state),
             SpatialTransform.identity(1, 1, 1));
@@ -630,13 +693,103 @@ public final class ForgeBlockContent {
 
         private final String identity;
         private final boolean malisis;
+        private final SemanticValue[] projections;
+        private static final String[] DOOR_CONFIGURATION = { "door_centered", "door_movement", "door_opening_time",
+            "door_sound", "door_redstone", "door_double_door", "door_auto_close_time" };
+
+        boolean hasInternalTile(int metadata) {
+            return VanillaSpatialContracts.kind(identity) != VanillaSpatialContracts.Kind.DOOR || (metadata & 8) == 0;
+        }
+
+        String configurationProblem(Interpretation target, int metadata) {
+            SemanticValue expected = decode(metadata);
+            if (expected == null) return "当前宿主门状态缺少已声明的原版语义投影";
+            for (Map.Entry<String, SemanticValue> field : target.state.propertyValues().entrySet()) {
+                String key = field.getKey();
+                if (expected.propertyValues().containsKey(key) || key.equals("block_entity")
+                    || key.equals("semantic_complete")) continue;
+                if (key.equals("properties")) {
+                    String problem = propertiesProblem(target.state, field.getValue());
+                    if (!problem.isEmpty()) return problem;
+                    continue;
+                }
+                if (!configurationField(key)) return "替换宿主门尚未声明此目标数据能力：" + key;
+                if (!target.tileEntity || !hasInternalTile(metadata)) return "目标门配置缺少可承载的实体成员";
+                SemanticValue.Type kind = key.equals("door_movement") || key.equals("door_sound")
+                    ? SemanticValue.Type.TEXT : key.equals("door_opening_time") || key.equals("door_auto_close_time")
+                        ? SemanticValue.Type.INT : SemanticValue.Type.BOOLEAN;
+                if (field.getValue().type != kind) return "目标门配置字段类型不符：" + key;
+            }
+            return "";
+        }
+
+        private static boolean configurationField(String key) {
+            for (String known : DOOR_CONFIGURATION) if (known.equals(key)) return true;
+            return false;
+        }
+
+        private String propertiesProblem(SemanticValue state, SemanticValue properties) {
+            if (properties.type != SemanticValue.Type.PROPERTIES) return "目标门来源属性不是正式字段集";
+            for (Map.Entry<String, SemanticValue> field : properties.propertyValues().entrySet()) {
+                String key = field.getKey();
+                // block/item 是历史宿主数字身份，id/坐标是容器边界；动画与供电属于目标现场。
+                if (key.equals("id")) {
+                    String expected = VanillaSpatialContracts.kind(identity) == VanillaSpatialContracts.Kind.DOOR
+                        ? "doorTileEntity" : "trapDoorTileEntity";
+                    if (field.getValue().type != SemanticValue.Type.TEXT || !expected.equals(field.getValue().text()))
+                        return "目标门来源实体类型尚未声明";
+                    continue;
+                }
+                if (key.equals("x") || key.equals("y") || key.equals("z") || key.equals("block")
+                    || key.equals("item") || key.equals("state")) {
+                    if (field.getValue().type != SemanticValue.Type.INT) return "目标门来源字段类型不符：" + key;
+                    continue;
+                }
+                if (key.equals("powered")) {
+                    if (field.getValue().type != SemanticValue.Type.BYTE) return "目标门供电来源类型不符";
+                    continue;
+                }
+                String formal = key.equals("centered") ? "door_centered" : key.equals("movement") ? "door_movement"
+                    : key.equals("openingTime") ? "door_opening_time" : key.equals("sound") ? "door_sound"
+                    : key.equals("redstone") ? "door_redstone" : key.equals("doubleDoor") ? "door_double_door"
+                    : key.equals("autoCloseTime") ? "door_auto_close_time" : null;
+                if (formal == null) return "目标门来源配置尚无安装声明：" + key;
+                SemanticValue value = field.getValue(), declared = SemanticFields.get(state, formal);
+                if (key.equals("centered") || key.equals("redstone") || key.equals("doubleDoor")) {
+                    if (value.type != SemanticValue.Type.BYTE) return "目标门布尔来源类型不符：" + key;
+                    value = SemanticValue.bool(value.bits() != 0);
+                }
+                if (!value.equals(declared)) return "目标门来源配置尚未归入正式语义：" + key;
+            }
+            return "";
+        }
 
         HostCodec(String identity, boolean malisis) {
+            this(identity, malisis, false);
+        }
+
+        HostCodec(String identity, boolean malisis, boolean vanillaProjection) {
             this.identity = identity;
             this.malisis = malisis;
+            projections = vanillaProjection ? new SemanticValue[16] : null;
+            if (projections == null) return;
+            // 旧卡片保留原版目标语义；候选编码的方向来自已声明的替换宿主规则。
+            // 原版独有的 up、variant 仍参加匹配，倾斜门与未声明的上半部来源位保持能力缺口。
+            for (int metadata = 0; metadata < projections.length; metadata++) {
+                SemanticValue host = MalisisDoorsStateCodec.decode(identity, metadata),
+                    vanilla = ForgeVanillaStateCodec.decodeSpatial(identity, metadata);
+                if (host == null || vanilla == null) continue;
+                for (String key : vanilla.propertyValues()
+                    .keySet()) {
+                    SemanticValue value = SemanticFields.get(host, key);
+                    if (value != null) vanilla = SemanticFields.with(vanilla, key, value);
+                }
+                projections[metadata] = vanilla;
+            }
         }
 
         private SemanticValue decode(int metadata) {
+            if (projections != null) return metadata < 0 || metadata >= projections.length ? null : projections[metadata];
             return malisis ? MalisisDoorsStateCodec.decode(identity, metadata)
                 : ForgeVanillaStateCodec.decodeSpatial(identity, metadata);
         }
@@ -669,8 +822,20 @@ public final class ForgeBlockContent {
         @Override
         public SemanticValue observe(int metadata, NBTTagCompound data) {
             try {
-                return ForgeSourceInput
-                    .observe(malisis ? MalisisDoorsContracts.source(identity).contract : identity, metadata, data);
+                SemanticValue state = ForgeSourceInput.observe(
+                    malisis && projections == null ? MalisisDoorsContracts.source(identity).contract : identity,
+                    metadata,
+                    data);
+                if (projections == null) return state;
+                if (data != null) state = ForgeSourceInput.doorConfiguration(state, data);
+                SemanticValue projected = decode(metadata);
+                if (projected == null) return SemanticFields.with(
+                    state,
+                    "semantic_gap",
+                    SemanticValue.text("当前宿主门状态缺少已声明的原版语义投影"));
+                for (Map.Entry<String, SemanticValue> field : projected.propertyValues()
+                    .entrySet()) state = SemanticFields.with(state, field.getKey(), field.getValue());
+                return state;
             } catch (IOException error) {
                 throw new IllegalArgumentException("宿主状态映射失败", error);
             }

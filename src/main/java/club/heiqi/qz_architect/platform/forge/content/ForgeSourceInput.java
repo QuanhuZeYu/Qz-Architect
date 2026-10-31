@@ -9,6 +9,7 @@ import net.minecraft.nbt.NBTTagCompound;
 import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsContracts;
 import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsContracts.Definition;
 import club.heiqi.qz_architect.content.malisisdoors.MalisisDoorsContracts.Family;
+import club.heiqi.qz_architect.content.vanilla.VanillaSpatialContracts;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.ContentSemantics;
 import club.heiqi.qz_architect.core.content.RecordRef;
@@ -77,6 +78,14 @@ public final class ForgeSourceInput implements ContentSemantics.InputMapper {
         SemanticValue state = decode(identity, metadata, definition != null);
         NBTTagCompound data = tag(source);
         state = extras(contract, state, data, false, 0, 0, 0);
+        if (ContentRecord.SOURCE.equals(record.ref.partition) && data != null && data.hasKey("id", 8)) {
+            VanillaSpatialContracts.Kind kind = VanillaSpatialContracts.kind(contract);
+            String type = data.getString("id");
+            // 旧来源以自身实体类型声明配置载体，目标原版契约与姿态保持不变。
+            if (kind == VanillaSpatialContracts.Kind.DOOR && type.equals("doorTileEntity")
+                || kind == VanillaSpatialContracts.Kind.TRAPDOOR && type.equals("trapDoorTileEntity"))
+                state = doorConfiguration(state, data);
+        }
         return new ContentRecord(
             new RecordRef(ContentRecord.ENTRY, record.ref.id),
             contract,
@@ -236,15 +245,7 @@ public final class ForgeSourceInput implements ContentSemantics.InputMapper {
         Definition definition = MalisisDoorsContracts.contract(contract);
         if (definition != null && data != null) {
             if (definition.family == Family.DOOR || definition.family == Family.TRAPDOOR
-                || definition.family == Family.FENCE_GATE) {
-                state = putMissing(state, "door_centered", SemanticValue.bool(data.getBoolean("centered")));
-                if (data.hasKey("movement", 8))
-                    state = putMissing(state, "door_movement", SemanticValue.text(data.getString("movement")));
-                if (data.hasKey("openingTime", 3)) state = putMissing(
-                    state,
-                    "door_opening_time",
-                    SemanticValue.intValue(data.getInteger("openingTime")));
-            }
+                || definition.family == Family.FENCE_GATE) state = doorConfiguration(state, data);
             for (String[] pair : new String[][] { { "frame", "frameMetadata" },
                 { "topMaterial", "topMaterialMetadata" }, { "bottomMaterial", "bottomMaterialMetadata" },
                 { "block1", "metadata1" }, { "block2", "metadata2" }, { "BlockID", "BlockMetadata" } }) {
@@ -427,6 +428,25 @@ public final class ForgeSourceInput implements ContentSemantics.InputMapper {
             default:
                 return -1;
         }
+    }
+
+    /** 来源与宿主观察共用正式门配置；来源值只补齐尚未声明的字段。 */
+    static SemanticValue doorConfiguration(SemanticValue state, NBTTagCompound data) {
+        if (data == null) return state;
+        state = putMissing(state, "door_centered", SemanticValue.bool(data.getBoolean("centered")));
+        if (data.hasKey("movement", 8))
+            state = putMissing(state, "door_movement", SemanticValue.text(data.getString("movement")));
+        if (data.hasKey("openingTime", 3))
+            state = putMissing(state, "door_opening_time", SemanticValue.intValue(data.getInteger("openingTime")));
+        if (data.hasKey("sound", 8))
+            state = putMissing(state, "door_sound", SemanticValue.text(data.getString("sound")));
+        if (data.hasKey("redstone", 1))
+            state = putMissing(state, "door_redstone", SemanticValue.bool(data.getBoolean("redstone")));
+        if (data.hasKey("doubleDoor", 1))
+            state = putMissing(state, "door_double_door", SemanticValue.bool(data.getBoolean("doubleDoor")));
+        if (data.hasKey("autoCloseTime", 3))
+            state = putMissing(state, "door_auto_close_time", SemanticValue.intValue(data.getInteger("autoCloseTime")));
+        return state;
     }
 
     private static SemanticValue putMissing(SemanticValue state, String key, SemanticValue value) {

@@ -227,22 +227,31 @@ public final class ConstructionTargets {
 
     public static ConstructionData.Target resolve(ContentReader reader, ConstructionData.Target position,
         ContentRecord record, ConstructionData.Interpreter interpreter, SpatialTransform transform) throws IOException {
+        return resolve(reader, position, record, interpreter, transform, null);
+    }
+
+    /** 已解释根只在当前准备步骤内复用；调用方保证记录、来源上下文与变换一致，null 时沿原路径解释。 */
+    public static ConstructionData.Target resolve(ContentReader reader, ConstructionData.Target position,
+        ContentRecord record, ConstructionData.Interpreter interpreter, SpatialTransform transform,
+        ConstructionData.Interpretation interpretedRoot) throws IOException {
         if (record.ref.partition.equals(ContentRecord.COMPOSITE)) {
             try (GroupSelection selection = selectGroup(reader, record, position.x, position.y, position.z)) {
                 while (!selection.advance(Long.MAX_VALUE, 512, Long.MAX_VALUE)) {}
                 return selection.result(position, interpreter, transform);
             }
         }
-        ConstructionData.Target current = target(
-            reader,
+        ConstructionData.Interpretation content = interpretedRoot;
+        if (content == null && interpreter != null)
+            content = interpret(reader, position.x, position.y, position.z, record, interpreter, transform);
+        ConstructionData.Target current = new ConstructionData.Target(
             position.x,
             position.y,
             position.z,
+            record.ref,
             record,
-            interpreter,
-            transform,
-            Collections.emptyList());
-        ConstructionData.Interpretation content = current.interpretation;
+            Collections.emptyList(),
+            0,
+            content);
         if (content == null || !content.hasCompanion) return current;
         long x = Math.addExact(position.x, content.companionX), y = Math.addExact(position.y, content.companionY),
             z = Math.addExact(position.z, content.companionZ);

@@ -39,6 +39,7 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
     private MaterialPreparation.Filter filter;
     private long containerRevision = -1, nextRefresh, nextOverlay;
     private boolean finished, observing, inFlight, stalePublished, resetting, resetPage;
+    private QueryProbe probe;
 
     MaterialPreparationQuery(MaterialDemandService demands, InstanceMaterialService supply,
         Supplier<InstanceFacts> current, EntityPlayerMP player, Path card, BooleanSupplier locked,
@@ -81,8 +82,10 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
             validate();
             if (selection == null) selection = demands.selection(fixed, world, progressRoot);
             inFlight = true;
+            QueryProbe tracing = probe();
+            if (tracing != null) { tracing.rounds++; tracing.sample("round", null); }
             // 先撤销上一页的操作资格，再接纳可能同步完成或失败的后继读取。
-            if (latest != null && latest.demand.complete) reply.accept(Outcome.ok(page()));
+            if (latest != null && latest.demand.complete) publish(page());
             MaterialDemandService.Subscription subscription = demands.remaining(card, fixed.content, selection,
                 query, cursor, false, outcome -> {
                     if (finished) return;
@@ -93,10 +96,16 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
                         if (received.selection instanceof InstanceDemandSelection)
                             selection = (InstanceDemandSelection) received.selection;
                         MaterialDemand.Page demand = received.demand;
+                        QueryProbe observed = probe();
+                        if (observed != null) {
+                            if (demand.complete) observed.completed++;
+                            else observed.partials++;
+                        }
                         inFlight = !demand.complete;
                         // 同一查询的后继轮次先在后台累积；完整显示页只由后继完整页替换。
                         if (latest != null && latest.demand.complete && inFlight) {
-                            if (!stalePublished) reply.accept(Outcome.ok(page()));
+                            if (observed != null) { observed.retainedPartial++; observed.sample("retained", null); }
+                            if (!stalePublished) publish(page());
                             return;
                         }
                         MaterialPreparation.Page result = page(received, inFlight, resetPage || resetting);
@@ -104,6 +113,7 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
                             reading = null;
                             if (result.rows.isEmpty() && demand.nextCursor != null) {
                                 // 筛选尚有后续候选页时，旧显示页继续保留到真正可交付的结果。
+                                if (observed != null) { observed.skipped++; observed.sample("skip", result); }
                                 round(demand.nextCursor);
                                 return;
                             }
@@ -111,7 +121,7 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
                             nextRefresh = System.nanoTime() + REFRESH_NANOS;
                         }
                         latest = received;
-                        reply.accept(Outcome.ok(result));
+                        publish(result);
                     } catch (IOException | IllegalArgumentException failure) { fail(failure.getMessage()); }
                 });
             reading = inFlight ? subscription : null;
@@ -155,7 +165,7 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
             long now = System.nanoTime();
             if (latest != null && (containerRevision != supply.revision(facts) || now >= nextOverlay
                 || !latest.current() && !stalePublished)) {
-                reply.accept(Outcome.ok(page()));
+                publish(page());
             }
             if (!inFlight && ((fixed.construction.tracking == Tracking.DYNAMIC && now >= nextRefresh)
                 || latest != null && !latest.current() && selection != null && selection.progressReady())) {
@@ -169,6 +179,70 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
         } catch (IOException | IllegalArgumentException failure) { fail(failure.getMessage()); }
     }
 
+    private void publish(MaterialPreparation.Page page) {
+        QueryProbe tracing = probe();
+        if (tracing != null) { tracing.published++; tracing.sample("publish", page); }
+        reply.accept(Outcome.ok(page));
+    }
+
+    private QueryProbe probe() {
+        if (!ArchitectDiagnostics.debugEnabled()) return null;
+        if (probe == null) probe = new QueryProbe();
+        return probe;
+    }
+
+    /** 只观察订阅边界；修订号关联前端回执，但不将每次库存叠合当作状态边沿。 */
+    private final class QueryProbe {
+        private static final int MAX_SAMPLES = 32;
+        private final long started = System.nanoTime();
+        private long rounds, partials, retainedPartial, published, completed, skipped, failures;
+        private long revision = -1, unverified, unloaded;
+        private int samples, rows = -1;
+        private boolean complete, refreshing, locked, reset;
+        private String state = "", failure = "";
+
+        void sample(String event, MaterialPreparation.Page page) {
+            if (page != null) {
+                revision = page.revision;
+                rows = page.rows.size();
+                complete = page.complete;
+                refreshing = page.refreshing;
+                locked = page.locked;
+                reset = page.resetPage;
+                unverified = page.unverified;
+                unloaded = page.unloaded;
+            }
+            if (samples >= MAX_SAMPLES) return;
+            String next = event + ":" + rounds + ":" + rows + ":" + complete + ":" + refreshing
+                + ":" + locked + ":" + reset + ":" + inFlight + ":" + unverified + ":" + unloaded;
+            if (next.equals(state)) return;
+            state = next;
+            samples++;
+            write(event);
+        }
+
+        void finish() { write("close"); }
+
+        private void write(String event) {
+            ServerRuntime.LOG.info("[material-query] instance=" + fixed.id + " subscriptionNs=" + started
+                + " event=" + event + " tracking=" + fixed.construction.tracking + " filter=" + filter
+                + " round=" + rounds + " revision=" + revision + " rows=" + rows
+                + " complete=" + complete + " refreshing=" + refreshing + " locked=" + locked
+                + " resetPage=" + reset + " inFlight=" + inFlight
+                + " current=" + (latest != null && latest.current()) + " unverified=" + unverified + " unloaded=" + unloaded
+                + " partial=" + partials + " retainedPartial=" + retainedPartial + " published=" + published
+                + " completed=" + completed + " skipped=" + skipped + " failures=" + failures
+                + " samples=" + samples + " elapsedNs=" + (System.nanoTime() - started) + " failure=" + failure);
+        }
+
+        private String reason(String problem) {
+            String value = problem == null ? "unknown" : problem.replace('\r', ' ').replace('\n', ' ');
+            if (query != null && !query.isEmpty()) value = value.replace(query, "<query>");
+            value = value.replaceAll("[A-Za-z0-9+/=_:-]{32,}", "<opaque>");
+            return value.length() <= 160 ? value : value.substring(0, 157) + "...";
+        }
+    }
+
     boolean closed() { return finished; }
 
     @Override
@@ -178,11 +252,14 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
         if (reading != null) reading.close();
         reading = null;
         if (selection != null) selection.retireHost();
+        if (probe != null && ArchitectDiagnostics.debugEnabled()) probe.finish();
         latest = null;
     }
 
     private void fail(String problem) {
         if (finished) return;
+        QueryProbe tracing = probe();
+        if (tracing != null) { tracing.failures++; tracing.failure = tracing.reason(problem); }
         close();
         reply.accept(Outcome.failed(problem));
     }

@@ -103,8 +103,10 @@ final class ForgeBlockInstallation {
         if (tile.getClass()
             .getName()
             .startsWith("net.malisis.doors.")
-            && state.propertyValues()
-                .containsKey("door_centered")) {
+            && (state.propertyValues().containsKey("door_centered") || state.propertyValues().containsKey("door_movement")
+                || state.propertyValues().containsKey("door_opening_time") || state.propertyValues().containsKey("door_sound")
+                || state.propertyValues().containsKey("door_redstone") || state.propertyValues().containsKey("door_double_door")
+                || state.propertyValues().containsKey("door_auto_close_time"))) {
             try {
                 Object descriptor = tile.getClass()
                     .getMethod("getDescriptor")
@@ -117,10 +119,19 @@ final class ForgeBlockInstallation {
             }
             SemanticValue centered = state.propertyValues()
                 .get("door_centered");
-            fresh.setBoolean("centered", centered.bits() != 0);
+            if (centered != null) fresh.setBoolean("centered", centered.bits() != 0);
             String movement = text(state, "door_movement");
             if (movement != null) fresh.setString("movement", movement);
-            fresh.setInteger("openingTime", number(state, "door_opening_time", 6));
+            if (state.propertyValues().containsKey("door_opening_time"))
+                fresh.setInteger("openingTime", number(state, "door_opening_time", 6));
+            String sound = text(state, "door_sound");
+            if (sound != null) fresh.setString("sound", sound);
+            SemanticValue redstone = state.propertyValues().get("door_redstone"),
+                doubleDoor = state.propertyValues().get("door_double_door");
+            if (redstone != null) fresh.setBoolean("redstone", redstone.bits() != 0);
+            if (doubleDoor != null) fresh.setBoolean("doubleDoor", doubleDoor.bits() != 0);
+            if (state.propertyValues().containsKey("door_auto_close_time"))
+                fresh.setInteger("autoCloseTime", number(state, "door_auto_close_time", 0));
             // 普通开合归稳定终态；动画时钟和来源供电信号由目标世界继续维护。
             fresh.setInteger("state", (metadata & 4) != 0 ? 2 : 0);
             changed = true;

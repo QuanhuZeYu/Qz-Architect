@@ -167,8 +167,9 @@ public final class ConstructionPreparation {
                     available);
                 long extras = root.bytes();
                 interpretations = root.interpretation;
+                ConstructionData.Interpretation content = null;
                 if (interpreter != null) {
-                    ConstructionData.Interpretation content = ConstructionTargets
+                    content = ConstructionTargets
                         .interpret(reader, candidate.x, candidate.y, candidate.z, outer, interpreter, transform);
                     if (content.memoryBytes() > interpretations) throw new IllegalStateException("内容解释超过逐条声明的内存上界");
                     if (content.hasCompanion) {
@@ -203,7 +204,8 @@ public final class ConstructionPreparation {
                 }
                 minimum = Math.addExact(Math.addExact(semantic, structures), extras);
                 admit(minimum, available);
-                target = ConstructionTargets.resolve(reader, candidate, outer, interpreter, transform);
+                // 根解释用于组成准入后直接交给目标组装，邻格仍在全部准入后解释。
+                target = ConstructionTargets.resolve(reader, candidate, outer, interpreter, transform, content);
             }
             Set<ContentRecord> records = Collections.newSetFromMap(new IdentityHashMap<ContentRecord, Boolean>());
             Set<ConstructionData.Interpretation> explained = Collections

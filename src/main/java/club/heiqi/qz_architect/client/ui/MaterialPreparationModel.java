@@ -9,6 +9,7 @@ import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.material.MaterialPreparation;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession;
+import club.heiqi.qz_architect.platform.forge.ArchitectDiagnostics;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.edit.SceneEditState;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
@@ -38,6 +39,7 @@ final class MaterialPreparationModel implements AutoCloseable {
     private Materials.Page stockSnapshot;
     private boolean pending = true, inFlight, closed, contentAvailable, active, scheduled;
     private SingleplayerSession.Query subscription = SingleplayerSession.Query.NONE;
+    private ViewProbe probe;
 
     MaterialPreparationModel(ScenePageContext page, InstanceInteraction instance, MaterialSupplyModel supply,
         InstancePort port) {
@@ -167,6 +169,12 @@ final class MaterialPreparationModel implements AutoCloseable {
         MaterialPreparation.Item old = selected.get();
         selected.set(item);
         if (old == null || !old.key.equals(item.key)) amount.reset(Long.toString(Math.max(1, loadable(item))));
+        ViewProbe tracing = probe();
+        if (tracing != null) {
+            if (old == null || !old.key.equals(item.key)) tracing.selectedChanges++;
+            else tracing.selectedKept++;
+            tracing.sample("select", snapshot.get());
+        }
     }
 
     long quantity() {
@@ -202,6 +210,14 @@ final class MaterialPreparationModel implements AutoCloseable {
         pending = true;
         loading.set(true);
         problem.set("");
+        ViewProbe tracing = probe();
+        if (tracing != null) {
+            tracing.requests++;
+            if (clear) {
+                tracing.clears++;
+                if (selected.get() != null) { tracing.selectedChanges++; tracing.selectedCleared++; }
+            }
+        }
         if (clear) {
             rows.set(Collections.emptyList());
             snapshot.set(null);
@@ -209,6 +225,7 @@ final class MaterialPreparationModel implements AutoCloseable {
             next.set(null);
             known.set(false);
         }
+        if (tracing != null) tracing.sample(clear ? "clear" : "request", snapshot.get());
         schedule();
     }
 
@@ -231,6 +248,8 @@ final class MaterialPreparationModel implements AutoCloseable {
         pending = false;
         inFlight = true;
         loading.set(true);
+        ViewProbe tracing = probe();
+        if (tracing != null) { tracing.dispatches++; tracing.sample("dispatch", snapshot.get()); }
         try {
             boolean totalReference = reference.get();
             java.util.function.Consumer<SingleplayerSession.Outcome<MaterialPreparation.Page>> reply = outcome -> port.post(() -> {
@@ -243,6 +262,7 @@ final class MaterialPreparationModel implements AutoCloseable {
                         inFlight = false;
                         loading.set(false);
                         problem.set(outcome.error);
+                        traceFailure(outcome.error);
                         return;
                     }
                     MaterialPreparation.Page page = outcome.value;
@@ -253,11 +273,20 @@ final class MaterialPreparationModel implements AutoCloseable {
                     // DYNAMIC 的 complete 只结束一轮计算，订阅保持到页面/目标/模式失效。
                     if (page.revision <= lastRevision[0]) return;
                     lastRevision[0] = page.revision;
+                    ViewProbe observed = probe();
+                    if (observed != null) observed.received++;
                     partial[0] |= !page.complete;
                     inFlight = !page.complete;
                     loading.set(!page.complete);
                     // 同一意图的手动刷新/补料回读同样保留完整显示，局部候选只关闭操作资格。
-                    if (!page.complete && snapshot.get() != null && snapshot.get().complete) return;
+                    if (!page.complete && snapshot.get() != null && snapshot.get().complete) {
+                        if (observed != null) {
+                            observed.retainedPartial++;
+                            if (selected.get() != null) observed.selectedKept++;
+                            observed.sample("retained", page);
+                        }
+                        return;
+                    }
                     boolean firstPage = partial[0] || page.resetPage;
                     cursor = firstPage ? null : pageCursor;
                     rows.set(page.rows);
@@ -281,6 +310,14 @@ final class MaterialPreparationModel implements AutoCloseable {
                         if (replacement != null || page.complete && !page.refreshing && page.unverified == 0)
                             selected.set(replacement);
                     }
+                    if (observed != null) {
+                        observed.applied++;
+                        if (selection != null) {
+                            if (selected.get() == null) { observed.selectedChanges++; observed.selectedCleared++; }
+                            else observed.selectedKept++;
+                        }
+                        observed.sample("apply", page);
+                    }
                     if (page.complete && !page.refreshing && page.unverified == 0
                         && page.rows.isEmpty() && index.get() > 0) request(null, 0, true);
                 });
@@ -290,6 +327,78 @@ final class MaterialPreparationModel implements AutoCloseable {
             inFlight = false;
             loading.set(false);
             problem.set(failure.getMessage());
+            traceFailure(failure.getMessage());
+        }
+    }
+
+    private ViewProbe probe() {
+        if (!ArchitectDiagnostics.debugEnabled()) return null;
+        if (probe == null) probe = new ViewProbe();
+        return probe;
+    }
+
+    private void traceFailure(String reason) {
+        ViewProbe tracing = probe();
+        if (tracing == null) return;
+        tracing.failures++;
+        tracing.failure = tracing.reason(reason);
+        tracing.sample("failure", null);
+    }
+
+    /** 仅记录状态接纳和用户选择，保持绘制与 Signal/Computed 求值没有日志副作用。 */
+    private final class ViewProbe {
+        private static final int MAX_SAMPLES = 32;
+        private final long started = System.nanoTime();
+        private long requests, dispatches, received, applied, retainedPartial, clears, failures;
+        private long selectedChanges, selectedKept, selectedCleared, revision = -1;
+        private int samples, incomingRows = -1;
+        private boolean complete, refreshing, locked, reset;
+        private String state = "", failure = "";
+
+        void sample(String event, MaterialPreparation.Page page) {
+            if (page != null) {
+                revision = page.revision;
+                incomingRows = page.rows.size();
+                complete = page.complete;
+                refreshing = page.refreshing;
+                locked = page.locked;
+                reset = page.resetPage;
+            }
+            if (samples >= MAX_SAMPLES) return;
+            String nextState = event + ":" + version + ":" + incomingRows + ":" + complete + ":" + refreshing
+                + ":" + locked + ":" + reset + ":" + rows.get().size() + ":" + loading.get()
+                + ":" + (selected.get() != null) + ":" + selectedChanges;
+            if (nextState.equals(state)) return;
+            state = nextState;
+            samples++;
+            write(event);
+        }
+
+        void finish() { write("close"); }
+
+        private void write(String event) {
+            MaterialPreparation.Page displayed = snapshot.get();
+            org.apache.logging.log4j.LogManager.getLogger("Qz-Architect").info(
+                "[material-view] instance=" + instance.id + " viewNs=" + started + " event=" + event
+                    + " request=" + version + " reference=" + reference.get() + " filter=" + filter.get()
+                    + " revision=" + revision + " displayRevision=" + (displayed == null ? -1 : displayed.revision)
+                    + " incomingRows=" + incomingRows + " rows=" + rows.get().size() + " index=" + index.get()
+                    + " complete=" + complete + " refreshing=" + refreshing + " locked=" + locked
+                    + " resetPage=" + reset + " loading=" + loading.get() + " selected=" + (selected.get() != null)
+                    + " displayComplete=" + (displayed != null && displayed.complete)
+                    + " displayRefreshing=" + (displayed != null && displayed.refreshing)
+                    + " requests=" + requests + " dispatched=" + dispatches + " received=" + received
+                    + " applied=" + applied + " retainedPartial=" + retainedPartial + " clears=" + clears
+                    + " selectedChanges=" + selectedChanges + " selectedKept=" + selectedKept
+                    + " selectedCleared=" + selectedCleared + " failures=" + failures + " samples=" + samples
+                    + " elapsedNs=" + (System.nanoTime() - started) + " failure=" + failure);
+        }
+
+        private String reason(String problem) {
+            String value = problem == null ? "unknown" : problem.replace('\r', ' ').replace('\n', ' ');
+            if (query != null && !query.isEmpty()) value = value.replace(query, "<query>");
+            value = value.replaceAll("[A-Za-z0-9+/=_:-]{32,}", "<opaque>");
+            return value.length() <= 160 ? value : value.substring(0, 157) + "...";
         }
     }
 
@@ -300,6 +409,7 @@ final class MaterialPreparationModel implements AutoCloseable {
         version++;
         subscription.close();
         subscription = SingleplayerSession.Query.NONE;
+        if (probe != null && ArchitectDiagnostics.debugEnabled()) probe.finish();
         rows.set(Collections.emptyList());
         snapshot.set(null);
         selected.set(null);

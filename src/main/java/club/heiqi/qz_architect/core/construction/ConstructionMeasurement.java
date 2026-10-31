@@ -7,7 +7,7 @@ import java.util.function.LongSupplier;
 /**
  * 单轮、常量空间的可选采集器，从轮次起点采集，关闭或版本变化即结束本轮采集。
  * nanoTime 记录包含等待的经过时间；后台交接延迟已包含排队、执行与宿主接收等待，后台耗时按独立口径报告。
- * 各阶段成功计数在 apply 正常返回后增加，世界动作涵盖预检、光照、通知和核验。
+ * 各阶段成功计数在动作受理后增加；动作区间涵盖预扣、预检、安装、更新与结算。
  * fullRound 表示采集覆盖至本轮终态，业务结果由终态给出；失败和取消按实际成功动作计数。
  * prepare 包含来源读取、校验和临时清单写出，read 包含批次读取与解码。
  * 停机排尾的 queue 包括等待原后台任务退出；world 统计 apply 占用，世界端口关闭计入 host。
@@ -25,6 +25,8 @@ public final class ConstructionMeasurement {
     private String diagnostics = "";
     private long hostNanos, maxHostNanos, worldNanos, maxOperationNanos, prepareNanos, readNanos, cleanupNanos;
     private long queueNanos, readyNanos, handoffNanos, firstBlockNanos;
+    private String maxOperationIdentity = "";
+    private long maxOperationX, maxOperationY, maxOperationZ;
 
     public ConstructionMeasurement(BooleanSupplier enabled, LongSupplier revision, Consumer<String> log,
         String context) {
@@ -64,11 +66,24 @@ public final class ConstructionMeasurement {
     }
 
     /** 整组安装共享一次计时，成功数量按实际放置成员计入，与逐格复原口径一致。 */
-    public synchronized void operation(long start, int phase, boolean success, long count) {
+    public void operation(long start, int phase, boolean success, long count) {
+        operation(start, phase, success, count, null);
+    }
+
+    /** 仅在最大值变化时保存常量大小上下文，不持有目标树或批次工作集。 */
+    public synchronized void operation(long start, int phase, boolean success, long count, ConstructionData.Target target) {
         if (start == 0 || !observe()) return;
         long now = System.nanoTime(), elapsed = now - start;
         worldNanos += elapsed;
-        maxOperationNanos = Math.max(maxOperationNanos, elapsed);
+        if (elapsed > maxOperationNanos) {
+            maxOperationNanos = elapsed;
+            String identity = target == null ? "" : target.interpretation == null ? target.content.contract
+                : target.interpretation.identity;
+            maxOperationIdentity = identity.length() > 160 ? identity.substring(0, 160) : identity;
+            maxOperationX = target == null ? 0 : target.x;
+            maxOperationY = target == null ? 0 : target.y;
+            maxOperationZ = target == null ? 0 : target.z;
+        }
         if (phase == 0 && success && firstBlockNanos == 0) firstBlockNanos = now - started;
         if (phase >= 0 && phase < successful.length) {
             phaseNanos[phase] += elapsed;
@@ -151,6 +166,8 @@ public final class ConstructionMeasurement {
                 + worldNanos
                 + " maxOperationNs="
                 + maxOperationNanos
+                + (maxOperationIdentity.isEmpty() ? "" : " maxOperationIdentity=" + maxOperationIdentity
+                    + " maxOperationLocal=" + maxOperationX + "," + maxOperationY + "," + maxOperationZ)
                 + " prepareNs="
                 + prepareNanos
                 + " firstBlockNs="

@@ -112,6 +112,26 @@ public final class ValueCodec {
         public long retainedBytes, temporaryBytes;
     }
 
+    /** 有界扫描文本头；超过保留上限时只计长度，正文准入仍由调用方声明。 */
+    public static final class TextScan {
+
+        public final int bytes;
+        public final String text;
+
+        private TextScan(int bytes, String text) { this.bytes = bytes; this.text = text; }
+    }
+
+    public static TextScan scanText(DataInput in, int maximumBytes) throws IOException {
+        if (maximumBytes < 0) throw new IllegalArgumentException("文本扫描上限不能为负");
+        int count = length(in.readInt());
+        if (count > maximumBytes) { skip(in, count); return new TextScan(count, null); }
+        byte[] bytes = new byte[count];
+        in.readFully(bytes);
+        try {
+            return new TextScan(count, StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString());
+        } catch (CharacterCodingException error) { throw new IOException("非法 UTF-8", error); }
+    }
+
     public static int skipText(DataInput in) throws IOException {
         int bytes = length(in.readInt());
         skip(in, bytes);

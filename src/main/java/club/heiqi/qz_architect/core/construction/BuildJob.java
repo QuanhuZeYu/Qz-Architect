@@ -483,8 +483,8 @@ public final class BuildJob implements JobScheduler.Job {
         if (preparing.reading != null || preparing.segment != null) return;
         if (preparing.minimum > budget.limit()) throw new IOException("单项生存建造资料超过当前快照额度");
         // 上一目标的下界只作温启动申请提示，真实硬门槛仍由当前目标声明。
-            long maximum = Math.max(preparing.minimum,
-                Math.max(budget.limit() / 2, Math.min(readHint, budget.limit())));
+        long maximum = Math.max(preparing.minimum,
+            Math.max(budget.limit() / 2, Math.min(readHint, budget.limit())));
         if (preparing.held < preparing.minimum) {
             long added = budget.acquire(
                 this,
