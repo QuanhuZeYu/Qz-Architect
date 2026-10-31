@@ -1,14 +1,19 @@
 package club.heiqi.qz_architect.client.ui;
 
+import java.util.Arrays;
+import java.util.List;
+
 import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.uilib.ui.host.minecraft.control.MinecraftInventory;
 import club.heiqi.uilib.ui.reactive.Signal;
 import club.heiqi.uilib.ui.scene.control.SceneCommand;
+import club.heiqi.uilib.ui.scene.control.SceneRadioGroup;
 import club.heiqi.uilib.ui.scene.control.SceneTooltip;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
 import club.heiqi.uilib.ui.scene.layout.Size;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
 import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
+import club.heiqi.uilib.ui.scene.semantics.SceneSemantics;
 
 /** 网格是主工作区；小窗按需打开辅助区，大窗并列详情、背包和库存入口。 */
 final class MaterialWorkspaceView {
@@ -36,17 +41,38 @@ final class MaterialWorkspaceView {
             .signal(false);
         node = PanelStyle.full(PanelStyle.column())
             .gap(6);
-        SceneNode perspectives = ui.actions(node);
-        ui.choice(perspectives, () -> text.text("materials_remaining"), () -> !model.reference.get(),
-            SceneCommand.of(model::available, () -> model.reference(false)));
-        ui.choice(perspectives, () -> text.text("materials_total_reference"), model.reference,
-            SceneCommand.of(model::available, () -> model.reference(true)));
         SceneNode actions = ui.actions(node);
+        List<SceneRadioGroup.Option<Boolean>> perspectives = Arrays.asList(
+            new SceneRadioGroup.Option<>(false, () -> text.text("materials_remaining"), model::available),
+            new SceneRadioGroup.Option<>(true, () -> text.text("materials_total_reference"), model::available));
+        actions.add(
+            SceneRadioGroup
+                .create(
+                    page,
+                    () -> perspectives,
+                    model.reference,
+                    value -> { if (model.available()) model.reference(value); },
+                    new SceneRadioGroup.Options().variant(SceneRadioGroup.Variant.SEGMENTED))
+                .node()
+                .size(Size.natural(), Size.natural())
+                .bind(
+                    NodeBinding.value(
+                        () -> PanelStyle.panelWidth(page) < PanelStyle.em(page) * 42 ? SceneNode.Axis.COLUMN
+                            : SceneNode.Axis.ROW,
+                        SceneNode::axis))
+                .bind(NodeBinding.semantics(() -> SceneSemantics.builder().name(text.text("materials_perspective")).build())));
+        ui.button(
+            actions,
+            () -> text.text("materials_return_current"),
+            PanelStyle.ActionStyle.STANDARD,
+            SceneCommand.of(model::available, () -> model.reference(false)))
+            .bind(NodeBinding.value(model.reference, SceneNode::visible));
         SceneNode replenish = ui.button(
             actions,
             () -> text.text("supply_replenish"),
             PanelStyle.ActionStyle.PRIMARY,
-            SceneCommand.of(model::canTransfer, supply::replenish));
+            SceneCommand.of(model::canTransfer, supply::replenish))
+            .bind(NodeBinding.value(() -> !model.reference.get(), SceneNode::visible));
         SceneTooltip.attach(
             page,
             replenish,
@@ -70,8 +96,11 @@ final class MaterialWorkspaceView {
             () -> text.text("supply_inventory"),
             PanelStyle.ActionStyle.QUIET,
             SceneCommand.of(() -> true, () -> open(Auxiliary.INVENTORY)));
-        ui.label(node, "preparation_scope_hint", true)
-            .bind(NodeBinding.value(() -> !PanelStyle.shortViewport(page), SceneNode::visible));
+        ui.text(
+            node,
+            () -> model.reference.get() ? text.text("materials_reference_hint")
+                : PanelStyle.shortViewport(page) ? "" : text.text("materials_demand_hint"),
+            true);
         cards = new MaterialPreparationView(page, ui, text, model, supply, port, item -> {
             model.select(item);
             open(Auxiliary.DETAIL);

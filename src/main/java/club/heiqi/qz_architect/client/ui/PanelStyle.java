@@ -110,7 +110,7 @@ final class PanelStyle {
     }
 
     private SceneNode pane(SceneNode content) {
-        return PanelSurface.create(page, content, appearance.colors, SceneControlMetrics.Kind.CARD, 0x80);
+        return PanelSurface.create(page, content, appearance.colors, SceneControlMetrics.Kind.CARD, 0xC0);
     }
 
     SceneNode workspace(SceneNode content) {
@@ -131,7 +131,7 @@ final class PanelStyle {
                 (node, height) -> node.size(Size.fill(1), Size.fixed(height))));
         SceneAppearance appearance = new SceneAppearance(page, page.theme());
         // 透明度由表面颜色表达，文字、图标和控件反馈沿用各自的绘制语义。
-        SceneNode surface = PanelSurface.create(page, content, appearance.colors, SceneControlMetrics.Kind.PANEL, 0xB8)
+        SceneNode surface = PanelSurface.create(page, content, appearance.colors, SceneControlMetrics.Kind.PANEL, 0xF8)
             .padding(1)
             .own(appearance.scope);
         SceneNode viewport = SceneScrollArea.create(page, surface)
@@ -201,7 +201,9 @@ final class PanelStyle {
     }
 
     SceneNode card(SceneNode parent) {
-        SceneNode content = column().bind(NodeBinding.value(() -> Math.max(4, em(page) / 2), SceneNode::padding));
+        SceneNode content = column()
+            .bind(NodeBinding.value(() -> Math.max(6, em(page) * 3 / 4), SceneNode::padding))
+            .bind(NodeBinding.value(() -> Math.max(6, em(page) / 2), SceneNode::gap));
         attach(parent, pane(content));
         return content;
     }

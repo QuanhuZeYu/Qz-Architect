@@ -23,7 +23,10 @@ final class MaterialDetailView {
         MaterialSupplyModel supply, InstancePort port) {
         SceneNode body = PanelStyle.column();
         ui.text(body, () -> model.selected.get() == null ? text.text("preparation_select_hint") : "", true);
-        body.bind(
+        // 列表绑定独占自己的子节点，空态提示保留在外层。
+        SceneNode selection = PanelStyle.column();
+        body.add(selection);
+        selection.bind(
             NodeBinding.repeat(
                 () -> model.selected.get() == null ? Collections.emptyList()
                     : Collections.singletonList(model.selected.get()),
@@ -60,9 +63,12 @@ final class MaterialDetailView {
             : MaterialPreparationView.state(item.get())), false);
         MaterialPreparationView.metrics(ui, text, body, item,
             () -> model.snapshot.get() != null && model.snapshot.get().remaining, model.reference);
-        ui.label(body, "preparation_scope_hint", true);
-        SceneNode quantityLabel = ui.label(body, "preparation_quantity", false);
-        body.add(
+        SceneNode transfer = PanelStyle.column()
+            .bind(NodeBinding.value(() -> !model.reference.get(), SceneNode::visible));
+        body.add(transfer);
+        ui.label(transfer, "preparation_scope_hint", true);
+        SceneNode quantityLabel = ui.label(transfer, "preparation_quantity", false);
+        transfer.add(
             SceneTextField
                 .create(
                     page,
@@ -77,8 +83,8 @@ final class MaterialDetailView {
                         () -> SceneSemantics.builder()
                             .labelledBy(quantityLabel)
                             .build())));
-        ui.text(body, () -> model.quantity() > 0 ? "" : text.text("preparation_quantity_error"), true);
-        SceneNode shortcuts = ui.actions(body);
+        ui.text(transfer, () -> model.quantity() > 0 ? "" : text.text("preparation_quantity_error"), true);
+        SceneNode shortcuts = ui.actions(transfer);
         ui.button(
             shortcuts,
             () -> text.text("preparation_use_loadable"),
@@ -91,7 +97,7 @@ final class MaterialDetailView {
             () -> text.text("preparation_use_stored"),
             PanelStyle.ActionStyle.QUIET,
             SceneCommand.of(() -> item.get().stored > 0, () -> model.amount.reset(Long.toString(item.get().stored))));
-        SceneNode actions = ui.actions(body);
+        SceneNode actions = ui.actions(transfer);
         SceneNode load = ui.retainedButton(
             actions,
             () -> text.text("preparation_load_amount"),

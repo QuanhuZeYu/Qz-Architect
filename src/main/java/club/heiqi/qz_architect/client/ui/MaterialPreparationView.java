@@ -14,6 +14,7 @@ import club.heiqi.uilib.ui.scene.control.SceneSelect;
 import club.heiqi.uilib.ui.scene.control.SceneTextField;
 import club.heiqi.uilib.ui.scene.control.SceneTooltip;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
+import club.heiqi.uilib.ui.scene.layout.SceneLayouts;
 import club.heiqi.uilib.ui.scene.layout.Size;
 import club.heiqi.uilib.ui.scene.node.SceneNode;
 import club.heiqi.uilib.ui.scene.runtime.NodeBinding;
@@ -29,8 +30,10 @@ final class MaterialPreparationView {
         MaterialSupplyModel supply, InstancePort port, Consumer<MaterialPreparation.Item> choose) {
         node = PanelStyle.full(PanelStyle.column())
             .gap(4);
-        SceneNode query = PanelStyle.row(6);
-        node.add(query);
+        Runnable clearSearch = () -> {
+            model.search.reset("");
+            model.search("");
+        };
         SceneSearchField.View search = SceneSearchField.create(page, model.search, page.theme(), submission -> {
             model.search.accept(submission, submission.text);
             model.search(submission.text);
@@ -38,18 +41,14 @@ final class MaterialPreparationView {
             SceneTextField.SubmitPolicy.INPUT,
             () -> text.text("materials_search"),
             () -> text.text("search_clear"),
-            () -> {
-                model.search.reset("");
-                model.search("");
-            });
+            clearSearch);
         search.editor.bind(
             NodeBinding.semantics(
                 () -> SceneSemantics.builder()
                     .name(text.text("materials_search"))
                     .build()));
-        query.add(
-            search.node.size(Size.fill(1), Size.natural())
-                .bind(NodeBinding.value(model::available, SceneNode::enabled)));
+        search.node.size(Size.fill(1), Size.natural())
+            .bind(NodeBinding.value(model::available, SceneNode::enabled));
         List<SceneSelect.Option<MaterialPreparation.Filter>> filters = new ArrayList<>();
         for (MaterialPreparation.Filter value : MaterialPreparation.Filter.values()) filters.add(
             new SceneSelect.Option<>(
@@ -57,20 +56,25 @@ final class MaterialPreparationView {
                 () -> text.text(
                     "preparation_filter_" + value.name()
                         .toLowerCase(Locale.ROOT))));
-        query.add(
-            SceneSelect
-                .create(
-                    page,
-                    () -> filters,
-                    model.filter,
-                    model::filter,
-                    () -> text.text("preparation_filter_all"),
-                    page.theme())
-                .bind(NodeBinding.value(() -> !model.reference.get(), SceneNode::enabled))
-                .bind(
-                    NodeBinding.value(
-                        () -> PanelStyle.em(page) * 10,
-                        (self, width) -> self.size(Size.fixed(width), Size.natural()))));
+        SceneNode filter = SceneSelect
+            .create(
+                page,
+                () -> filters,
+                model.filter,
+                model::filter,
+                () -> text.text("materials_filter"),
+                page.theme())
+            .bind(NodeBinding.value(() -> model.available() && !model.reference.get(), SceneNode::enabled))
+            .bind(
+                NodeBinding.value(
+                    () -> PanelStyle.em(page) * 14,
+                    (self, width) -> self.size(Size.natural().bounds(0, width), Size.natural())));
+        // 分栏消费当前容器的真实约束；侧栏开合、翻译和字号变化都沿标准布局重排。
+        node.add(
+            SceneLayouts.split(
+                search.node,
+                filter,
+                () -> new SceneLayouts.SplitOptions(PanelStyle.em(page) * 18, Math.max(6, PanelStyle.em(page) / 2))));
         MaterialTrackingView.add(node, ui, text, model);
         ui.text(
             node,
@@ -95,8 +99,32 @@ final class MaterialPreparationView {
                         ? model.problem.get()
                         : model.loading.get() ? text.text("preparation_loading")
                             : model.known.get() && model.rows.get()
-                                .isEmpty() ? text.text("materials_no_match") : "",
+                                .isEmpty() ? text.text("materials_no_match")
+                                    : !model.known.get() ? text.text("materials_initial") : "",
             true);
+        SceneNode recovery = ui.actions(node)
+            .bind(NodeBinding.value(() -> model.rows.get().isEmpty() || !model.problem.get().isEmpty(), SceneNode::visible));
+        ui.button(
+            recovery,
+            () -> text.text("search_clear"),
+            PanelStyle.ActionStyle.STANDARD,
+            SceneCommand.of(
+                () -> model.available() && !model.search.text().get().isEmpty(),
+                () -> { clearSearch.run(); search.focus.tryExecute(); }))
+            .bind(NodeBinding.value(() -> !model.search.text().get().isEmpty(), SceneNode::visible));
+        ui.button(
+            recovery,
+            () -> text.text("materials_reset_filter"),
+            PanelStyle.ActionStyle.STANDARD,
+            SceneCommand.of(
+                () -> model.available() && !model.reference.get(),
+                () -> model.filter(MaterialPreparation.Filter.ALL)))
+            .bind(NodeBinding.value(() -> !model.reference.get() && model.filter.get() != MaterialPreparation.Filter.ALL, SceneNode::visible));
+        ui.button(
+            recovery,
+            () -> text.text("materials_retry"),
+            PanelStyle.ActionStyle.STANDARD,
+            SceneCommand.of(model::canRefresh, model::refresh));
         grid = new MaterialGridView<>(page, model.rows, item -> item.key);
         node.add(grid.create(row -> card(page, ui, text, model, supply, port, row, choose)));
         node.add(
@@ -167,13 +195,14 @@ final class MaterialPreparationView {
         SceneNode load = ui.retainedButton(
             actions,
             () -> text.text(
-                model.reference.get() ? "materials_reference" : !row.get().complete ? "preparation_counting"
+                !row.get().complete ? "preparation_counting"
                     : row.get().missing == 0 ? "preparation_ready" : "preparation_load"),
             PanelStyle.ActionStyle.PRIMARY,
             () -> model.loadable(row.get()) > 0 && !supply.locked(),
             SceneCommand.of(
                 () -> model.canTransfer() && model.loadable(row.get()) > 0,
-                () -> model.replenish(row.get(), row.get().missing)));
+                () -> model.replenish(row.get(), row.get().missing)))
+            .bind(NodeBinding.value(() -> !model.reference.get(), SceneNode::visible));
         grid.track(key, "load", load);
         SceneTooltip.attach(
             page,
