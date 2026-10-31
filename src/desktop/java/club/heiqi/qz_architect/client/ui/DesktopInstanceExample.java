@@ -12,6 +12,7 @@ import club.heiqi.qz_architect.core.instance.InstanceSnapshot;
 import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
+import club.heiqi.qz_architect.core.material.MaterialPreparation;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession;
 import club.heiqi.uilib.ui.scene.host.ScenePageContext;
@@ -41,6 +42,7 @@ final class DesktopInstanceExample implements InstancePort, SingleplayerSession.
     private final boolean creative;
     private final Scenario scenario;
     private final PanelText text;
+    private final club.heiqi.qz_architect.client.ClientInstanceWorkspace workspace;
     private InstanceFacts facts;
     private final DesktopMaterialExample materials = new DesktopMaterialExample(id);
 
@@ -72,12 +74,20 @@ final class DesktopInstanceExample implements InstancePort, SingleplayerSession.
             scenario == Scenario.MISSING ? text.text("desktop_missing_detail") : null);
         publish();
         session.ready(true);
+        workspace = new club.heiqi.qz_architect.client.ClientInstanceWorkspace(page.domain(), () -> {});
+        workspace.update(session, this, this, 0);
+        workspace.select(id);
         if (scenario == Scenario.RUNNING) restore(id, result -> {});
     }
 
     @Override
     public SingleplayerSession session() {
         return session;
+    }
+
+    @Override
+    public club.heiqi.qz_architect.client.ClientInstanceWorkspace workspace() {
+        return workspace;
     }
 
     @Override
@@ -137,7 +147,11 @@ final class DesktopInstanceExample implements InstancePort, SingleplayerSession.
             reply.accept(SingleplayerSession.Outcome.failed(facts.contentProblem));
             return SingleplayerSession.Query.NONE;
         }
-        reply.accept(SingleplayerSession.Outcome.ok(materials.preparation(query, filter, cursor, materialLocked())));
+        MaterialPreparation.Page source = materials.preparation(query, filter, cursor, materialLocked());
+        reply.accept(SingleplayerSession.Outcome.ok(new MaterialPreparation.Page(source.rows, source.containerRevision,
+            source.unresolved, source.locked, source.nextCursor, source.complete, source.revision, source.processedCells,
+            source.totalCells, source.processedExtras, source.totalExtras, source.processedMergeRows,
+            facts.construction.tracking, true, 0, 0, 0, 0)));
         return SingleplayerSession.Query.NONE;
     }
 
@@ -223,6 +237,7 @@ final class DesktopInstanceExample implements InstancePort, SingleplayerSession.
             facts == null ? InstanceSnapshot.empty()
                 : InstanceSnapshot.empty()
                     .append(facts));
+        if (workspace != null) workspace.update(session, this, this, 0);
     }
 
     private void require(UUID instance) {

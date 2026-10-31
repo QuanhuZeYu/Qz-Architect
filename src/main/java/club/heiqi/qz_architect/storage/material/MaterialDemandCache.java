@@ -34,7 +34,7 @@ public final class MaterialDemandCache implements AutoCloseable {
     private final Path directory;
     private final BooleanSupplier active;
     private final LongSupplier revision;
-    private final Map<BlueprintIdentity, Entry> entries = new LinkedHashMap<>(8, 0.75f, true);
+    private final Map<String, Entry> entries = new LinkedHashMap<>(8, 0.75f, true);
     private long publication;
     private boolean closed;
 
@@ -47,9 +47,23 @@ public final class MaterialDemandCache implements AutoCloseable {
     /** partial 不发游标，窗口内 count 为下界；最终页读取也服从同一工作片预算。 */
     public Query page(Path card, BlueprintIdentity identity, MaterialDemandResolver.Snapshot resolver, String query,
         String cursor, boolean exactOnly) throws IOException {
+        return page(card, identity, resolver, query, cursor, exactOnly, null);
+    }
+
+    public Query page(Path card, BlueprintIdentity identity, MaterialDemandResolver.Snapshot resolver, String query,
+        String cursor, boolean exactOnly, MaterialDemandResolver.Selection selection) throws IOException {
         query = normalize(query);
         Cursor next = Cursor.parse(cursor, query);
-        Entry entry = entry(card, identity, resolver, next != null);
+        Entry entry = null;
+        if (next != null) for (Entry candidate : entries.values())
+            if (candidate.id.equals(next.id) && candidate.identity.equals(identity)
+                && (selection == null ? candidate.selection == null
+                    : candidate.selection != null && selection.basis().equals(candidate.selection.basis()))) {
+                entry = candidate;
+                if (selection != null && selection != candidate.selection) selection.close();
+                break;
+            }
+        if (entry == null) entry = entry(card, identity, resolver, next != null, selection);
         if (next != null && (!entry.done || !entry.id.equals(next.id)
             || !next.proof.equals(digest(entry.secret + ":" + digest(query) + ":" + next.offset)))) throw stale();
         Query result = new Query(entry, query, next == null ? 0 : next.offset, exactOnly, null);
@@ -60,6 +74,11 @@ public final class MaterialDemandCache implements AutoCloseable {
     /** 自动补料只在整个缓存和候选扫描都精确完成后回执。 */
     public Query matching(Path card, BlueprintIdentity identity, MaterialDemandResolver.Snapshot resolver,
         List<MaterialDemand.Row> candidates) throws IOException {
+        return matching(card, identity, resolver, candidates, null);
+    }
+
+    public Query matching(Path card, BlueprintIdentity identity, MaterialDemandResolver.Snapshot resolver,
+        List<MaterialDemand.Row> candidates, MaterialDemandResolver.Selection selection) throws IOException {
         if (candidates.size() > club.heiqi.qz_architect.core.instance.Materials.MAX_SOURCES)
             throw new IllegalArgumentException("补充材料候选超限");
         TreeSet<MaterialDemand.Row> wanted = new TreeSet<>(MaterialDemand.Row::compareItem);
@@ -67,7 +86,7 @@ public final class MaterialDemandCache implements AutoCloseable {
         for (MaterialDemand.Row candidate : candidates)
             if (wanted.add(candidate)) bytes = Math.addExact(bytes, candidate.memoryBytes());
         if (bytes > MaterialDemand.MAX_PAGE_BYTES) throw new IllegalArgumentException("补充材料候选资料超出额度");
-        Entry entry = entry(card, identity, resolver, false);
+        Entry entry = entry(card, identity, resolver, false, selection);
         Query result = new Query(entry, "", 0, true, wanted);
         entry.users.add(result);
         return result;
@@ -104,12 +123,13 @@ public final class MaterialDemandCache implements AutoCloseable {
     }
 
     private Entry entry(Path card, BlueprintIdentity identity, MaterialDemandResolver.Snapshot resolver,
-        boolean requireExisting) throws IOException {
+        boolean requireExisting, MaterialDemandResolver.Selection selection) throws IOException {
         check(resolver.revision);
         Stamp stamp = Stamp.read(card);
-        Entry entry = entries.get(identity);
+        String key = identity + ":" + (selection == null ? "total" : selection.key());
+        Entry entry = entries.get(key);
         if (entry != null && (!entry.stamp.equals(stamp) || entry.resolverRevision != resolver.revision)) {
-            entries.remove(identity);
+            entries.remove(key);
             entry.dispose();
             entry = null;
         }
@@ -122,7 +142,7 @@ public final class MaterialDemandCache implements AutoCloseable {
                     break;
                 }
                 if (removed == null) throw new IOException("材料并发内容已达上限，请稍后重试");
-                entries.remove(removed.identity);
+                entries.remove(removed.key);
                 removed.dispose();
             }
             Files.createDirectories(directory);
@@ -131,9 +151,9 @@ public final class MaterialDemandCache implements AutoCloseable {
                 identity,
                 directory,
                 resolver,
-                () -> active.getAsBoolean() && revision.getAsLong() == resolver.revision);
-            entry = new Entry(card, identity, computation, resolver.revision, stamp);
-            entries.put(identity, entry);
+                () -> active.getAsBoolean() && revision.getAsLong() == resolver.revision, selection);
+            entry = new Entry(card, identity, computation, resolver.revision, stamp, key, selection);
+            entries.put(key, entry);
         }
         return entry;
     }
@@ -201,6 +221,12 @@ public final class MaterialDemandCache implements AutoCloseable {
             }
         }
 
+        public MaterialDemandResolver.Selection selection() { return entry.selection; }
+
+        public boolean waiting() {
+            return !entry.done && entry.selection != null && entry.selection.waiting();
+        }
+
         /** 没有变化或仅等待精确结果时返回 null；final 只发布一次。 */
         public MaterialDemand.Page poll() {
             if (closed || entry.invalid) throw stale();
@@ -223,7 +249,15 @@ public final class MaterialDemandCache implements AutoCloseable {
                 computation.totalCells,
                 computation.processedExtras,
                 computation.totalExtras,
-                computation.processedMergeRows());
+                computation.processedMergeRows(),
+                entry.selection == null ? club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking.STATIC
+                    : entry.selection.tracking(),
+                entry.selection != null,
+                entry.selection == null ? 0 : Math.max(entry.selection.invalid() ? 1 : 0,
+                    computation.totalCells - computation.processedCells),
+                entry.selection == null ? 0 : entry.selection.unloaded(),
+                entry.selection == null ? 0 : entry.selection.conflicts(),
+                entry.selection == null ? 0 : entry.selection.unsupported());
         }
 
         private void closeResources() throws IOException {
@@ -254,7 +288,7 @@ public final class MaterialDemandCache implements AutoCloseable {
             entry.users.remove(this);
             // 最后一位订阅者取消未完成的内容时，reader、run 和部分材料窗口一起释放。
             if (entry.users.isEmpty() && !entry.done) {
-                entries.remove(entry.identity);
+                entries.remove(entry.key);
                 try {
                     entry.dispose();
                 } catch (IOException error) {
@@ -269,6 +303,8 @@ public final class MaterialDemandCache implements AutoCloseable {
     private final class Entry {
 
         final UUID id = UUID.randomUUID(), secret = UUID.randomUUID();
+        final String key;
+        final MaterialDemandResolver.Selection selection;
         final Path card;
         final BlueprintIdentity identity;
         final MaterialDemandComputation computation;
@@ -279,7 +315,9 @@ public final class MaterialDemandCache implements AutoCloseable {
         boolean done, invalid;
 
         Entry(Path card, BlueprintIdentity identity, MaterialDemandComputation computation, long resolverRevision,
-            Stamp stamp) {
+            Stamp stamp, String key, MaterialDemandResolver.Selection selection) {
+            this.key = key;
+            this.selection = selection;
             this.card = card;
             this.identity = identity;
             this.computation = computation;
@@ -304,6 +342,9 @@ public final class MaterialDemandCache implements AutoCloseable {
                 if (failure == null) failure = error;
                 else failure.addSuppressed(error);
             }
+            if (selection != null) try { selection.close(); } catch (IOException error) {
+                if (failure == null) failure = error; else failure.addSuppressed(error);
+            }
             if (rows != null) try {
                 Files.deleteIfExists(rows);
             } catch (IOException error) {
@@ -316,12 +357,12 @@ public final class MaterialDemandCache implements AutoCloseable {
     }
 
     public void invalidate(UUID content) throws IOException {
-        Iterator<Map.Entry<BlueprintIdentity, Entry>> iterator = entries.entrySet()
+        Iterator<Map.Entry<String, Entry>> iterator = entries.entrySet()
             .iterator();
         IOException failure = null;
         while (iterator.hasNext()) {
-            Map.Entry<BlueprintIdentity, Entry> entry = iterator.next();
-            if (entry.getKey().id.equals(content)) {
+            Map.Entry<String, Entry> entry = iterator.next();
+            if (entry.getValue().identity.id.equals(content)) {
                 iterator.remove();
                 try {
                     entry.getValue()

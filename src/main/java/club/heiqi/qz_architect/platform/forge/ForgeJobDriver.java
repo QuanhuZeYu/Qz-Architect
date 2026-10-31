@@ -8,9 +8,16 @@ public final class ForgeJobDriver {
 
     private final JobScheduler scheduler;
     private final java.util.function.LongConsumer receive;
+    private final java.util.function.Consumer<net.minecraft.world.WorldServer> save;
     private long maxHostNanos, hostNanos, ticks;
 
     public ForgeJobDriver(JobScheduler scheduler, java.util.function.LongConsumer receive) {
+        this(scheduler, receive, world -> {});
+    }
+
+    public ForgeJobDriver(JobScheduler scheduler, java.util.function.LongConsumer receive,
+        java.util.function.Consumer<net.minecraft.world.WorldServer> save) {
+        this.save = save;
         this.scheduler = scheduler;
         this.receive = receive;
     }
@@ -36,6 +43,11 @@ public final class ForgeJobDriver {
                 maxHostNanos = Math.max(maxHostNanos, elapsed);
             }
         }
+    }
+
+    @SubscribeEvent
+    public void saved(net.minecraftforge.event.world.WorldEvent.Save event) {
+        if (event.world instanceof net.minecraft.world.WorldServer) save.accept((net.minecraft.world.WorldServer) event.world);
     }
 
     public String describe() {

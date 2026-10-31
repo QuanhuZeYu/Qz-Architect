@@ -66,10 +66,12 @@ final class MaterialPreparationView {
                     model::filter,
                     () -> text.text("preparation_filter_all"),
                     page.theme())
+                .bind(NodeBinding.value(() -> !model.reference.get(), SceneNode::enabled))
                 .bind(
                     NodeBinding.value(
                         () -> PanelStyle.em(page) * 10,
                         (self, width) -> self.size(Size.fixed(width), Size.natural()))));
+        MaterialTrackingView.add(node, ui, text, model);
         ui.text(
             node,
             () -> model.unresolved.get() > 0 ? text.text("materials_partial", model.unresolved.get()) : "",
@@ -138,10 +140,11 @@ final class MaterialPreparationView {
             .size(Size.fill(1), Size.natural());
         ui.ellipsis(names, () -> {
             String feedback = feedback(text, supply, key);
-            return feedback.isEmpty() ? text.text(state(row.get())) : feedback;
+            return model.reference.get() ? text.text("materials_reference_hint")
+                : feedback.isEmpty() ? text.text(state(row.get())) : feedback;
         }, true)
             .size(Size.fill(1), Size.natural());
-        metrics(ui, text, content, row);
+        metrics(ui, text, content, row, () -> model.snapshot.get() != null && model.snapshot.get().remaining, model.reference);
         SceneNode open = ui
             .entry(
                 card,
@@ -164,7 +167,7 @@ final class MaterialPreparationView {
         SceneNode load = ui.retainedButton(
             actions,
             () -> text.text(
-                !row.get().complete ? "preparation_counting"
+                model.reference.get() ? "materials_reference" : !row.get().complete ? "preparation_counting"
                     : row.get().missing == 0 ? "preparation_ready" : "preparation_load"),
             PanelStyle.ActionStyle.PRIMARY,
             () -> model.loadable(row.get()) > 0 && !supply.locked(),
@@ -195,7 +198,7 @@ final class MaterialPreparationView {
     }
 
     static void metrics(PanelStyle ui, PanelText text, SceneNode parent,
-        ReadableSignal<MaterialPreparation.Item> item) {
+        ReadableSignal<MaterialPreparation.Item> item, ReadableSignal<Boolean> remaining, ReadableSignal<Boolean> reference) {
         SceneNode first = PanelStyle.row(8), second = PanelStyle.row(8);
         parent.add(first)
             .add(second);
@@ -203,9 +206,13 @@ final class MaterialPreparationView {
             ui,
             text,
             first,
-            () -> item.get().complete ? "preparation_required" : "preparation_counted",
+            () -> !item.get().complete ? "preparation_counted"
+                : remaining.get() ? "preparation_remaining" : "preparation_required",
             () -> item.get().material.count);
-        metric(ui, text, first, "preparation_stored", () -> item.get().stored);
+        SceneNode stored = PanelStyle.column();
+        first.add(stored.bind(NodeBinding.value(() -> !reference.get(), SceneNode::visible)));
+        metric(ui, text, stored, "preparation_stored", () -> item.get().stored);
+        second.bind(NodeBinding.value(() -> !reference.get(), SceneNode::visible));
         metric(ui, text, second, "preparation_available", () -> item.get().available);
         metric(
             ui,

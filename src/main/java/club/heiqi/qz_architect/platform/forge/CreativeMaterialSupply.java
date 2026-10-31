@@ -27,6 +27,7 @@ final class CreativeMaterialSupply implements JobScheduler.Job {
     private final Supplier<InstanceFacts> current;
     private final InstanceFacts fixed;
     private final Path card;
+    private final InstanceDemandSelection selection;
     private final String selected;
     private final long maximum, resolverRevision, contentRevision;
     private final Consumer<Outcome<Materials.Result>> reply;
@@ -38,13 +39,14 @@ final class CreativeMaterialSupply implements JobScheduler.Job {
     private boolean waiting, finished, found, unavailable;
 
     CreativeMaterialSupply(MaterialDemandService demands, InstanceMaterialData data, JobScheduler scheduler,
-        Supplier<InstanceFacts> current, Path card, String selected, long maximum, long revision,
+        Supplier<InstanceFacts> current, Path card, InstanceDemandSelection selection, String selected, long maximum, long revision,
         Consumer<Outcome<Materials.Result>> reply) {
         this.demands = demands;
         this.data = data;
         this.scheduler = scheduler;
         this.current = current;
         this.card = card;
+        this.selection = selection;
         this.selected = selected;
         this.maximum = maximum;
         this.revision = revision;
@@ -67,6 +69,7 @@ final class CreativeMaterialSupply implements JobScheduler.Job {
         if (resolverRevision != demands.resolver()
             .revision() || contentRevision != demands.contentRevision())
             throw new IllegalArgumentException("材料需求已变化，请刷新后创造补料");
+        if (selection.invalid()) throw new IllegalArgumentException("现场校验已失效，请重新读取剩余需求后补料");
         MaterialContainer container = data.container(fixed.id);
         if (container.revision() != revision) throw new IllegalArgumentException("实例库存已变化，请刷新后创造补料");
         return container;
@@ -82,6 +85,8 @@ final class CreativeMaterialSupply implements JobScheduler.Job {
                 if (!waiting) read();
                 return JobStep.WAIT;
             }
+            if (!page.current() || page.demand.unverified != 0 || page.demand.unloaded != 0)
+                throw new IllegalArgumentException("仍有待校验或未加载内容，保留库存并等待完整校验");
             while (index < page.demand.rows.size() && System.nanoTime() < deadline) {
                 int rowIndex = index++;
                 String key = page.keys.get(rowIndex);
@@ -108,7 +113,7 @@ final class CreativeMaterialSupply implements JobScheduler.Job {
     private void read() {
         waiting = true;
         MaterialDemandService.Subscription subscription = demands
-            .preparationExact(card, fixed.content, "", cursor, outcome -> {
+            .remaining(card, fixed.content, selection, "", cursor, true, outcome -> {
                 if (finished) return;
                 waiting = false;
                 reading = null;
@@ -146,6 +151,7 @@ final class CreativeMaterialSupply implements JobScheduler.Job {
 
     private JobStep finish(String failure) {
         finished = true;
+        selection.retireHost();
         page = null;
         if (reading != null) {
             reading.close();

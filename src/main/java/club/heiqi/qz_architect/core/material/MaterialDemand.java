@@ -108,6 +108,9 @@ public final class MaterialDemand {
      */
     public static final class Page {
 
+        public final club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking tracking;
+        public final boolean remaining;
+        public final long unverified, unloaded, conflicts, unsupported;
         public final List<Row> rows;
         public final boolean more;
         public final String nextCursor;
@@ -122,6 +125,21 @@ public final class MaterialDemand {
 
         public Page(List<Row> rows, boolean more, String nextCursor, long unresolved, boolean complete, long revision,
             long processedCells, long totalCells, long processedExtras, long totalExtras, long processedMergeRows) {
+            this(rows, more, nextCursor, unresolved, complete, revision, processedCells, totalCells, processedExtras,
+                totalExtras, processedMergeRows, club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking.STATIC,
+                false, 0, 0, 0, 0);
+        }
+
+        public Page(List<Row> rows, boolean more, String nextCursor, long unresolved, boolean complete, long revision,
+            long processedCells, long totalCells, long processedExtras, long totalExtras, long processedMergeRows,
+            club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking tracking, boolean remaining,
+            long unverified, long unloaded, long conflicts, long unsupported) {
+            this.tracking = java.util.Objects.requireNonNull(tracking);
+            this.remaining = remaining;
+            this.unverified = unverified;
+            this.unloaded = unloaded;
+            this.conflicts = conflicts;
+            this.unsupported = unsupported;
             if (rows.size() > MAX_ROWS || unresolved < 0
                 || revision < 0
                 || processedCells < 0

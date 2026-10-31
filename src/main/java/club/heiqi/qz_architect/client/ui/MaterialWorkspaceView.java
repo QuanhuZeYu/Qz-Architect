@@ -36,6 +36,11 @@ final class MaterialWorkspaceView {
             .signal(false);
         node = PanelStyle.full(PanelStyle.column())
             .gap(6);
+        SceneNode perspectives = ui.actions(node);
+        ui.choice(perspectives, () -> text.text("materials_remaining"), () -> !model.reference.get(),
+            SceneCommand.of(model::available, () -> model.reference(false)));
+        ui.choice(perspectives, () -> text.text("materials_total_reference"), model.reference,
+            SceneCommand.of(model::available, () -> model.reference(true)));
         SceneNode actions = ui.actions(node);
         SceneNode replenish = ui.button(
             actions,

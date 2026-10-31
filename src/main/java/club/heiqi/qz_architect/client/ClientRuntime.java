@@ -44,6 +44,17 @@ public final class ClientRuntime {
     private List<club.heiqi.qz_architect.core.instance.InstanceFacts> instanceSnapshot = java.util.Collections
         .emptyList();
     private boolean worldDirty = true;
+    private ClientInstanceWorkspace workspace;
+    private PlacementAssist placementAssist;
+
+    public ClientInstanceWorkspace workspace() {
+        return workspace;
+    }
+
+    PreviewSession instancePreview(java.util.UUID instance) {
+        Integer id = worldPreviews.get(instance);
+        return id == null ? null : sessions.get(id);
+    }
     private int worldDimension = Integer.MIN_VALUE;
     private long worldX = Long.MIN_VALUE, worldY, worldZ;
     private long nextContentPoll;
@@ -114,6 +125,7 @@ public final class ClientRuntime {
             toolController.disconnected();
             singleplayer = available;
         }
+        workspace.update(singleplayer, mc.theWorld, mc.thePlayer, mc.thePlayer == null ? Integer.MIN_VALUE : mc.thePlayer.dimension);
         if (singleplayer == null || !singleplayer.ready()) return;
         if (worldDimension != mc.thePlayer.dimension) {
             clearWorldPreviews();
@@ -136,7 +148,8 @@ public final class ClientRuntime {
         worldDirty = false;
         Map<java.util.UUID, club.heiqi.qz_architect.core.instance.InstanceFacts> visible = new LinkedHashMap<>();
         for (club.heiqi.qz_architect.core.instance.InstanceFacts fact : facts) {
-            if (fact.dimension == worldDimension && fact.contentAvailable()
+            InstanceView view = workspace.view(fact.id);
+            if (fact.dimension == worldDimension && fact.contentAvailable() && view != null && view.enabled && view.opacity > 0
                 && (toolController.moving(fact.id) || PreviewSession.distanceSquared(
                     fact.transform,
                     fact.sizeX,
@@ -160,7 +173,7 @@ public final class ClientRuntime {
             if (worldPreviews.containsKey(fact.id)) {
                 PreviewSession preview = sessions.get(worldPreviews.get(fact.id));
                 preview.construction = fact.construction;
-                preview.opacity = fact.opacity;
+                preview.configureView(workspace.view(fact.id));
                 previewTransform(fact.id, toolController.moveTransform(fact.id, fact.transform));
                 continue;
             }
@@ -171,8 +184,7 @@ public final class ClientRuntime {
             preview.sy = fact.sizeY;
             preview.sz = fact.sizeZ;
             preview.transform = toolController.moveTransform(fact.id, fact.transform);
-            preview.mode = PreviewSession.Mode.TERRAIN;
-            preview.opacity = fact.opacity;
+            preview.configureView(workspace.view(fact.id));
             preview.instance = fact.id;
             preview.construction = fact.construction;
             sessions.put(preview.id, preview);
@@ -193,15 +205,32 @@ public final class ClientRuntime {
         return preview == null ? null : PreviewPicking.cell(preview, eye, look);
     }
 
-    @SubscribeEvent
+    @SubscribeEvent(priority = cpw.mods.fml.common.eventhandler.EventPriority.LOWEST, receiveCanceled = false)
     public void moveMouse(net.minecraftforge.client.event.MouseEvent event) {
-        if (event.dwheel != 0 && toolController.moveScroll(event.dwheel)) event.setCanceled(true);
+        // 最低优先级只接纳尚未取消的鼠标事件；同步进入状态域后决定是否消费，避免跨域读 Signal。
+        uiDomain.execute(() -> handleMouse(event));
+    }
+
+    private void handleMouse(net.minecraftforge.client.event.MouseEvent event) {
+        if (event.dwheel != 0 && toolController.moveScroll(event.dwheel)) {
+            event.setCanceled(true);
+            return;
+        }
         if (event.button == 1 && event.buttonstate && toolController.moveSubmit()) event.setCanceled(true);
+    }
+
+    @SubscribeEvent(priority = cpw.mods.fml.common.eventhandler.EventPriority.LOWEST)
+    public void assistMouse(cpw.mods.fml.common.gameevent.InputEvent.MouseInputEvent event) {
+        // FML 桥仅在 Forge MouseEvent 最终未取消且原版 KeyBinding 接纳后触发。
+        uiDomain.execute(placementAssist::mouseInput);
     }
 
     @SubscribeEvent
     public void moveScreen(net.minecraftforge.client.event.GuiOpenEvent event) {
-        if (event.gui != null) toolController.cancelMove();
+        if (event.gui != null) uiDomain.execute(() -> {
+            toolController.cancelMove();
+            placementAssist.cancel();
+        });
     }
 
     /** 文件事件与 stamp 校验由后台处理，回执在客户端帧释放查询状态。 */
@@ -362,6 +391,7 @@ public final class ClientRuntime {
             resourceRevision = uiDomain.signal(0);
             previewRevision = uiDomain.signal(0);
             diagnosticsSaving = uiDomain.signal(false);
+            workspace = new ClientInstanceWorkspace(uiDomain, () -> worldDirty = true);
         });
         Files.createDirectories(directory);
         imports = directory.resolve("qz-architect/imports");
@@ -379,6 +409,7 @@ public final class ClientRuntime {
             backend,
             this::previewFailed,
             this::previewChanged);
+        placementAssist = new PlacementAssist(this, worker);
         appearanceRevision = backend.appearanceRevision();
         club.heiqi.qz_architect.client.ui.ToolText.install(resourcesRevision());
         ((IReloadableResourceManager) Minecraft.getMinecraft()
@@ -521,6 +552,8 @@ public final class ClientRuntime {
             clearWorldPreviews();
             closeAll();
             singleplayer = null;
+            workspace.update(null, null, null, Integer.MIN_VALUE);
+            placementAssist.cancel();
             toolController.disconnected();
             backend.clearSelection();
         });
@@ -549,6 +582,7 @@ public final class ClientRuntime {
         Minecraft mc = Minecraft.getMinecraft();
         reconcileWorldPreviews(mc);
         toolController.tick();
+        placementAssist.tick();
         prepareCaptureSelection(mc);
         if (mc.theWorld == null || mc.thePlayer == null) {
             clearWorldPreviews();
@@ -588,6 +622,7 @@ public final class ClientRuntime {
         EntityLivingBase eye = mc.renderViewEntity;
         visiblePreviews.clear();
         if (active > 0 && eye != null) for (PreviewSession s : list) if (s.active && !s.failed && s.transform != null) {
+            s.transformChanged();
             int slots = RESIDENT_SECTIONS / active + (index++ < RESIDENT_SECTIONS % active ? 1 : 0);
             int previous = s.meshes.size();
             boolean wasLimited = s.workset.limited();

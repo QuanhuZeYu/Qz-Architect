@@ -30,6 +30,10 @@ final class MaterialDemandComputation implements AutoCloseable {
     private RecordRef groupRef;
     private long groupFirstCell, groupX, groupY, groupZ;
     private final MaterialDemandResolver.Snapshot resolver;
+    private final MaterialDemandResolver.Selection selection;
+    private MaterialDemandResolver.Unit selecting;
+    private Resolution selectingFull;
+    private long selectingX, selectingY, selectingZ;
     private final MaterialDemandRows rows;
     private final BooleanSupplier active;
     private final Map<RecordRef, Resolution> entries = new LinkedHashMap<>();
@@ -42,7 +46,8 @@ final class MaterialDemandComputation implements AutoCloseable {
     private boolean bodyClosed, complete;
 
     private MaterialDemandComputation(BodyReader body, MaterialDemandResolver.Snapshot resolver,
-        MaterialDemandRows rows, BooleanSupplier active, Path directory) {
+        MaterialDemandRows rows, BooleanSupplier active, Path directory, MaterialDemandResolver.Selection selection) {
+        this.selection = selection;
         this.directory = directory;
         this.body = body;
         this.resolver = resolver;
@@ -53,11 +58,11 @@ final class MaterialDemandComputation implements AutoCloseable {
     }
 
     static MaterialDemandComputation open(Path card, BlueprintIdentity identity, Path directory,
-        MaterialDemandResolver.Snapshot resolver, BooleanSupplier active) throws IOException {
+        MaterialDemandResolver.Snapshot resolver, BooleanSupplier active, MaterialDemandResolver.Selection selection) throws IOException {
         BodyReader body = PngCardReader.openBody(card, identity, active, 0);
         MaterialDemandRows rows = new MaterialDemandRows(directory, active);
         try {
-            return new MaterialDemandComputation(body, resolver, rows, active, directory);
+            return new MaterialDemandComputation(body, resolver, rows, active, directory, selection);
         } catch (RuntimeException | Error failure) {
             try {
                 body.close();
@@ -116,6 +121,19 @@ final class MaterialDemandComputation implements AutoCloseable {
                     if (rows.add(pendingRows.get(pendingIndex))) pendingIndex++;
                     continue;
                 }
+                if (selection != null) {
+                    Resolution observed = selection.poll();
+                    if (observed != null) { accept(observed); continue; }
+                }
+                if (selecting != null) {
+                    if (!work.take()) break;
+                    Resolution selected = selection.select(body, selectingX, selectingY, selectingZ, selecting, selectingFull);
+                    if (selected == null) break;
+                    selecting = null;
+                    selectingFull = null;
+                    accept(selected);
+                    continue;
+                }
                 if (leaves != null) {
                     if (!work.take()) break;
                     boolean done = leaves.advance(work.deadline(), 1, MAX_GROUP_BYTES, member -> {
@@ -165,10 +183,12 @@ final class MaterialDemandComputation implements AutoCloseable {
                     if (!work.take()) break;
                     ContentRecord record = processedExtras < body.attachmentCount() ? body.attachment(processedExtras)
                         : body.entity(processedExtras - body.attachmentCount());
-                    accept(resolver.resolve(new Unit(record, Collections.emptyList())));
+                    Resolution full = resolver.resolve(new Unit(record, Collections.emptyList()));
+                    accept(selection == null ? full : selection.extra(full));
                     processedExtras++;
                     continue;
                 }
+                if (selection != null && selection.pending()) break;
                 // 扫描结束即释放卡片 reader；最终归并继续独立流式推进。
                 closeBody();
                 entries.clear();
@@ -255,6 +275,8 @@ final class MaterialDemandComputation implements AutoCloseable {
         entries.clear();
         cellRefs = null;
         pendingRows = null;
+        selecting = null;
+        selectingFull = null;
         if (failure != null) throw failure;
     }
 
@@ -279,10 +301,14 @@ final class MaterialDemandComputation implements AutoCloseable {
     }
 
     private void entry(long x, long y, long z, ContentRecord record) throws IOException {
+        if (selection != null) {
+            acceptAt(x, y, z, record, Resolution.empty());
+            return;
+        }
         Resolution resolution = entries.get(record.ref);
         if (resolution == null) {
             if (resolver.positionDependent(record)) {
-                accept(resolver.resolveAt(body, x, y, z, new Unit(record, Collections.emptyList())));
+                acceptAt(x, y, z, record, resolver.resolveAt(body, x, y, z, new Unit(record, Collections.emptyList())));
                 return;
             }
             resolution = resolver.resolve(new Unit(record, Collections.emptyList()));
@@ -297,16 +323,30 @@ final class MaterialDemandComputation implements AutoCloseable {
                 cacheBytes += bytes;
             }
         }
-        accept(resolution);
+        acceptAt(x, y, z, record, resolution);
+    }
+
+    private void acceptAt(long x, long y, long z, ContentRecord record, Resolution full) {
+        if (selection == null) {
+            accept(full);
+            return;
+        }
+        selectingX = x;
+        selectingY = y;
+        selectingZ = z;
+        selecting = new Unit(record, Collections.emptyList());
+        selectingFull = full;
     }
 
     private void cell(long x, long y, long z, RecordRef ref) throws IOException {
         check();
         if (ContentRecord.ENTRY.equals(ref.partition) || ContentRecord.SOURCE.equals(ref.partition)) {
             if (marks != null && marks.hasCell(position(x, y, z))) return;
+            if (selection != null) { entry(x, y, z, body.record(ref)); return; }
             Resolution cached = entries.get(ref);
             if (cached == null) entry(x, y, z, body.record(ref));
-            else accept(cached);
+            else if (selection == null) accept(cached);
+            else acceptAt(x, y, z, body.record(ref), cached);
             return;
         }
         if (!ContentRecord.COMPOSITE.equals(ref.partition)) throw new IOException("主体格位引用了非法分区");

@@ -41,6 +41,10 @@ public final class ConstructionBackend implements BuildJob.Backend {
     private final java.util.Map<String, Long> contentGaps = new java.util.LinkedHashMap<>();
     private long explained, otherGaps;
     private boolean reported;
+    private volatile boolean completionBlocked;
+    private Runnable wake = () -> {};
+    private Path completionPath;
+    private CompletionPages completions;
     private BodyReader body;
     private Path card;
     private BasicFileAttributes version;
@@ -73,6 +77,22 @@ public final class ConstructionBackend implements BuildJob.Backend {
         order = new ConstructionOrder(facts);
     }
 
+    public ConstructionBackend completionPath(Path path) {
+        completionPath = path;
+        return this;
+    }
+
+    @Override
+    public boolean ready() { return !completionBlocked; }
+
+    @Override
+    public void onReady(Runnable wake) { this.wake = wake; }
+
+    @Override
+    public void checkpoint() throws IOException {
+        if (completions != null) completions.checkpoint();
+    }
+
     private void active() {
         if (cancelled) throw new java.util.concurrent.CancellationException("实例后台已停止");
     }
@@ -101,6 +121,10 @@ public final class ConstructionBackend implements BuildJob.Backend {
         bodyRows = Math.multiplyExact(Math.multiplyExact(facts.sizeX, facts.sizeY), facts.sizeZ);
         rows = Math.addExact(bodyRows, body.entityCount());
         attachments = body.scanAttachments();
+        if (completionPath != null) completions = new CompletionPages(completionPath, facts, true, () -> {
+            completionBlocked = false;
+            wake.run();
+        });
         unchanged();
     }
 
@@ -152,7 +176,8 @@ public final class ConstructionBackend implements BuildJob.Backend {
             if (!candidates()) break;
             ConstructionData.Target candidate = candidates.get(cursor);
             // 每片只预留一份现场工作集，解码瞬时也不能借用它；空片不持有这份成本。
-            long remaining = Math.max(0, available - bytes - worldWorkBytes);
+            long progressBytes = completions == null ? 0 : CompletionPages.WORK_BYTES;
+            long remaining = Math.max(0, available - bytes - worldWorkBytes - progressBytes);
             ConstructionData.Prepared prepared = preparation.prepare(
                 body,
                 candidate,
@@ -161,7 +186,7 @@ public final class ConstructionBackend implements BuildJob.Backend {
                 interpreter,
                 facts.transform,
                 deadline);
-            minimum = Math.addExact(worldWorkBytes, prepared.minimum);
+            minimum = Math.addExact(Math.addExact(worldWorkBytes, progressBytes), prepared.minimum);
             if (prepared.targets.isEmpty()) {
                 if (selected.isEmpty()) bytes = prepared.bytes;
                 else preparation.clear();
@@ -172,6 +197,10 @@ public final class ConstructionBackend implements BuildJob.Backend {
             ConstructionData.Interpretation interpretation = target.interpretation;
             ConstructionData.Capability capability = registry
                 .find(interpretation == null ? content.contract : interpretation.identity);
+            completionBlocked = completions != null;
+            BuildJob.Completion completion = completions == null ? null : completions.pin(target);
+            if (completions != null && completion == null) break;
+            completionBlocked = false;
             if (interpretation != null) {
                 String problem = interpretation.problem;
                 if (problem.isEmpty() && interpretation.hasCompanion && target.members.size() != 2)
@@ -190,9 +219,10 @@ public final class ConstructionBackend implements BuildJob.Backend {
                     target,
                     content,
                     capability instanceof ConstructionCapability ? (ConstructionCapability) capability : null,
-                    prepared.bytes));
+                    Math.addExact(prepared.bytes, progressBytes),
+                    completion));
             ordinal = Math.incrementExact(ordinal);
-            bytes = Math.addExact(bytes, prepared.bytes);
+            bytes = Math.addExact(bytes, Math.addExact(prepared.bytes, progressBytes));
             cursor++;
             if (System.nanoTime() >= deadline) break;
         }
@@ -235,7 +265,12 @@ public final class ConstructionBackend implements BuildJob.Backend {
         candidates = Collections.emptyList();
         cursor = 0;
         try {
-            if (body != null) body.close();
+            try {
+                if (completions != null) completions.close();
+            } finally {
+                completions = null;
+                if (body != null) body.close();
+            }
         } finally {
             body = null;
             if (!reported && interpreter != null) {

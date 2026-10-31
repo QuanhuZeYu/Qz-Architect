@@ -66,7 +66,7 @@ final class LibraryBrowser implements AutoCloseable {
         selected = page.domain()
             .signal(null);
         selectedInstance = page.domain()
-            .signal(null);
+            .signal(client.workspace().selected().get());
         removeConfirm = page.domain()
             .signal(null);
         ready = page.domain()
@@ -312,6 +312,7 @@ final class LibraryBrowser implements AutoCloseable {
     void selectInstance(UUID id) {
         if (actionable()) {
             selectedInstance.set(id);
+            if (currentDimension()) client.workspace().select(id);
             removeConfirm.set(null);
         }
     }
@@ -353,6 +354,7 @@ final class LibraryBrowser implements AutoCloseable {
                     placedId = result.value.id;
                     notice.set("placed");
                     selectedInstance.set(placedId);
+                    client.workspace().select(placedId);
                     placed.set(placedId);
                 } else {
                     notice.set("");

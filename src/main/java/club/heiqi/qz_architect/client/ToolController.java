@@ -297,6 +297,11 @@ public final class ToolController {
     }
 
     public void use(ArchitectTools.Kind kind) {
+        // 原版物品回调不在 UILib 状态域内；输入边界统一进入域，切屏仍由原队列执行。
+        runtime.uiDomain().execute(() -> useInDomain(kind));
+    }
+
+    private void useInDomain(ArchitectTools.Kind kind) {
         Minecraft mc = Minecraft.getMinecraft();
         if (mc.thePlayer == null || mc.theWorld == null || mc.currentScreen != null) return;
         tick();
@@ -327,13 +332,8 @@ public final class ToolController {
         double blockDistance = hit != null && hit.typeOfHit == MovingObjectPosition.MovingObjectType.BLOCK
             ? eye.distanceTo(hit.hitVec)
             : reach;
-        UUID instance = club.heiqi.qz_architect.core.space.WorldInteraction.pick(
-            session.instances(),
-            mc.thePlayer.dimension,
-            new double[] { eye.xCoord, eye.yCoord, eye.zCoord },
-            look(),
-            reach,
-            blockDistance);
+        UUID instance = ClientInstancePicking.pick(session.instances(), runtime.workspace(), mc.thePlayer.dimension,
+            eye, mc.thePlayer.getLook(1), reach, blockDistance);
         if (instance == null) {
             ClientRuntime.tell(ToolText.text("interaction_no_target"));
             return;

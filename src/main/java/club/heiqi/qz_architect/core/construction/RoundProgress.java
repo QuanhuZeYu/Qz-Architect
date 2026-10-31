@@ -41,11 +41,18 @@ public final class RoundProgress {
     }
 
     private final UUID round;
+    private final boolean indexed;
     private final Map<Long, long[]> pages = new LinkedHashMap<>();
     private long rows, revision, completed;
 
     public RoundProgress(UUID round) {
+        this(round, true);
+    }
+
+    /** 完成事实已由持久页维护，单轮只计数，不再复制整图位图。 */
+    public RoundProgress(UUID round, boolean indexed) {
         this.round = java.util.Objects.requireNonNull(round);
+        this.indexed = indexed;
     }
 
     public static RoundProgress restore(UUID round, long rows, long revision, long completed, Map<Long, long[]> pages) {
@@ -96,6 +103,11 @@ public final class RoundProgress {
 
     public boolean complete(long ordinal) {
         if (ordinal < 0 || ordinal >= rows) throw new IllegalArgumentException("尚未发布的行不能完成");
+        if (!indexed) {
+            revision = Math.incrementExact(revision);
+            completed = Math.incrementExact(completed);
+            return true;
+        }
         long pageId = ordinal / BITS;
         int word = (int) ((ordinal % BITS) / Long.SIZE);
         long bit = 1L << (ordinal % Long.SIZE);

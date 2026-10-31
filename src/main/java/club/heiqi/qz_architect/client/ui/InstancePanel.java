@@ -27,6 +27,7 @@ final class InstancePanel implements AutoCloseable {
         BUILD,
         MATERIALS,
         POSITION,
+        DISPLAY,
         MANAGE
     }
 
@@ -36,6 +37,7 @@ final class InstancePanel implements AutoCloseable {
     private final MaterialPreparationModel materials;
     private MaterialWorkspaceView materialWorkspace;
     private final MaterialSupplyModel supply;
+    private final InstanceDisplayModel display;
     private final Signal<Section> selected;
     private final PanelText text;
     private final Runnable onLeave;
@@ -55,6 +57,7 @@ final class InstancePanel implements AutoCloseable {
         this.port = port;
         ui = new PanelStyle(page, text);
         model = new InstanceInteraction(page, port, instance, text);
+        display = new InstanceDisplayModel(page, model, port, text);
         supply = new MaterialSupplyModel(page, model, port);
         materials = new MaterialPreparationModel(page, model, supply, port);
         selected = page.domain()
@@ -65,6 +68,7 @@ final class InstancePanel implements AutoCloseable {
         SceneNode identity = PanelStyle.column()
             .bind(NodeBinding.value(() -> PanelStyle.shortViewport(page) ? 4 : 12, SceneNode::padding));
         panel.add(identity);
+        ui.text(identity, () -> text.text("workspace_current", PanelStyle.shortId(model.id)), false);
         ui.text(identity, () -> {
             InstanceFacts f = model.facts.get();
             return f == null ? ""
@@ -83,6 +87,8 @@ final class InstancePanel implements AutoCloseable {
                     new SceneTabs.Tab<>(Section.BUILD, () -> text.text("tab_build"), this::build),
                     new SceneTabs.Tab<>(Section.MATERIALS, () -> text.text("tab_materials"), () -> materials(port)),
                     new SceneTabs.Tab<>(Section.POSITION, () -> text.text("tab_position"), this::position),
+                    new SceneTabs.Tab<>(Section.DISPLAY, () -> text.text("tab_display"),
+                        () -> InstanceDisplayView.create(page, ui, text, display)),
                     new SceneTabs.Tab<>(Section.MANAGE, () -> text.text("tab_manage"), this::manage)),
                 selected,
                 next -> {
@@ -141,6 +147,7 @@ final class InstancePanel implements AutoCloseable {
     private SceneNode build() {
         SceneNode container = PanelStyle.full(PanelStyle.column()), body = ui.scroll(container);
         body.padding(0);
+        ConstructionModeView.add(body, ui, text, model);
         SceneNode order = ui.section(body, "order_title", "order_world_hint");
         SceneNode directions = PanelStyle.row(order);
         directions.bind(
@@ -374,6 +381,7 @@ final class InstancePanel implements AutoCloseable {
             return;
         }
         model.poll();
+        display.synchronize();
         pollMaterials();
     }
 

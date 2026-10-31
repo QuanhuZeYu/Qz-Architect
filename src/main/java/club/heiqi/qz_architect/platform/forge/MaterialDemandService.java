@@ -43,6 +43,39 @@ final class MaterialDemandService implements AutoCloseable {
     private int turn;
     private boolean invalidateAll, pumpQueued, deliveryQueued;
     private volatile boolean closed;
+    private final List<InstanceDemandSelection> selections = new ArrayList<>();
+    private final List<MaterialPreparationQuery> observers = new ArrayList<>();
+
+    InstanceDemandSelection selection(club.heiqi.qz_architect.core.instance.InstanceFacts facts,
+        net.minecraft.world.WorldServer world, Path progressRoot) {
+        selections.removeIf(value -> {
+            if (!value.closed()) return false;
+            value.closeHost();
+            return true;
+        });
+        if (selections.size() >= 8) throw new IllegalArgumentException("实例材料观察用途已达上限");
+        InstanceDemandSelection value = new InstanceDemandSelection(facts, world, progressRoot, resolver().snapshot(), resolver::revision, this::wake);
+        selections.add(value);
+        return value;
+    }
+
+    private void wake() { synchronized (lock) { scheduleLocked(); } }
+
+    private final AtomicLong publications = new AtomicLong();
+    long publication() { return publications.incrementAndGet(); }
+
+    void observe(MaterialPreparationQuery observer) {
+        observers.removeIf(MaterialPreparationQuery::closed);
+        if (observers.size() >= MAX_PENDING) throw new IllegalArgumentException("材料观察订阅已达上限");
+        observers.add(observer);
+    }
+
+    void pumpHost(long deadline) {
+        observers.removeIf(MaterialPreparationQuery::closed);
+        for (MaterialPreparationQuery observer : new ArrayList<>(observers)) observer.pump(deadline);
+        for (InstanceDemandSelection value : new ArrayList<>(selections)) value.pump(deadline);
+        selections.removeIf(InstanceDemandSelection::closed);
+    }
 
     MaterialDemandService(Path directory, SessionWorker worker, Consumer<Runnable> post, BooleanSupplier active) {
         this.directory = directory;
@@ -122,6 +155,9 @@ final class MaterialDemandService implements AutoCloseable {
 
         final MaterialDemand.Page demand;
         final List<String> keys;
+        MaterialDemandResolver.Selection selection;
+
+        boolean current() { return selection == null || !selection.invalid(); }
 
         PreparedPage(MaterialDemand.Page demand, List<String> keys) {
             if (keys.size() != demand.rows.size()) throw new IllegalArgumentException("备料键与材料行数量不一致");
@@ -139,6 +175,30 @@ final class MaterialDemandService implements AutoCloseable {
     Subscription preparationExact(Path card, BlueprintIdentity identity, String query, String cursor,
         Consumer<Outcome<PreparedPage>> reply) {
         return preparation(card, identity, query, cursor, true, reply);
+    }
+
+    Subscription remaining(Path card, BlueprintIdentity identity, MaterialDemandResolver.Selection selection,
+        String query, String cursor, boolean exactOnly, Consumer<Outcome<PreparedPage>> reply) {
+        try {
+            validateQuery(query, cursor);
+            return read(identity, fixed -> cache.page(card, identity, fixed, query, cursor, exactOnly, selection),
+                true, PreparedPage::new, reply, selection);
+        } catch (RuntimeException | Error failure) {
+            if (selection instanceof InstanceDemandSelection) ((InstanceDemandSelection) selection).retireHost();
+            throw failure;
+        }
+    }
+
+    Subscription matching(Path card, BlueprintIdentity identity, MaterialDemandResolver.Selection selection,
+        List<MaterialDemand.Row> candidates, Consumer<Outcome<MaterialDemand.Page>> reply) {
+        try {
+            List<MaterialDemand.Row> snapshot = new ArrayList<>(candidates);
+            return read(identity, fixed -> cache.matching(card, identity, fixed, snapshot, selection),
+                false, (page, keys) -> page, reply, selection);
+        } catch (RuntimeException | Error failure) {
+            if (selection instanceof InstanceDemandSelection) ((InstanceDemandSelection) selection).retireHost();
+            throw failure;
+        }
     }
 
     private Subscription preparation(Path card, BlueprintIdentity identity, String query, String cursor,
@@ -169,11 +229,19 @@ final class MaterialDemandService implements AutoCloseable {
 
     private <T> Subscription read(BlueprintIdentity identity, Query query, boolean prepared, Mapping<T> mapping,
         Consumer<Outcome<T>> reply) {
+        return read(identity, query, prepared, mapping, reply, null);
+    }
+
+    private <T> Subscription read(BlueprintIdentity identity, Query query, boolean prepared, Mapping<T> mapping,
+        Consumer<Outcome<T>> reply, MaterialDemandResolver.Selection selection) {
         if (closed) throw new IllegalArgumentException("材料查询会话已关闭");
         refreshBlocks();
         synchronized (lock) {
             if (closed) throw new IllegalArgumentException("材料查询会话已关闭");
             if (requests.size() >= MAX_PENDING) {
+                if (selection != null) worker.execute(() -> {
+                    try { selection.close(); } catch (IOException error) { ServerRuntime.LOG.error("材料选择器释放失败", error); }
+                });
                 reply.accept(Outcome.failed("材料查询正在处理，请稍后重试"));
                 return () -> {};
             }
@@ -184,7 +252,8 @@ final class MaterialDemandService implements AutoCloseable {
                 query,
                 prepared,
                 mapping,
-                reply);
+                reply,
+                selection);
             requests.add(request);
             scheduleLocked();
             return request;
@@ -194,6 +263,7 @@ final class MaterialDemandService implements AutoCloseable {
     private final class Request<T> implements Subscription {
 
         final BlueprintIdentity identity;
+        final MaterialDemandResolver.Selection selection;
         final MaterialDemandResolver.Snapshot fixed;
         final long version;
         final Query query;
@@ -207,7 +277,9 @@ final class MaterialDemandService implements AutoCloseable {
         volatile boolean terminal, cancelled;
 
         Request(BlueprintIdentity identity, MaterialDemandResolver.Snapshot fixed, long version, Query query,
-            boolean prepared, Mapping<T> mapping, Consumer<Outcome<T>> reply) {
+            boolean prepared, Mapping<T> mapping, Consumer<Outcome<T>> reply,
+            MaterialDemandResolver.Selection selection) {
+            this.selection = selection;
             this.identity = identity;
             this.fixed = fixed;
             this.version = version;
@@ -239,6 +311,7 @@ final class MaterialDemandService implements AutoCloseable {
             }
             MaterialDemand.Page page = preparing;
             T value = mapping.apply(page, keys);
+            if (value instanceof PreparedPage) ((PreparedPage) value).selection = reader.selection();
             preparing = null;
             keys.clear();
             if (page.complete) cleanup();
@@ -273,7 +346,7 @@ final class MaterialDemandService implements AutoCloseable {
                 MaterialDemandCache.Query closing = reader;
                 reader = null;
                 closing.close();
-            }
+            } else if (selection != null && !terminal) selection.close();
         }
 
         Runnable delivery() {
@@ -365,7 +438,9 @@ final class MaterialDemandService implements AutoCloseable {
             int start = live.indexOf(selected);
             for (int i = 0; i < live.size(); i++) {
                 Request<?> request = live.get((start + i) % live.size());
-                if (!selected.identity.equals(request.identity)) continue;
+                if (!selected.identity.equals(request.identity)
+                    || !(selected.selection == null ? request.selection == null
+                        : request.selection != null && selected.selection.key().equals(request.selection.key()))) continue;
                 try {
                     request.deliverPrepared(deadline);
                     if (!request.terminal && !request.cancelled) {
@@ -410,7 +485,8 @@ final class MaterialDemandService implements AutoCloseable {
     }
 
     private boolean hasWorkLocked() {
-        for (Request<?> request : requests) if (!request.terminal || request.cancelled) return true;
+        for (Request<?> request : requests)
+            if (request.cancelled || !request.terminal && (request.reader == null || !request.reader.waiting())) return true;
         return false;
     }
 
@@ -482,6 +558,10 @@ final class MaterialDemandService implements AutoCloseable {
 
     @Override
     public void close() {
+        for (MaterialPreparationQuery observer : new ArrayList<>(observers)) observer.close();
+        observers.clear();
+        for (InstanceDemandSelection value : selections) value.closeHost();
+        selections.clear();
         synchronized (lock) {
             if (closed) return;
             closed = true;

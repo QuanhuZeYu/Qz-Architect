@@ -24,7 +24,7 @@ import club.heiqi.qz_architect.core.space.SpatialTransform;
 /** 元信息沿原格式有界续读与续写；一个不可变实例版本贯穿宿主发布及后台保存。 */
 final class SingleplayerBlueprintStore {
 
-    private static final int MAGIC = 0x515A5350, CONFIG = 0x515a4346, ROWS_PER_STEP = 32;
+    private static final int MAGIC = 0x515A5350, CONFIG = 0x515a4346, TRACKING = 0x515a5452, ROWS_PER_STEP = 32;
     private static final Map<Path, SingleplayerBlueprintStore> OWNERS = new HashMap<>();
     private final Path file;
     private volatile boolean closed, replaced, uncertain;
@@ -109,7 +109,7 @@ final class SingleplayerBlueprintStore {
         private InstanceSnapshot values = InstanceSnapshot.empty(), result;
         private Map<UUID, StoredState> states = new HashMap<>();
         private Iterator<InstanceFacts> configurations;
-        private int phase, count, read, configured;
+        private int phase, count, read, configured, tracked;
         private volatile boolean cancelled;
         private boolean ended;
 
@@ -122,11 +122,11 @@ final class SingleplayerBlueprintStore {
         }
 
         long completedRows() {
-            return (long) read + configured;
+            return (long) read + configured + tracked;
         }
 
         long totalRows() {
-            return result != null ? completedRows() : phase < 2 ? count : (long) count * 2;
+            return result != null ? completedRows() : (long) count * 3;
         }
 
         private void check() throws IOException {
@@ -165,7 +165,7 @@ final class SingleplayerBlueprintStore {
                             configurations = values.iterator();
                             phase = 2;
                         }
-                    } else {
+                    } else if (phase == 2) {
                         if (configurations.hasNext()) {
                             InstanceFacts facts = configurations.next();
                             if (!uuid(input).equals(facts.id)) throw new IOException("实例配置身份不一致");
@@ -193,9 +193,27 @@ final class SingleplayerBlueprintStore {
                             configured++;
                             rows++;
                         } else {
-                            if (input.read() != -1) throw new IOException("单人实例文件存在多余数据");
-                            return finish();
+                            int marker = input.read();
+                            if (marker == -1) return finish();
+                            if (marker != 0x51 || input.readUnsignedByte() != 0x5a
+                                || input.readUnsignedByte() != 0x54
+                                || input.readUnsignedByte() != 0x52
+                                || input.readInt() != count) throw new IOException("实例追踪尾段无效");
+                            configurations = values.iterator();
+                            phase = 3;
                         }
+                    } else if (configurations.hasNext()) {
+                        InstanceFacts facts = configurations.next();
+                        if (!uuid(input).equals(facts.id)) throw new IOException("实例追踪身份不一致");
+                        values = values.replace(new InstanceFacts(facts.id, facts.owner, facts.content, facts.dimension,
+                            facts.sizeX, facts.sizeY, facts.sizeZ, facts.revision, facts.transform, facts.display,
+                            facts.opacity, facts.contentProblem, facts.construction.withTracking(
+                                club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking.valueOf(input.readUTF()))));
+                        tracked++;
+                        rows++;
+                    } else {
+                        if (input.read() != -1) throw new IOException("单人实例文件存在多余数据");
+                        return finish();
                     }
                 }
                 return null;
@@ -285,7 +303,7 @@ final class SingleplayerBlueprintStore {
         private Path staged;
         private FileOutputStream bytes;
         private DataOutputStream output;
-        private int phase, written, configured;
+        private int phase, written, configured, tracked;
         private volatile boolean cancelled;
         private boolean ended, published, publicationAttempted, unknown;
 
@@ -306,11 +324,11 @@ final class SingleplayerBlueprintStore {
         }
 
         long completedRows() {
-            return (long) written + configured;
+            return (long) written + configured + tracked;
         }
 
         long totalRows() {
-            return (long) values.size() * 2;
+            return (long) values.size() * 3;
         }
 
         private void check() throws IOException {
@@ -360,11 +378,24 @@ final class SingleplayerBlueprintStore {
                             configured++;
                             steps++;
                         } else {
+                            output.writeInt(TRACKING);
+                            output.writeInt(values.size());
+                            rows = values.iterator();
+                            phase = 3;
+                        }
+                    } else if (phase == 3) {
+                        if (rows.hasNext()) {
+                            InstanceFacts facts = rows.next();
+                            uuid(output, facts.id);
+                            output.writeUTF(facts.construction.tracking.name());
+                            tracked++;
+                            steps++;
+                        } else {
                             output.flush();
                             bytes.getFD()
                                 .sync();
                             closeStreams();
-                            phase = 3;
+                            phase = 4;
                         }
                     } else {
                         synchronized (OWNERS) {

@@ -21,6 +21,25 @@ public final class PreviewSession {
     public SpatialTransform transform;
     public Mode mode = Mode.TERRAIN;
     public float opacity = .5f;
+    InstanceView view;
+
+    void configureView(InstanceView next) {
+        if (!next.sameGeometry(view, transform, transform)) invalidate();
+        view = next;
+        opacity = next.opacity;
+        mode = next.display == club.heiqi.qz_architect.core.instance.InstanceFacts.Display.TERRAIN ? Mode.TERRAIN : Mode.BLOCKS;
+    }
+
+    boolean visibleCell(long x, long y, long z) {
+        return view == null || view.contains(transform, x, y, z);
+    }
+
+    boolean visibleEntity(double x, double y, double z) {
+        if (view == null || !view.layered) return true;
+        // 实体连续锚点沿共同 point 变换；负轴整数平面与方块 cell 的 -1 规则不同。
+        double layer = Math.floor(transform.point(x, y, z)[1]);
+        return layer >= view.minY && layer <= view.maxY;
+    }
     club.heiqi.qz_architect.core.construction.ConstructionConfig construction = club.heiqi.qz_architect.core.construction.ConstructionConfig
         .defaults();
     double scanPosition;
@@ -56,9 +75,14 @@ public final class PreviewSession {
     /** 平移只更新绘制矩阵；姿态改变立即释放旧模型并淘汰全部在途构建。 */
     void syncOrientation() {
         if (transform == null || observedTransform == transform) return;
+        SpatialTransform previous = observedTransform;
         observedTransform = transform;
         int[] next = transform.basis();
-        if (java.util.Arrays.equals(modelBasis, next)) return;
+        if (java.util.Arrays.equals(modelBasis, next)) {
+            if (view != null && view.layered && previous != null
+                && previous.cell(0, 0, 0)[1] != transform.cell(0, 0, 0)[1]) invalidate();
+            return;
+        }
         boolean prepared = modelBasis != null;
         modelBasis = next;
         transformRevision++;

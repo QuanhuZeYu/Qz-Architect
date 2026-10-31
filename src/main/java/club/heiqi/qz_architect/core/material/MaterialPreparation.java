@@ -60,6 +60,9 @@ public final class MaterialPreparation {
     /** 同一页数量在服务器宿主线程取得，转移携带该库存版本，筛选覆盖整个查询。 */
     public static final class Page {
 
+        public final club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking tracking;
+        public final boolean remaining;
+        public final long unverified, unloaded, conflicts, unsupported;
         public final List<Item> rows;
         public final long containerRevision, unresolved;
         public final boolean locked, complete;
@@ -73,6 +76,22 @@ public final class MaterialPreparation {
         public Page(List<Item> rows, long containerRevision, long unresolved, boolean locked, String nextCursor,
             boolean complete, long revision, long processedCells, long totalCells, long processedExtras,
             long totalExtras, long processedMergeRows) {
+            this(rows, containerRevision, unresolved, locked, nextCursor, complete, revision, processedCells, totalCells,
+                processedExtras, totalExtras, processedMergeRows,
+                club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking.STATIC, false, 0, 0, 0, 0);
+        }
+
+        public Page(List<Item> rows, long containerRevision, long unresolved, boolean locked, String nextCursor,
+            boolean complete, long revision, long processedCells, long totalCells, long processedExtras,
+            long totalExtras, long processedMergeRows,
+            club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking tracking, boolean remaining,
+            long unverified, long unloaded, long conflicts, long unsupported) {
+            this.tracking = java.util.Objects.requireNonNull(tracking);
+            this.remaining = remaining;
+            this.unverified = unverified;
+            this.unloaded = unloaded;
+            this.conflicts = conflicts;
+            this.unsupported = unsupported;
             if (rows.size() > MaterialDemand.MAX_ROWS || containerRevision < 0
                 || unresolved < 0
                 || revision < 0

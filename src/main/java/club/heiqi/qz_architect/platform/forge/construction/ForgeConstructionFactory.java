@@ -25,7 +25,7 @@ public final class ForgeConstructionFactory {
     private ForgeConstructionFactory() {}
 
     public static BuildJob start(InstanceFacts facts, WorldServer world, BlueprintLibrary library,
-        MaterialContainer container, RoundProgress progress, ExecutorService worker, JobScheduler scheduler,
+        java.nio.file.Path progressRoot, MaterialContainer container, RoundProgress progress, ExecutorService worker, JobScheduler scheduler,
         SnapshotBudget budget, BuildJob.Listener listener) {
         club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent content = club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent
             .snapshot();
@@ -64,7 +64,9 @@ public final class ForgeConstructionFactory {
                 source.maximumCellBytes(),
                 java.util.Collections.singleton("forge:creative_block_source"),
                 content.semantics(),
-                message -> ServerRuntime.LOG.info("[construction-content] " + message)),
+                message -> ServerRuntime.LOG.info("[construction-content] " + message))
+                    .completionPath(facts.construction.tracking == club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking.STATIC
+                        ? club.heiqi.qz_architect.storage.construction.CompletionPages.file(progressRoot, facts) : null),
             stock,
             progress,
             worker,

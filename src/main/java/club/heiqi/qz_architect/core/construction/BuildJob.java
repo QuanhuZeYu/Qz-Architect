@@ -33,15 +33,30 @@ public final class BuildJob implements JobScheduler.Job {
         FAILED
     }
 
+    /** 已准入的完成页视图；宿主访问不产生磁盘 I/O，批次释放时归还页。 */
+    public interface Completion extends AutoCloseable {
+        boolean done();
+        void complete();
+        @Override
+        void close();
+    }
+
     public static final class Work {
 
         public final long ordinal, bytes;
         public final ConstructionData.Target target;
         public final ContentRecord content;
         public final ConstructionCapability capability;
+        public final Completion completion;
 
         public Work(long ordinal, ConstructionData.Target target, ContentRecord content,
             ConstructionCapability capability, long bytes) {
+            this(ordinal, target, content, capability, bytes, null);
+        }
+
+        public Work(long ordinal, ConstructionData.Target target, ContentRecord content,
+            ConstructionCapability capability, long bytes, Completion completion) {
+            this.completion = completion;
             this.ordinal = ordinal;
             this.target = Objects.requireNonNull(target);
             this.content = Objects.requireNonNull(content);
@@ -72,6 +87,10 @@ public final class BuildJob implements JobScheduler.Job {
     public interface Backend {
 
         void open() throws IOException;
+
+        default void checkpoint() throws IOException {}
+        default boolean ready() { return true; }
+        default void onReady(Runnable wake) {}
 
         long rows();
 
@@ -164,6 +183,7 @@ public final class BuildJob implements JobScheduler.Job {
         this.facts = facts;
         this.source = Objects.requireNonNull(source);
         this.backend = Objects.requireNonNull(backend);
+        backend.onReady(() -> scheduler.wake(this));
         this.materials = Objects.requireNonNull(materials);
         this.progress = Objects.requireNonNull(progress);
         this.scheduler = Objects.requireNonNull(scheduler);
@@ -287,6 +307,15 @@ public final class BuildJob implements JobScheduler.Job {
         scheduler.wake(this);
     }
 
+    private boolean checkpointRequested;
+    private RestoreWorkerLane.Ticket<Void> checkpoint;
+
+    public void checkpoint() {
+        if (settled() || detached) return;
+        checkpointRequested = true;
+        scheduler.wake(this);
+    }
+
     public void refreshMeasurement() {
         measurement.stamp();
     }
@@ -351,6 +380,15 @@ public final class BuildJob implements JobScheduler.Job {
     private JobStep advanceOne(long deadline) {
         try {
             if (settled() || detached) return JobStep.DONE;
+            if (checkpoint != null && checkpoint.result.isDone()) {
+                RestoreWorkerLane.Ticket<Void> saved = checkpoint;
+                checkpoint = null;
+                receive(saved);
+            }
+            if (checkpointRequested && checkpoint == null && opened && state == State.RUNNING) {
+                checkpointRequested = false;
+                checkpoint = lane.submit(() -> { backend.checkpoint(); return null; }, v -> false, 2, true, false);
+            }
             if (state == State.STOPPING) return closeStep();
             if (!buildOn) return JobStep.WAIT;
             if (!opened) {
@@ -427,6 +465,7 @@ public final class BuildJob implements JobScheduler.Job {
     }
 
     private void prefetch() throws IOException {
+        if (!backend.ready()) return;
         if (preparing == null) preparing = new Batch();
         if (preparing.reading != null || preparing.segment != null) return;
         if (preparing.minimum > budget.limit()) throw new IOException("单项生存建造资料超过当前快照额度");
@@ -463,7 +502,7 @@ public final class BuildJob implements JobScheduler.Job {
                 skipped,
                 references);
         }, segment -> {
-            boolean again = state == State.RUNNING && !segment.exhausted
+            boolean again = state == State.RUNNING && backend.ready() && !segment.exhausted
                 && segment.rows.isEmpty()
                 && Math.max(1, segment.minimum) <= held;
             if (again) readContinuations++;
@@ -474,6 +513,11 @@ public final class BuildJob implements JobScheduler.Job {
 
     /** 每项独立核对与结算；预期缺口结束该项，读取失败与写入结果未知停止整轮并保留现场和预扣。 */
     private boolean advanceConstruction(Work item, long deadline) {
+        if (facts.construction.tracking == ConstructionConfig.Tracking.STATIC
+            && item.completion != null && item.completion.done()) {
+            progress.complete(item.ordinal);
+            return true;
+        }
         if (item.capability == null) {
             blocked(ConstructionData.Status.UNSUPPORTED, item, "尚无内容安装解释");
             return true;
@@ -490,6 +534,7 @@ public final class BuildJob implements JobScheduler.Job {
         ConstructionCapability.Plan plan = item.capability
             .plan(item.content, current, ConstructionStatus.Mode.SURVIVAL, false);
         if (plan.result.status == ConstructionData.Status.SATISFIED) {
+            if (item.completion != null) item.completion.complete();
             progress.complete(item.ordinal);
             satisfiedOnCheck = Math.incrementExact(satisfiedOnCheck);
             return true;
@@ -526,6 +571,7 @@ public final class BuildJob implements JobScheduler.Job {
             account(plan.action, outcome);
             complete = outcome.completed;
             if (complete) {
+                if (item.completion != null) item.completion.complete();
                 progress.complete(item.ordinal);
                 placedActions = Math.incrementExact(placedActions);
             } else blocked(ConstructionData.Status.CONFLICT, item, outcome.reason);
@@ -594,6 +640,8 @@ public final class BuildJob implements JobScheduler.Job {
     }
 
     private void release(Batch batch) {
+        if (batch.segment != null) for (Work row : batch.segment.rows)
+            if (row.completion != null) row.completion.close();
         budget.release(batch.held);
         batch.held = 0;
         batch.segment = null;
@@ -663,11 +711,14 @@ public final class BuildJob implements JobScheduler.Job {
             CompletableFuture<?> readingResult = preparing == null || preparing.reading == null
                 ? CompletableFuture.completedFuture(null)
                 : preparing.reading.result;
-            CompletableFuture.allOf(openingResult, readingResult)
+            CompletableFuture<?> checkpointResult = checkpoint == null ? CompletableFuture.completedFuture(null)
+                : checkpoint.result;
+            CompletableFuture.allOf(openingResult, readingResult, checkpointResult)
                 .whenComplete((ignored, error) -> {
                     cleanup = lane.submit(() -> {
                         try {
                             if (opening != null) shutdownResult(opening);
+                            if (checkpoint != null) shutdownResult(checkpoint);
                             if (preparing != null && preparing.reading != null) {
                                 shutdownResult(preparing.reading);
                                 publishReading(preparing);

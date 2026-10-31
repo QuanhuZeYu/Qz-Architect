@@ -82,7 +82,10 @@ public final class PreviewBackend {
             }
             while (entityCursor < part.entities.size()) {
                 if (System.nanoTime() >= deadlineNanos) return false;
-                entity(orientation.target.entities.get(entityCursor++));
+                PreviewPart.EntityMark source = part.entities.get(entityCursor);
+                PreviewPart.EntityMark target = orientation.target.entities.get(entityCursor++);
+                // 实体按共同 point 变换后的连续锚点世界层归属，不套用方块 cell 的负轴偏移。
+                if (session.visibleEntity(source.x, source.y, source.z)) entity(target);
             }
             // 邻域也经过实际外观解释；未知内容成为占位后，跨分区边界同样提供遮挡。
             if (halo == null) halo = part.neighbors.entrySet()
@@ -91,7 +94,7 @@ public final class PreviewBackend {
                 if (System.nanoTime() >= deadlineNanos) return false;
                 Map.Entry<PreviewPart.Key, club.heiqi.qz_architect.core.content.ContentRecord> entry = halo.next();
                 PreviewPart.Key key = entry.getKey();
-                if (!opaque.containsKey(key) && adjacent(key))
+                if (session.visibleCell(key.x, key.y, key.z) && !opaque.containsKey(key) && adjacent(key))
                     model(new PreviewPart.Cell(key.x, key.y, key.z, entry.getValue()));
             }
             if (placeholders != null) {
@@ -161,7 +164,8 @@ public final class PreviewBackend {
             club.heiqi.qz_architect.client.appearance.AppearanceMesh model = null;
             if (problem == null && faces.size() >= faceLimit) problem = "当前图形工作集容量不足，局部以占位显示";
             if (problem == null) try {
-                model = appearance.compile(orientation.target, target, terrain);
+                // 分层时先保留模型内部面，再按可见主体及 halo 统一裁剪剖面。
+                model = appearance.compile(orientation.target, target, terrain && (session.view == null || !session.view.layered));
                 if (model != null && model.getQuadCount() > faceLimit - faces.size()) {
                     model = null;
                     problem = "单格外观超过当前图形工作集容量，保留语义并显示占位";
@@ -200,6 +204,7 @@ public final class PreviewBackend {
         }
 
         private void cell(PreviewPart.Cell cell) {
+            if (!session.visibleCell(cell.x, cell.y, cell.z)) return;
             PreviewPart.Key key = new PreviewPart.Key(cell.x, cell.y, cell.z);
             club.heiqi.qz_architect.client.appearance.AppearanceMesh model = model(cell);
             if (model == null) {

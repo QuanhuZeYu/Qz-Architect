@@ -276,8 +276,16 @@ final class InstanceInteraction implements AutoCloseable {
             reverse,
             previous.chunkSlices,
             previous.force,
-            previous.retainConnections);
+            previous.retainConnections,
+            previous.tracking);
         submit("order_saving", "order_saved", reply -> session.configureConstruction(id, next, reply));
+    }
+
+    void tracking(ConstructionConfig.Tracking tracking) {
+        poll();
+        if (!canConfigure() || facts.get().construction.tracking == tracking) return;
+        ConstructionConfig config = facts.get().construction.withTracking(tracking);
+        submit("order_saving", "order_saved", reply -> session.configureConstruction(id, config, reply));
     }
 
     private void submit(String pending, String success, Consumer<Consumer<SingleplayerSession.Outcome<UUID>>> action) {

@@ -34,12 +34,14 @@ final class SurvivalBuildService {
     private final JobScheduler scheduler;
     private final SnapshotBudget budget;
     private final InstanceMaterialData data;
+    private final java.nio.file.Path progressRoot;
     private final Map<UUID, BuildJob> jobs = new LinkedHashMap<>();
     private UUID active;
     private final Set<UUID> dirty = new LinkedHashSet<>();
 
     SurvivalBuildService(MinecraftServer server, SingleplayerSession session, Supplier<EntityPlayerMP> owner,
-        ExecutorService worker, JobScheduler scheduler, SnapshotBudget budget, InstanceMaterialData data) {
+        ExecutorService worker, JobScheduler scheduler, SnapshotBudget budget, InstanceMaterialData data,
+        java.nio.file.Path progressRoot) {
         this.server = server;
         this.session = session;
         this.owner = owner;
@@ -47,6 +49,7 @@ final class SurvivalBuildService {
         this.scheduler = scheduler;
         this.budget = budget;
         this.data = data;
+        this.progressRoot = progressRoot;
     }
 
     boolean busy(UUID id) {
@@ -67,19 +70,27 @@ final class SurvivalBuildService {
             facts,
             server.worldServerForDimension(facts.dimension),
             library,
+            progressRoot,
             data.container(facts.id),
-            new RoundProgress(UUID.randomUUID()),
+            new RoundProgress(UUID.randomUUID(), false),
             worker,
             scheduler,
             budget,
             new BuildJob.Listener() {
 
                 private boolean reported;
+                private long completed;
 
                 @Override
                 public void changed(BuildJob changed) {
                     dirty.add(facts.id);
                     data.markDirty();
+                    long confirmed = changed.progress.snapshot().completed;
+                    if (facts.construction.tracking == club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking.STATIC
+                        && confirmed != completed) {
+                        completed = confirmed;
+                        changed.checkpoint();
+                    }
                     if (changed.settled() && !reported) {
                         reported = true;
                         reportResult(facts.id, changed);
@@ -190,6 +201,12 @@ final class SurvivalBuildService {
         if (job.otherBlocked() > 0)
             ServerRuntime.LOG.info("[construction-blocked] instance=" + instance + " other=" + job.otherBlocked());
         if (job.failure() != null) ServerRuntime.LOG.error("生存建造失败 instance=" + instance, job.failure());
+    }
+
+    void checkpoint(net.minecraft.world.WorldServer world) {
+        for (BuildJob job : jobs.values()) if (!job.settled() && job.facts.dimension == world.provider.dimensionId
+            && job.facts.construction.tracking == club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking.STATIC)
+            job.checkpoint();
     }
 
     CompletableFuture<Void> close() {

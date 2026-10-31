@@ -49,6 +49,7 @@ final class InstancePage {
     }
 
     static InstancePanel panel(ScenePageContext page, ClientRuntime client, UUID instance, Runnable leave) {
+        client.workspace().select(instance);
         return new InstancePanel(page, new GamePort(client), instance, ToolText::trackedText, leave);
     }
 
@@ -143,6 +144,14 @@ final class InstancePage {
         public SingleplayerSession session() {
             return session;
         }
+
+        @Override
+        public club.heiqi.qz_architect.client.ClientInstanceWorkspace workspace() {
+            return client.workspace();
+        }
+
+        @Override
+        public boolean canAssist() { return current(); }
 
         @Override
         public int dimension() {

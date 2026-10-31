@@ -19,6 +19,24 @@ import club.heiqi.qz_architect.core.storage.ContentReader;
  */
 public final class MaterialDemandResolver {
 
+    /** 材料仍由原能力解算，选择器只决定对应目标单元的剩余口径。null 表示等待宿主观测。 */
+    public interface Selection extends AutoCloseable {
+        String key();
+        default String basis() { return key(); }
+        Resolution select(ContentReader reader, long x, long y, long z, Unit unit, Resolution full) throws IOException;
+        default Resolution extra(Resolution full) { return full.rows.isEmpty() ? full : full.uncertain(); }
+        default boolean waiting() { return false; }
+        default Resolution poll() { return null; }
+        default boolean pending() { return false; }
+        default boolean invalid() { return false; }
+        club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking tracking();
+        default long unloaded() { return 0; }
+        default long conflicts() { return 0; }
+        default long unsupported() { return 0; }
+        @Override
+        void close() throws IOException;
+    }
+
     public interface Capability {
 
         Resolution resolve(Unit unit) throws IOException;
@@ -53,8 +71,15 @@ public final class MaterialDemandResolver {
         public final ContentRecord content;
         /** 已有能力的有界单次上下文；自由组合沿 Leaves 逐叶消费，不在此展开全树。 */
         public final List<Member> members;
+        public final club.heiqi.qz_architect.core.construction.ConstructionData.Target target;
 
         public Unit(ContentRecord content, List<Member> members) {
+            this(content, members, null);
+        }
+
+        public Unit(ContentRecord content, List<Member> members,
+            club.heiqi.qz_architect.core.construction.ConstructionData.Target target) {
+            this.target = target;
             this.content = Objects.requireNonNull(content);
             if (members.size() > 64) throw new IllegalArgumentException("材料语义组超过组成上限");
             this.members = Collections.unmodifiableList(new ArrayList<>(members));
@@ -98,13 +123,32 @@ public final class MaterialDemandResolver {
 
         public final List<MaterialDemand.Row> rows;
         public final boolean resolved;
+        /** 已安装主体后仍需核对的附加语义；旧能力未声明拆分时保留全部需求。 */
+        public final List<MaterialDemand.Row> additional;
+        public final boolean separated;
 
         public Resolution(List<MaterialDemand.Row> rows, boolean resolved) {
+            this(rows, resolved, null);
+        }
+
+        public Resolution(List<MaterialDemand.Row> rows, boolean resolved, List<MaterialDemand.Row> additional) {
+            separated = additional != null;
+            this.additional = additional == null ? Collections.emptyList()
+                : Collections.unmodifiableList(new ArrayList<>(additional));
             if (rows.size() > MaterialDemand.MAX_ROWS) throw new IllegalArgumentException("单个语义单元材料超过上限");
             ArrayList<MaterialDemand.Row> copy = new ArrayList<>(rows);
             for (MaterialDemand.Row row : copy) Objects.requireNonNull(row);
             this.rows = Collections.unmodifiableList(copy);
             this.resolved = resolved;
+        }
+
+        public Resolution afterPlacement() {
+            if (!separated) return rows.isEmpty() ? this : new Resolution(rows, false);
+            return new Resolution(additional, resolved && additional.isEmpty(), additional);
+        }
+
+        public Resolution uncertain() {
+            return new Resolution(rows, false, separated ? additional : null);
         }
 
         public static Resolution unresolved() {

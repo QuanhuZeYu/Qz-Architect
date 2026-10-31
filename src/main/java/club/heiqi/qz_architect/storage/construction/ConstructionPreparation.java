@@ -14,12 +14,12 @@ import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
 
 /** 记录帧先准入解码，再逐条按解释器声明准入投影；现场工作集由施工后台独立预留。 */
-final class ConstructionPreparation {
+public final class ConstructionPreparation {
 
     // 每个组成格包括Target、成员包装、Work和批列表引用；正文与解释结果另按实际保留值计费。
-    static final long TARGET_BYTES = 320;
+    public static final long TARGET_BYTES = 320;
 
-    ConstructionPreparation() {}
+    public ConstructionPreparation() {}
 
     private ConstructionData.Target pending;
     private ContentRecord outer;
@@ -30,12 +30,20 @@ final class ConstructionPreparation {
         return group == null ? outer == null ? 0 : recordBytes(outer) : group.retainedBytes();
     }
 
-    void clear() {
+    public void clear() {
         if (group != null) group.close();
         group = null;
         outer = null;
         pending = null;
         groupReady = false;
+    }
+
+    /** 材料与施工共用帧元信息准入，适配层不绕过后台本体读取器。 */
+    public ConstructionData.Prepared prepare(club.heiqi.qz_architect.core.storage.ContentReader reader,
+        ConstructionData.Target candidate, long available, long structures, ConstructionData.Interpreter interpreter,
+        SpatialTransform transform, long deadline) throws IOException {
+        if (!(reader instanceof BodyReader)) throw new IOException("目标准备需要可声明帧上界的本体读取器");
+        return prepare((BodyReader) reader, candidate, available, structures, interpreter, transform, deadline);
     }
 
     private static final class NeedsBytes extends IOException {

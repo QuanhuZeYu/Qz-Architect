@@ -88,12 +88,13 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
     private final ConcurrentLinkedQueue<Runnable> messages = new ConcurrentLinkedQueue<>();
     private final JobScheduler scheduler = new JobScheduler();
     private final SnapshotBudget snapshotBudget = new SnapshotBudget(scheduler, 8L * 1024 * 1024);
-    private final ForgeJobDriver driver = new ForgeJobDriver(scheduler, this::pump);
+    private final ForgeJobDriver driver = new ForgeJobDriver(scheduler, this::pump, this::checkpoint);
     private final VanillaCaptureAdapter adapter = new VanillaCaptureAdapter();
     private final Map<UUID, CaptureJob> jobs = new LinkedHashMap<>();
     private final ArrayDeque<Runnable> mutations = new ArrayDeque<>();
     private boolean mutationUnknown;
     private final SingleplayerBlueprintStore store;
+    private final Path progressRoot;
     private final SingleplayerSession session;
     private final CreativeRestoreService restores;
     private final MaterialDemandService materialDemands;
@@ -125,6 +126,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
                 UUID.randomUUID()
                     .toString());
         store = new SingleplayerBlueprintStore(root);
+        progressRoot = root.resolve("instance-progress");
         session = new SingleplayerSession(cards, this::command, this::post, this);
         restores = new CreativeRestoreService(
             server,
@@ -143,6 +145,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         FMLCommonHandler.instance()
             .bus()
             .register(driver);
+        net.minecraftforge.common.MinecraftForge.EVENT_BUS.register(driver);
         final SingleplayerBlueprintStore.LoadSession[] loading = { null };
         final BlueprintLibrary[] opening = { null };
         metadataWorker.executeSlices(() -> {
@@ -239,6 +242,10 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         if (!available() || !session.ready()) throw new IllegalArgumentException("单人世界正在准备或会话已关闭");
     }
 
+    private void checkpoint(net.minecraft.world.WorldServer world) {
+        if (!closed && survival != null) survival.checkpoint(world);
+    }
+
     private void pump(long deadline) {
         if (closed) {
             if (restores.closeHost(deadline)) FMLCommonHandler.instance()
@@ -260,6 +267,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         if (!closed && capturesDirty.getAndSet(false)) publishCaptures();
         if (!closed) restores.pump();
         if (!closed && survival != null) survival.pump();
+        if (!closed) materialDemands.pumpHost(deadline);
     }
 
     private void publishCaptures() {
@@ -889,7 +897,8 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
             constructionWorker,
             scheduler,
             snapshotBudget,
-            materialData);
+            materialData,
+            progressRoot);
     }
 
     private boolean constructionBusy(UUID id) {
@@ -928,7 +937,9 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
             },
             owner(),
             library.file(fixed.content.id),
-            () -> changing || constructionBusy(id)).read(query, filter, cursor, reply);
+            () -> changing || constructionBusy(id),
+            server.worldServerForDimension(fixed.dimension),
+            progressRoot).read(query, filter, cursor, reply);
         return subscription::close;
     }
 
@@ -965,14 +976,22 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
 
     private void createMaterials(UUID id, InstanceFacts fixed, String key, long amount, long revision,
         Consumer<Outcome<club.heiqi.qz_architect.core.instance.Materials.Result>> reply) {
-        new CreativeMaterialSupply(materialDemands, materialData, scheduler, () -> {
+        InstanceDemandSelection selection = materialDemands.selection(fixed,
+            server.worldServerForDimension(fixed.dimension), progressRoot);
+        try {
+            new CreativeMaterialSupply(materialDemands, materialData, scheduler, () -> {
             requireReady();
             InstanceFacts current = instance(id);
             authorize(current);
             if (!owner().capabilities.isCreativeMode) throw new IllegalArgumentException("创造补料需要当前玩家处于创造模式");
             if (changing || constructionBusy(id)) throw new IllegalArgumentException("请先停止实例建造并等待收尾再存取材料");
             return current;
-        }, library.file(fixed.content.id), key, amount, revision, reply).start();
+        }, library.file(fixed.content.id),
+            selection, key, amount, revision, reply).start();
+        } catch (RuntimeException | Error failure) {
+            selection.retireHost();
+            throw failure;
+        }
     }
 
     @Override
@@ -1004,8 +1023,11 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         }
         try {
             java.util.List<MaterialDemand.Row> candidates = materialSupply.candidates(owner());
-            materialDemands.matching(library.file(fixed.content.id), fixed.content, candidates, outcome -> {
+            InstanceDemandSelection selection = materialDemands.selection(fixed,
+                server.worldServerForDimension(fixed.dimension), progressRoot);
+            materialDemands.matching(library.file(fixed.content.id), fixed.content, selection, candidates, outcome -> {
                 if (!outcome.success()) {
+                    selection.retireHost();
                     reply.accept(Outcome.failed(outcome.error));
                     return;
                 }
@@ -1015,6 +1037,8 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
                     authorize(current);
                     if (current.revision != fixed.revision || !current.content.equals(fixed.content)
                         || !current.contentAvailable()) throw new IllegalArgumentException("实例已变化，请刷新后补充材料");
+                    if (selection.invalid() || outcome.value.unverified != 0 || outcome.value.unloaded != 0)
+                        throw new IllegalArgumentException("仍有待校验、未加载或已变化内容，请刷新后补料");
                     reply.accept(
                         Outcome.ok(
                             materialSupply.replenish(
@@ -1030,6 +1054,8 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
                     reply.accept(Outcome.failed("实例自动补充失败：" + failure.getMessage()));
                 } catch (IllegalArgumentException failure) {
                     reply.accept(Outcome.failed(failure.getMessage()));
+                } finally {
+                    selection.retireHost();
                 }
             });
         } catch (IOException failure) {
@@ -1196,6 +1222,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
             ? java.util.concurrent.CompletableFuture.completedFuture(null)
             : survival.close();
         materialDemands.close();
+        net.minecraftforge.common.MinecraftForge.EVENT_BUS.unregister(driver);
         if (finalShutdown || restores.closeHost(System.nanoTime() + ForgeJobDriver.budgetNanos()))
             FMLCommonHandler.instance()
                 .bus()

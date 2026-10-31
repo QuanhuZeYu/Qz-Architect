@@ -30,6 +30,8 @@ final class PreviewWorkset {
     private long viewRevision = Long.MIN_VALUE;
     private double range, eyeX, eyeY, eyeZ;
     private long nx, ny, nz;
+    private final long[] lower = new long[3], upper = new long[3];
+    private InstanceView view;
     private boolean exploring;
 
     void update(PreviewSession session, PreviewBackend backend, double x, double y, double z, float lookYaw,
@@ -40,7 +42,7 @@ final class PreviewWorkset {
         int nextYaw = Math.floorMod((int) Math.floor(lookYaw / 10), 36), nextPitch = (int) Math.floor(lookPitch / 10);
         faceBudget = faces;
         long nextView = backend.viewRevision();
-        if (viewRevision != nextView || transform != session.transform
+        if (viewRevision != nextView || view != session.view || transform != session.transform
             || px != cx
             || py != cy
             || pz != cz
@@ -49,6 +51,7 @@ final class PreviewWorkset {
             || range != distance
             || capacity != limit) {
             viewRevision = nextView;
+            view = session.view;
             transform = session.transform;
             cx = px;
             cy = py;
@@ -67,8 +70,11 @@ final class PreviewWorkset {
             visited.clear();
             preparing.clear();
             explored = 0;
-            exploring = limit > 0;
-            if (exploring) add(clamp(px, nx), clamp(py, ny), clamp(pz, nz));
+            exploring = limit > 0 && range(session);
+            if (exploring) add(
+                Math.max(lower[0], Math.min(upper[0], px)),
+                Math.max(lower[1], Math.min(upper[1], py)),
+                Math.max(lower[2], Math.min(upper[2], pz)));
             else publish(session);
         }
         // 每次探索有时间与数量双边界，转身或跨区时复用旧几何直到新需求发布。
@@ -98,11 +104,35 @@ final class PreviewWorkset {
         return (size - 1) / PreviewPart.EDGE + 1;
     }
 
-    private static long clamp(long value, long count) {
-        return Math.max(0, Math.min(count - 1, value));
+    /** 世界 Y 是带符号轴置换中的单一来源轴，直接从可见层播种，避免扫描隐藏层。 */
+    private boolean range(PreviewSession session) {
+        java.util.Arrays.fill(lower, 0);
+        upper[0] = nx - 1;
+        upper[1] = ny - 1;
+        upper[2] = nz - 1;
+        if (view == null || !view.layered) return true;
+        long[] first = transform.cell(0, 0, 0);
+        long[] last = transform.cell(session.sx - 1, session.sy - 1, session.sz - 1);
+        int basis = transform.basis()[1], axis = Math.abs(basis) - 1;
+        // 负轴上的整数实体锚点可落在其来源格上界，连同邻分区和结构顶端一起保留。
+        long worldMaximum = Math.max(first[1], last[1]);
+        if (basis < 0) worldMaximum = Math.addExact(worldMaximum, 1);
+        long min = Math.max(view.minY, Math.min(first[1], last[1]));
+        long max = Math.min(view.maxY, worldMaximum);
+        if (min > max) return false;
+        long a = transform.inverseCell(first[0], min, first[2])[axis];
+        long b = transform.inverseCell(first[0], max, first[2])[axis];
+        long[] sizes = { session.sx, session.sy, session.sz };
+        long sourceMinimum = Math.max(0, Math.min(a, b));
+        long sourceMaximum = Math.min(sizes[axis] - 1, Math.addExact(Math.max(a, b), basis < 0 ? 1 : 0));
+        if (sourceMinimum > sourceMaximum) return false;
+        lower[axis] = Math.floorDiv(sourceMinimum, PreviewPart.EDGE);
+        upper[axis] = Math.floorDiv(sourceMaximum, PreviewPart.EDGE);
+        return true;
     }
 
     private void add(long x, long y, long z) {
+        if (x < lower[0] || x > upper[0] || y < lower[1] || y > upper[1] || z < lower[2] || z > upper[2]) return;
         PreviewPart.Key key = new PreviewPart.Key(x, y, z);
         if (!visited.add(key)) return;
         double[] a = transform.point(x * PreviewPart.EDGE, y * PreviewPart.EDGE, z * PreviewPart.EDGE);

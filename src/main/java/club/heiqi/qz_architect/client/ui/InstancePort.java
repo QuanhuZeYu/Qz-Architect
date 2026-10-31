@@ -13,6 +13,10 @@ interface InstancePort {
 
     SingleplayerSession session();
 
+    club.heiqi.qz_architect.client.ClientInstanceWorkspace workspace();
+
+    default boolean canAssist() { return false; }
+
     int dimension();
 
     boolean current();

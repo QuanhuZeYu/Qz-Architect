@@ -176,6 +176,26 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             current.problem);
     }
 
+    /** 观察不申请票据、不触发加载；支撑及成员邻域未加载时返回未知。 */
+    public Actual observeLoaded(Target target) throws IOException {
+        requireHost();
+        List<Target> members = new ArrayList<>();
+        members.add(target);
+        members.addAll(target.members);
+        for (Target member : members) {
+            int[] p = position(member);
+            for (int x = (p[0] - 1) >> 4; x <= (p[0] + 1) >> 4; x++)
+                for (int z = (p[2] - 1) >> 4; z <= (p[2] + 1) >> 4; z++)
+                    if (!world.getChunkProvider().chunkExists(x, z)) return null;
+        }
+        Actual current = at(target, position(target));
+        if (target.members.isEmpty()) return current;
+        List<Actual> observed = new ArrayList<>();
+        for (Target member : target.members) observed.add(at(member, position(member)));
+        return new Actual(target, current.identity, current.state, current.sourceToken, current.tileEntity,
+            current.solidSupport, observed, current.replaceable, current.problem);
+    }
+
     private static boolean same(Actual a, Actual b) {
         return a.identity.equals(b.identity) && java.util.Objects.equals(a.state, b.state)
             && a.sourceToken == b.sourceToken

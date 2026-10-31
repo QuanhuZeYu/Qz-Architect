@@ -211,7 +211,7 @@ final class InstanceMaterialService {
         return rows;
     }
 
-    /** 整份蓝图需求减精确库存；先完成所有可失败的计划，再统一更新容器和玩家背包。 */
+    /** 当前模式剩余需求减精确库存；计划全部完成后统一更新容器和玩家背包。 */
     Materials.Result replenish(InstanceFacts facts, EntityPlayerMP player, long revision, boolean locked,
         MaterialDemand.Page demand) throws IOException {
         return replenish(facts, player, revision, locked, demand, null, Long.MAX_VALUE);

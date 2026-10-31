@@ -56,8 +56,10 @@ final class MaterialDetailView {
             () -> MaterialBackpackView
                 .details(text, item.get().material.damage, item.get().material.dataBytes() > 0, item.get().key),
             true);
-        ui.text(body, () -> text.text(MaterialPreparationView.state(item.get())), false);
-        MaterialPreparationView.metrics(ui, text, body, item);
+        ui.text(body, () -> text.text(model.reference.get() ? "materials_reference_hint"
+            : MaterialPreparationView.state(item.get())), false);
+        MaterialPreparationView.metrics(ui, text, body, item,
+            () -> model.snapshot.get() != null && model.snapshot.get().remaining, model.reference);
         ui.label(body, "preparation_scope_hint", true);
         SceneNode quantityLabel = ui.label(body, "preparation_quantity", false);
         body.add(

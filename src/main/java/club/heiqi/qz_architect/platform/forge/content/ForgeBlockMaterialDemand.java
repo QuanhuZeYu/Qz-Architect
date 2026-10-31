@@ -44,6 +44,7 @@ public final class ForgeBlockMaterialDemand {
 
             @Override
             public Resolution resolveAt(ContentReader reader, long x, long y, long z, Unit unit) throws IOException {
+                if (unit.target != null) return ForgeBlockMaterialDemand.resolve(unit, fixed);
                 Target target = ConstructionTargets
                     .resolve(reader, new Target(x, y, z, unit.content.ref), unit.content, fixed, SOURCE);
                 List<Target> group = target.members.isEmpty() ? Collections.singletonList(target) : target.members;
@@ -87,6 +88,19 @@ public final class ForgeBlockMaterialDemand {
 
     private static Resolution resolve(Unit unit, club.heiqi.qz_architect.core.content.ContentSemantics fixed)
         throws IOException {
+        if (unit.target != null) {
+            Target target = unit.target;
+            List<Target> group = target.members.isEmpty() ? Collections.singletonList(target) : target.members;
+            List<Member> members = new ArrayList<>();
+            List<Interpretation> contents = new ArrayList<>();
+            for (Target member : group) {
+                members.add(new Member(member.x, member.y, member.z, "", member.content));
+                contents.add(member.interpretation);
+            }
+            Resolution result = resolveGroup(members, contents);
+            return result.resolved && target.interpretation != null && !target.interpretation.primary()
+                ? Resolution.empty() : result;
+        }
         if (unit.members.isEmpty()) {
             Interpretation content = fixed.interpret(unit.content, SOURCE);
             return fixed.requiresSource(unit.content) || content != null && content.hasCompanion
@@ -101,6 +115,7 @@ public final class ForgeBlockMaterialDemand {
     private static Resolution resolveGroup(List<Member> members, List<Interpretation> contents) throws IOException {
         List<MaterialDemand.Row> rows = new ArrayList<>();
         boolean resolved = true;
+        List<MaterialDemand.Row> additional = new ArrayList<>();
         for (int index = 0; index < members.size(); index++) {
             Interpretation content = contents.get(index);
             if (content != null && content.hasCompanion && !hasCompanion(members, contents, index))
@@ -108,9 +123,10 @@ public final class ForgeBlockMaterialDemand {
             Resolution result = resolve(content);
             resolved &= result.resolved;
             rows.addAll(result.rows);
+            additional.addAll(result.separated ? result.additional : result.rows);
             if (rows.size() > MaterialDemand.MAX_ROWS) throw new IOException("组成材料超过单元额度");
         }
-        return new Resolution(rows, resolved);
+        return new Resolution(rows, resolved, additional);
     }
 
     private static boolean hasCompanion(List<Member> members, List<Interpretation> contents, int index) {
@@ -132,6 +148,7 @@ public final class ForgeBlockMaterialDemand {
         List<MaterialDemand.Row> rows = new ArrayList<>();
         for (Material material : content.materials)
             rows.add(new MaterialDemand.Row(material.identity, material.damage, material.count));
+        List<MaterialDemand.Row> additional = new ArrayList<>();
         boolean inventoryResolved = true;
         for (String field : new String[] { "ordinary_inventory", "inventory" }) {
             if (field.equals("ordinary_inventory")
@@ -143,6 +160,7 @@ public final class ForgeBlockMaterialDemand {
                 Resolution result = club.heiqi.qz_architect.content.vanilla.InventoryMaterialDemand
                     .resolveInventory(inventory, ForgeInventoryMaterialItems::resolve);
                 rows.addAll(result.rows);
+                additional.addAll(result.rows);
                 inventoryResolved &= result.resolved;
             }
         }
@@ -151,7 +169,10 @@ public final class ForgeBlockMaterialDemand {
         if (record != null) {
             MaterialDemand.Row row = ForgeInventoryMaterialItems.resolve(record);
             if (row == null) inventoryResolved = false;
-            else rows.add(row);
+            else {
+                rows.add(row);
+                additional.add(row);
+            }
         }
         club.heiqi.qz_architect.core.content.SemanticValue fluids = club.heiqi.qz_architect.core.content.SemanticFields
             .get(content.state, "fluids");
@@ -160,6 +181,7 @@ public final class ForgeBlockMaterialDemand {
         return new Resolution(
             Collections.unmodifiableList(rows),
             inventoryResolved && content.semanticComplete
-                && club.heiqi.qz_architect.core.content.SemanticFields.get(content.state, "material_gap") == null);
+                && club.heiqi.qz_architect.core.content.SemanticFields.get(content.state, "material_gap") == null,
+            additional);
     }
 }
