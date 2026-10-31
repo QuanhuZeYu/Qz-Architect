@@ -1,10 +1,12 @@
 package club.heiqi.qz_architect.platform.forge.construction;
 
 import java.io.IOException;
+
 import net.minecraft.world.chunk.storage.ExtendedBlockStorage;
 
 /** 使用当前宿主的独立存储验证状态保真；每个用途持有自己的实例。 */
 final class ForgeMetadataStorage {
+
     private final ExtendedBlockStorage scratch = new ExtendedBlockStorage(0, false);
 
     void require(String identity, int metadata) throws IOException {

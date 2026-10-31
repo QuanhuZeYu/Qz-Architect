@@ -13,16 +13,18 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
-import club.heiqi.qz_architect.platform.forge.content.ForgeBlockMaterialDemand;
+
+import club.heiqi.qz_architect.content.vanilla.InventoryMaterialDemand;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.qz_architect.core.material.MaterialDemandResolver;
 import club.heiqi.qz_architect.core.tool.SingleplayerSession.Outcome;
-import club.heiqi.qz_architect.content.vanilla.InventoryMaterialDemand;
+import club.heiqi.qz_architect.platform.forge.content.ForgeBlockMaterialDemand;
 import club.heiqi.qz_architect.storage.material.MaterialDemandCache;
 
 /** 宿主冻结授权和输入；单个工作泵轮转内容，同内容共享计算，回执只保留每个查询的最新一页。 */
 final class MaterialDemandService implements AutoCloseable {
+
     private static final int MAX_PENDING = 4, MAX_INVALIDATIONS = 16, MAX_KEYS = 256, MAX_WORK = 2048;
     private static final long SLICE_NANOS = 8_000_000L;
     private final SessionWorker worker;
@@ -41,74 +43,156 @@ final class MaterialDemandService implements AutoCloseable {
     private int turn;
     private boolean invalidateAll, pumpQueued, deliveryQueued;
     private volatile boolean closed;
+
     MaterialDemandService(Path directory, SessionWorker worker, Consumer<Runnable> post, BooleanSupplier active) {
-        this.directory = directory; this.worker = worker; this.post = post; this.active = active;
+        this.directory = directory;
+        this.worker = worker;
+        this.post = post;
+        this.active = active;
         blocks.refresh(resolver);
-        InventoryMaterialDemand.register(resolver, club.heiqi.qz_architect.platform.forge.content.ForgeInventoryMaterialItems::resolve);
+        InventoryMaterialDemand
+            .register(resolver, club.heiqi.qz_architect.platform.forge.content.ForgeInventoryMaterialItems::resolve);
         // 创造复原来源附件承载主体凭据，材料需求由主体解释。
-        resolver.register(club.heiqi.qz_architect.core.content.ContentRecord.ANNEX, "forge:creative_block_source", "qz:forge", null,
+        resolver.register(
+            club.heiqi.qz_architect.core.content.ContentRecord.ANNEX,
+            "forge:creative_block_source",
+            "qz:forge",
+            null,
             unit -> MaterialDemandResolver.Resolution.empty());
         cache = newCache();
     }
+
     private MaterialDemandCache newCache() {
-        return new MaterialDemandCache(directory,
-            () -> !closed && active.getAsBoolean() && readingRevision == contentRevision.get() && blocks.current(), resolver::revision);
+        return new MaterialDemandCache(
+            directory,
+            () -> !closed && active.getAsBoolean() && readingRevision == contentRevision.get() && blocks.current(),
+            resolver::revision);
     }
+
     private void refreshBlocks() {
         if (blocks.current()) return;
         blocks.refresh(resolver);
         synchronized (lock) {
-            contentRevision.incrementAndGet(); invalidations.clear(); invalidateAll = true; scheduleLocked();
+            contentRevision.incrementAndGet();
+            invalidations.clear();
+            invalidateAll = true;
+            scheduleLocked();
         }
     }
-    MaterialDemandResolver resolver() { refreshBlocks(); return resolver; }
-    long contentRevision() { return contentRevision.get(); }
-    interface Subscription extends AutoCloseable { @Override void close(); }
-    Subscription page(Path card, BlueprintIdentity identity, String query, String cursor, Consumer<Outcome<MaterialDemand.Page>> reply) {
+
+    MaterialDemandResolver resolver() {
+        refreshBlocks();
+        return resolver;
+    }
+
+    long contentRevision() {
+        return contentRevision.get();
+    }
+
+    interface Subscription extends AutoCloseable {
+
+        @Override
+        void close();
+    }
+
+    Subscription page(Path card, BlueprintIdentity identity, String query, String cursor,
+        Consumer<Outcome<MaterialDemand.Page>> reply) {
         validateQuery(query, cursor);
-        return read(identity, fixed -> cache.page(card, identity, fixed, query, cursor, false), false, (page, keys) -> page, reply);
+        return read(
+            identity,
+            fixed -> cache.page(card, identity, fixed, query, cursor, false),
+            false,
+            (page, keys) -> page,
+            reply);
     }
-    Subscription matching(Path card, BlueprintIdentity identity, List<MaterialDemand.Row> candidates, Consumer<Outcome<MaterialDemand.Page>> reply) {
+
+    Subscription matching(Path card, BlueprintIdentity identity, List<MaterialDemand.Row> candidates,
+        Consumer<Outcome<MaterialDemand.Page>> reply) {
         List<MaterialDemand.Row> snapshot = new ArrayList<>(candidates);
-        return read(identity, fixed -> cache.matching(card, identity, fixed, snapshot), false, (page, keys) -> page, reply);
+        return read(
+            identity,
+            fixed -> cache.matching(card, identity, fixed, snapshot),
+            false,
+            (page, keys) -> page,
+            reply);
     }
+
     /** 不透明精确键由工作者逐项计算；宿主只按键查库存。 */
     static final class PreparedPage {
+
         final MaterialDemand.Page demand;
         final List<String> keys;
+
         PreparedPage(MaterialDemand.Page demand, List<String> keys) {
             if (keys.size() != demand.rows.size()) throw new IllegalArgumentException("备料键与材料行数量不一致");
-            this.demand = demand; this.keys = java.util.Collections.unmodifiableList(new ArrayList<>(keys));
+            this.demand = demand;
+            this.keys = java.util.Collections.unmodifiableList(new ArrayList<>(keys));
         }
     }
-    Subscription preparation(Path card, BlueprintIdentity identity, String query, String cursor, Consumer<Outcome<PreparedPage>> reply) {
+
+    Subscription preparation(Path card, BlueprintIdentity identity, String query, String cursor,
+        Consumer<Outcome<PreparedPage>> reply) {
         return preparation(card, identity, query, cursor, false, reply);
     }
+
     /** 生成库存和自动结算只使用此入口，partial 从不交给执行方。 */
-    Subscription preparationExact(Path card, BlueprintIdentity identity, String query, String cursor, Consumer<Outcome<PreparedPage>> reply) {
+    Subscription preparationExact(Path card, BlueprintIdentity identity, String query, String cursor,
+        Consumer<Outcome<PreparedPage>> reply) {
         return preparation(card, identity, query, cursor, true, reply);
     }
-    private Subscription preparation(Path card, BlueprintIdentity identity, String query, String cursor, boolean exactOnly, Consumer<Outcome<PreparedPage>> reply) {
+
+    private Subscription preparation(Path card, BlueprintIdentity identity, String query, String cursor,
+        boolean exactOnly, Consumer<Outcome<PreparedPage>> reply) {
         validateQuery(query, cursor);
-        return read(identity, fixed -> cache.page(card, identity, fixed, query, cursor, exactOnly), true, PreparedPage::new, reply);
+        return read(
+            identity,
+            fixed -> cache.page(card, identity, fixed, query, cursor, exactOnly),
+            true,
+            PreparedPage::new,
+            reply);
     }
+
     private static void validateQuery(String query, String cursor) {
         if (query != null && query.length() > 4096 || cursor != null && cursor.length() > 256)
             throw new IllegalArgumentException("材料查询或游标过长");
     }
-    private interface Query { MaterialDemandCache.Query open(MaterialDemandResolver.Snapshot fixed) throws IOException; }
-    private interface Mapping<T> { T apply(MaterialDemand.Page page, List<String> keys); }
-    private <T> Subscription read(BlueprintIdentity identity, Query query, boolean prepared, Mapping<T> mapping, Consumer<Outcome<T>> reply) {
+
+    private interface Query {
+
+        MaterialDemandCache.Query open(MaterialDemandResolver.Snapshot fixed) throws IOException;
+    }
+
+    private interface Mapping<T> {
+
+        T apply(MaterialDemand.Page page, List<String> keys);
+    }
+
+    private <T> Subscription read(BlueprintIdentity identity, Query query, boolean prepared, Mapping<T> mapping,
+        Consumer<Outcome<T>> reply) {
         if (closed) throw new IllegalArgumentException("材料查询会话已关闭");
         refreshBlocks();
         synchronized (lock) {
             if (closed) throw new IllegalArgumentException("材料查询会话已关闭");
-            if (requests.size() >= MAX_PENDING) { reply.accept(Outcome.failed("材料查询正在处理，请稍后重试")); return () -> {}; }
-            Request<T> request = new Request<>(identity, resolver.snapshot(), contentRevision.get(), query, prepared, mapping, reply);
-            requests.add(request); scheduleLocked(); return request;
+            if (requests.size() >= MAX_PENDING) {
+                reply.accept(Outcome.failed("材料查询正在处理，请稍后重试"));
+                return () -> {};
+            }
+            Request<T> request = new Request<>(
+                identity,
+                resolver.snapshot(),
+                contentRevision.get(),
+                query,
+                prepared,
+                mapping,
+                reply);
+            requests.add(request);
+            scheduleLocked();
+            return request;
         }
     }
+
     private final class Request<T> implements Subscription {
+
         final BlueprintIdentity identity;
         final MaterialDemandResolver.Snapshot fixed;
         final long version;
@@ -121,93 +205,154 @@ final class MaterialDemandService implements AutoCloseable {
         final List<String> keys = new ArrayList<>(MaterialDemand.MAX_ROWS);
         Outcome<T> latest;
         volatile boolean terminal, cancelled;
+
         Request(BlueprintIdentity identity, MaterialDemandResolver.Snapshot fixed, long version, Query query,
-                boolean prepared, Mapping<T> mapping, Consumer<Outcome<T>> reply) {
-            this.identity = identity; this.fixed = fixed; this.version = version; this.query = query;
-            this.prepared = prepared; this.mapping = mapping; this.reply = reply;
+            boolean prepared, Mapping<T> mapping, Consumer<Outcome<T>> reply) {
+            this.identity = identity;
+            this.fixed = fixed;
+            this.version = version;
+            this.query = query;
+            this.prepared = prepared;
+            this.mapping = mapping;
+            this.reply = reply;
         }
+
         String invalidReason() {
             if (!blocks.current() || fixed.revision != resolver.revision()) return "材料注册能力已变化，请刷新";
             return version != contentRevision.get() ? "蓝图内容已变化，请刷新材料需求" : "";
         }
-        void open() throws IOException { if (reader == null) reader = query.open(fixed); }
-        void poll() { if (preparing == null) preparing = reader.poll(); }
+
+        void open() throws IOException {
+            if (reader == null) reader = query.open(fixed);
+        }
+
+        void poll() {
+            if (preparing == null) preparing = reader.poll();
+        }
+
         void deliverPrepared(long deadline) throws IOException {
             if (preparing == null || terminal || cancelled) return;
             if (prepared) {
-                while (keys.size() < preparing.rows.size() && System.nanoTime() < deadline) keys.add(key(preparing.rows.get(keys.size())));
+                while (keys.size() < preparing.rows.size() && System.nanoTime() < deadline)
+                    keys.add(key(preparing.rows.get(keys.size())));
                 if (keys.size() < preparing.rows.size()) return;
             }
             MaterialDemand.Page page = preparing;
-            T value = mapping.apply(page, keys); preparing = null; keys.clear();
+            T value = mapping.apply(page, keys);
+            preparing = null;
+            keys.clear();
             if (page.complete) cleanup();
             publish(Outcome.ok(value), page.complete);
         }
+
         void publish(Outcome<T> outcome, boolean last) {
             synchronized (lock) {
                 if (closed || cancelled || terminal) return;
                 // 尚未交给宿主的 partial 可被新修订覆盖；final/失败使该订阅终止。
-                latest = outcome; terminal = last; queueDeliveryLocked();
+                latest = outcome;
+                terminal = last;
+                queueDeliveryLocked();
             }
         }
+
         void fail(Exception failure) {
-            try { cleanup(); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
-            if (!closed && active.getAsBoolean() && !cancelled && invalidReason().isEmpty()) ServerRuntime.LOG.error("蓝图材料需求读取失败 content=" + identity.id, failure);
+            try {
+                cleanup();
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            if (!closed && active.getAsBoolean() && !cancelled && invalidReason().isEmpty())
+                ServerRuntime.LOG.error("蓝图材料需求读取失败 content=" + identity.id, failure);
             publish(Outcome.failed("材料需求读取失败：" + failure.getMessage()), true);
         }
+
         void cleanup() throws IOException {
-            preparing = null; keys.clear();
-            if (reader != null) { MaterialDemandCache.Query closing = reader; reader = null; closing.close(); }
+            preparing = null;
+            keys.clear();
+            if (reader != null) {
+                MaterialDemandCache.Query closing = reader;
+                reader = null;
+                closing.close();
+            }
         }
+
         Runnable delivery() {
-            Outcome<T> outcome = latest; latest = null;
+            Outcome<T> outcome = latest;
+            latest = null;
             return () -> {
                 if (closed || cancelled || !active.getAsBoolean()) return;
                 String problem = invalidReason();
-                if (!problem.isEmpty()) { close(); reply.accept(Outcome.failed(problem)); }
-                else reply.accept(outcome);
+                if (!problem.isEmpty()) {
+                    close();
+                    reply.accept(Outcome.failed(problem));
+                } else reply.accept(outcome);
             };
         }
-        @Override public void close() {
+
+        @Override
+        public void close() {
             synchronized (lock) {
                 if (cancelled) return;
-                cancelled = true; latest = null; scheduleLocked();
+                cancelled = true;
+                latest = null;
+                scheduleLocked();
             }
         }
     }
+
     private String key(MaterialDemand.Row row) {
         String key = preparedKeys.get(row.key());
         if (key == null) {
-            key = club.heiqi.qz_architect.platform.forge.instance.ForgeMaterialItems.key(row.identity, row.damage, row.data());
-            if (preparedKeys.size() == MAX_KEYS) preparedKeys.remove(preparedKeys.keySet().iterator().next());
+            key = club.heiqi.qz_architect.platform.forge.instance.ForgeMaterialItems
+                .key(row.identity, row.damage, row.data());
+            if (preparedKeys.size() == MAX_KEYS) preparedKeys.remove(
+                preparedKeys.keySet()
+                    .iterator()
+                    .next());
             preparedKeys.put(row.key(), key);
         }
         return key;
     }
+
     private void scheduleLocked() {
         if (closed || pumpQueued) return;
         pumpQueued = true;
-        try { worker.execute(this::pump); }
-        catch (RejectedExecutionException failure) {
+        try {
+            worker.execute(this::pump);
+        } catch (RejectedExecutionException failure) {
             pumpQueued = false;
-            for (Request<?> request : requests) if (!request.cancelled && !request.terminal) reject(request, worker.busyMessage());
+            for (Request<?> request : requests)
+                if (!request.cancelled && !request.terminal) reject(request, worker.busyMessage());
             if (invalidateAll || !invalidations.isEmpty()) ServerRuntime.LOG.error("材料缓存失效入队失败", failure);
         }
     }
-    private <T> void reject(Request<T> request, String message) { request.publish(Outcome.failed(message), true); }
+
+    private <T> void reject(Request<T> request, String message) {
+        request.publish(Outcome.failed(message), true);
+    }
+
     private void pump() {
         try {
             applyInvalidations();
             List<Request<?>> snapshot;
-            synchronized (lock) { snapshot = new ArrayList<>(requests); }
+            synchronized (lock) {
+                snapshot = new ArrayList<>(requests);
+            }
             List<Request<?>> live = new ArrayList<>(MAX_PENDING);
             for (Request<?> request : snapshot) {
                 if (request.cancelled || closed || !active.getAsBoolean()) {
-                    try { request.cleanup(); } catch (IOException failure) { ServerRuntime.LOG.error("取消材料查询清理失败", failure); }
-                    synchronized (lock) { requests.remove(request); }
+                    try {
+                        request.cleanup();
+                    } catch (IOException failure) {
+                        ServerRuntime.LOG.error("取消材料查询清理失败", failure);
+                    }
+                    synchronized (lock) {
+                        requests.remove(request);
+                    }
                 } else if (!request.terminal) {
                     String problem = request.invalidReason();
-                    if (problem.isEmpty()) live.add(request); else request.fail(new IOException(problem));
+                    if (problem.isEmpty()) live.add(request);
+                    else request.fail(new IOException(problem));
                 }
             }
             if (live.isEmpty()) return;
@@ -223,8 +368,13 @@ final class MaterialDemandService implements AutoCloseable {
                 if (!selected.identity.equals(request.identity)) continue;
                 try {
                     request.deliverPrepared(deadline);
-                    if (!request.terminal && !request.cancelled) { request.open(); group.add(request); }
-                } catch (IOException | RuntimeException failure) { request.fail(failure); }
+                    if (!request.terminal && !request.cancelled) {
+                        request.open();
+                        group.add(request);
+                    }
+                } catch (IOException | RuntimeException failure) {
+                    request.fail(failure);
+                }
             }
             if (group.isEmpty()) return;
             List<MaterialDemandCache.Query> readers = new ArrayList<>(group.size());
@@ -232,16 +382,24 @@ final class MaterialDemandService implements AutoCloseable {
             try {
                 cache.advance(readers, deadline, MAX_WORK);
                 for (Request<?> request : group) if (!request.cancelled) {
-                    request.poll(); request.deliverPrepared(deadline);
+                    request.poll();
+                    request.deliverPrepared(deadline);
                 }
             } catch (IOException | RuntimeException failure) {
-                try { cache.invalidate(selected.identity.id); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+                try {
+                    cache.invalidate(selected.identity.id);
+                } catch (IOException cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
                 for (Request<?> request : group) request.fail(failure);
             }
         } catch (Error failure) {
             List<Request<?>> stopped;
-            synchronized (lock) { stopped = new ArrayList<>(requests); }
-            for (Request<?> request : stopped) if (!request.terminal) request.fail(new IOException("材料工作者异常终止 content=" + request.identity.id, failure));
+            synchronized (lock) {
+                stopped = new ArrayList<>(requests);
+            }
+            for (Request<?> request : stopped) if (!request.terminal)
+                request.fail(new IOException("材料工作者异常终止 content=" + request.identity.id, failure));
             throw failure;
         } finally {
             synchronized (lock) {
@@ -250,14 +408,18 @@ final class MaterialDemandService implements AutoCloseable {
             }
         }
     }
+
     private boolean hasWorkLocked() {
         for (Request<?> request : requests) if (!request.terminal || request.cancelled) return true;
         return false;
     }
+
     private void queueDeliveryLocked() {
         if (closed || deliveryQueued) return;
-        deliveryQueued = true; post.accept(this::deliver);
+        deliveryQueued = true;
+        post.accept(this::deliver);
     }
+
     private void deliver() {
         List<Runnable> deliveries = new ArrayList<>(MAX_PENDING);
         synchronized (lock) {
@@ -271,6 +433,7 @@ final class MaterialDemandService implements AutoCloseable {
         }
         for (Runnable delivery : deliveries) delivery.run();
     }
+
     /** 发布有界失效信号立即返回；当前工作片经 active 停步，工作者负责关闭 reader 和 run。 */
     void invalidate(UUID content) {
         synchronized (lock) {
@@ -278,33 +441,68 @@ final class MaterialDemandService implements AutoCloseable {
             contentRevision.incrementAndGet();
             if (!invalidateAll) {
                 invalidations.add(content);
-                if (invalidations.size() > MAX_INVALIDATIONS) { invalidations.clear(); invalidateAll = true; }
+                if (invalidations.size() > MAX_INVALIDATIONS) {
+                    invalidations.clear();
+                    invalidateAll = true;
+                }
             }
             scheduleLocked();
         }
     }
+
     private void applyInvalidations() {
-        List<UUID> changed; boolean all;
-        synchronized (lock) { changed = new ArrayList<>(invalidations); invalidations.clear(); all = invalidateAll; invalidateAll = false; }
-        if (all) { closeCache(); cache = newCache(); return; }
-        for (UUID content : changed) try { cache.invalidate(content); }
-        catch (IOException failure) { ServerRuntime.LOG.error("材料缓存失效清理失败 content=" + content, failure); }
+        List<UUID> changed;
+        boolean all;
+        synchronized (lock) {
+            changed = new ArrayList<>(invalidations);
+            invalidations.clear();
+            all = invalidateAll;
+            invalidateAll = false;
+        }
+        if (all) {
+            closeCache();
+            cache = newCache();
+            return;
+        }
+        for (UUID content : changed) try {
+            cache.invalidate(content);
+        } catch (IOException failure) {
+            ServerRuntime.LOG.error("材料缓存失效清理失败 content=" + content, failure);
+        }
     }
+
     private void closeCache() {
-        try { cache.close(); } catch (IOException failure) { ServerRuntime.LOG.error("关闭材料需求缓存失败", failure); }
+        try {
+            cache.close();
+        } catch (IOException failure) {
+            ServerRuntime.LOG.error("关闭材料需求缓存失败", failure);
+        }
         preparedKeys.clear();
     }
-    @Override public void close() {
+
+    @Override
+    public void close() {
         synchronized (lock) {
             if (closed) return;
-            closed = true; invalidations.clear(); invalidateAll = false;
-            for (Request<?> request : requests) { request.cancelled = true; request.latest = null; }
+            closed = true;
+            invalidations.clear();
+            invalidateAll = false;
+            for (Request<?> request : requests) {
+                request.cancelled = true;
+                request.latest = null;
+            }
         }
         worker.finish(() -> {
             List<Request<?>> closing;
-            synchronized (lock) { closing = new ArrayList<>(requests); requests.clear(); }
-            for (Request<?> request : closing) try { request.cleanup(); }
-            catch (IOException failure) { ServerRuntime.LOG.error("关闭材料查询失败", failure); }
+            synchronized (lock) {
+                closing = new ArrayList<>(requests);
+                requests.clear();
+            }
+            for (Request<?> request : closing) try {
+                request.cleanup();
+            } catch (IOException failure) {
+                ServerRuntime.LOG.error("关闭材料查询失败", failure);
+            }
             closeCache();
         });
     }

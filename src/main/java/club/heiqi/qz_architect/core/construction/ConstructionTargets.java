@@ -4,77 +4,293 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.qz_architect.core.storage.ContentReader;
 
 /** 正式组合与来源邻格共享内容的组成声明；只关联实际捕获格位，不补造选区外成员。 */
 public final class ConstructionTargets {
-    public static final int MAX_MEMBERS=64;
+
+    public static final int MAX_MEMBERS = 64;
+
     private ConstructionTargets() {}
-    public static LeafSelection selectLeaf(ContentReader reader,ContentRecord root,long x,long y,long z){return new LeafSelection(reader,root,x,y,z);}
+
+    public static LeafSelection selectLeaf(ContentReader reader, ContentRecord root, long x, long y, long z) {
+        return new LeafSelection(reader, root, x, y, z);
+    }
+
     /** 与共同组成游标共用递归、预算与环检测；完整遍历后才确认单个正式叶节点。 */
     public static final class LeafSelection implements AutoCloseable {
-        private final club.heiqi.qz_architect.core.content.ContentSemantics.Cursor cursor;private final long x,y,z;private ContentRecord selected;private boolean complete;private long selectedBytes;
-        LeafSelection(ContentReader reader,ContentRecord root,long x,long y,long z){cursor=club.heiqi.qz_architect.core.content.ContentSemantics.snapshot().components(reader,root,component->component.x==x&&component.y==y&&component.z==z);this.x=x;this.y=y;this.z=z;if(!ContentRecord.COMPOSITE.equals(root.ref.partition)){selected=root;selectedBytes=recordBytes(root);}}
-        public boolean advance(long deadline,int maximum,long availableBytes)throws IOException{if(complete)return true;complete=cursor.advance(deadline,maximum,availableBytes,(component,record)->{if(!ContentRecord.COMPOSITE.equals(record.ref.partition)&&component.x==x&&component.y==y&&component.z==z){if(selected!=null&&selected!=record)throw new IOException("组合重复格位");selected=record;selectedBytes=recordBytes(record);}});if(complete&&selected==null)throw new IOException("组合未声明当前格位");return complete;}
-        public long minimumBytes(){return Math.addExact(selectedBytes,cursor.minimumBytes());}
-        public long retainedBytes(){return Math.addExact(selectedBytes,cursor.retainedBytes());}
-        private static long recordBytes(ContentRecord record){return Math.addExact(128L+record.contract.length()*2L+record.ref.partition.length()*2L,record.value.memoryBytes());}
-        public ContentRecord content(){if(!complete)throw new IllegalStateException("组成叶节点选择尚未完成");return selected;}
-        @Override public void close(){cursor.close();selected=null;selectedBytes=0;}
+
+        private final club.heiqi.qz_architect.core.content.ContentSemantics.Cursor cursor;
+        private final long x, y, z;
+        private ContentRecord selected;
+        private boolean complete;
+        private long selectedBytes;
+
+        LeafSelection(ContentReader reader, ContentRecord root, long x, long y, long z) {
+            cursor = club.heiqi.qz_architect.core.content.ContentSemantics.snapshot()
+                .components(reader, root, component -> component.x == x && component.y == y && component.z == z);
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            if (!ContentRecord.COMPOSITE.equals(root.ref.partition)) {
+                selected = root;
+                selectedBytes = recordBytes(root);
+            }
+        }
+
+        public boolean advance(long deadline, int maximum, long availableBytes) throws IOException {
+            if (complete) return true;
+            complete = cursor.advance(deadline, maximum, availableBytes, (component, record) -> {
+                if (!ContentRecord.COMPOSITE.equals(record.ref.partition) && component.x == x
+                    && component.y == y
+                    && component.z == z) {
+                    if (selected != null && selected != record) throw new IOException("组合重复格位");
+                    selected = record;
+                    selectedBytes = recordBytes(record);
+                }
+            });
+            if (complete && selected == null) throw new IOException("组合未声明当前格位");
+            return complete;
+        }
+
+        public long minimumBytes() {
+            return Math.addExact(selectedBytes, cursor.minimumBytes());
+        }
+
+        public long retainedBytes() {
+            return Math.addExact(selectedBytes, cursor.retainedBytes());
+        }
+
+        private static long recordBytes(ContentRecord record) {
+            return Math.addExact(
+                128L + record.contract.length() * 2L + record.ref.partition.length() * 2L,
+                record.value.memoryBytes());
+        }
+
+        public ContentRecord content() {
+            if (!complete) throw new IllegalStateException("组成叶节点选择尚未完成");
+            return selected;
+        }
+
+        @Override
+        public void close() {
+            cursor.close();
+            selected = null;
+            selectedBytes = 0;
+        }
     }
-    public static GroupSelection selectGroup(ContentReader reader,ContentRecord root,long x,long y,long z){return new GroupSelection(reader,root,x,y,z);}
+
+    public static GroupSelection selectGroup(ContentReader reader, ContentRecord root, long x, long y, long z) {
+        return new GroupSelection(reader, root, x, y, z);
+    }
+
     /** 只保留当前动作容量内的正式叶；超过动作容量仍完整保留当前格语义。 */
     public static final class GroupSelection implements AutoCloseable {
-        private final ContentReader reader;private final club.heiqi.qz_architect.core.content.ContentSemantics.Cursor cursor;private final long x,y,z;private final List<ConstructionData.Target> members=new ArrayList<>();
-        private ConstructionData.Target current;private boolean complete,limited;private long held;private int leaves;
-        GroupSelection(ContentReader reader,ContentRecord root,long x,long y,long z){this.reader=reader;this.x=x;this.y=y;this.z=z;cursor=club.heiqi.qz_architect.core.content.ContentSemantics.snapshot().components(reader,root,component->!limited||component.x==x&&component.y==y&&component.z==z);}
-        public boolean advance(long deadline,int maximum,long availableBytes)throws IOException{for(int step=0;!complete&&step<maximum&&System.nanoTime()<deadline;step++){if(held>availableBytes)return false;complete=cursor.advance(deadline,1,availableBytes-held,(component,record)->{if(ContentRecord.COMPOSITE.equals(record.ref.partition))return;ConstructionData.Target target=new ConstructionData.Target(component.x,component.y,component.z,record.ref,record,Collections.emptyList());if(component.x==x&&component.y==y&&component.z==z){if(current!=null)throw new IOException("组合重复格位");current=target;if(limited)held=retained(record);}leaves++;if(!limited&&leaves<=MAX_MEMBERS){members.add(target);held=Math.addExact(held,retained(record));}else if(!limited){limited=true;members.clear();held=current==null?0:retained(current.content);}});if(!complete&&cursor.minimumBytes()>availableBytes-held)return false;}if(complete&&current==null)throw new IOException("组合未声明当前格位");return complete;}
-        public long minimumBytes(){return Math.addExact(held,cursor.minimumBytes());}
-        public long retainedBytes(){return Math.addExact(held,cursor.retainedBytes());}
-        public List<ConstructionData.Target> members(){if(!complete)throw new IllegalStateException("组成组选择尚未完成");return limited?Collections.singletonList(current):Collections.unmodifiableList(members);}
-        public boolean limited(){return limited;}
-        public ConstructionData.Target result(ConstructionData.Target position,ConstructionData.Interpreter interpreter,SpatialTransform transform)throws IOException{
-            if(!complete)throw new IllegalStateException("组成组选择尚未完成");List<ConstructionData.Target> explained=new ArrayList<>();ConstructionData.Target selected=null;
-            if(!limited)for(ConstructionData.Target member:members){ConstructionData.Target target=target(reader,member.x,member.y,member.z,member.content,interpreter,transform,Collections.emptyList());explained.add(target);if(member==current)selected=target;}
-            if(selected==null)selected=target(reader,x,y,z,current.content,interpreter,transform,Collections.emptyList());ConstructionData.Interpretation content=selected.interpretation;
-            if(limited&&content!=null)content=new ConstructionData.Interpretation(content.identity,content.state,content.tileEntity,content.materials,content.returned,content.role,content.hasCompanion?new int[]{content.companionX,content.companionY,content.companionZ}:null,content.dependent,"该组成超过当前宿主单次动作工作集，需分组施工",content.localState,content.localBasis(),content.components,content.relations,content.semanticComplete);
-            return new ConstructionData.Target(x,y,z,position.ref,current.content,explained,0,content);
+
+        private final ContentReader reader;
+        private final club.heiqi.qz_architect.core.content.ContentSemantics.Cursor cursor;
+        private final long x, y, z;
+        private final List<ConstructionData.Target> members = new ArrayList<>();
+        private ConstructionData.Target current;
+        private boolean complete, limited;
+        private long held;
+        private int leaves;
+
+        GroupSelection(ContentReader reader, ContentRecord root, long x, long y, long z) {
+            this.reader = reader;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            cursor = club.heiqi.qz_architect.core.content.ContentSemantics.snapshot()
+                .components(
+                    reader,
+                    root,
+                    component -> !limited || component.x == x && component.y == y && component.z == z);
         }
-        private static long retained(ContentRecord record){return Math.addExact(448L+record.contract.length()*2L+record.ref.partition.length()*2L,record.value.memoryBytes());}
-        @Override public void close(){cursor.close();members.clear();current=null;held=0;}
-    }
-    public static ConstructionData.Target resolve(ContentReader reader,ConstructionData.Target position)throws IOException {
-        return resolve(reader,position,reader.record(position.ref));
-    }
-    public static ConstructionData.Target resolve(ContentReader reader,ConstructionData.Target position,ContentRecord record)throws IOException {
-        return resolve(reader,position,record,null,SpatialTransform.identity(1,1,1));
-    }
-    public static ConstructionData.Target resolve(ContentReader reader,ConstructionData.Target position,ContentRecord record,
-        ConstructionData.Interpreter interpreter,SpatialTransform transform)throws IOException {
-        if(record.ref.partition.equals(ContentRecord.COMPOSITE)){
-            try(GroupSelection selection=selectGroup(reader,record,position.x,position.y,position.z)){while(!selection.advance(Long.MAX_VALUE,512,Long.MAX_VALUE)){}return selection.result(position,interpreter,transform);}
+
+        public boolean advance(long deadline, int maximum, long availableBytes) throws IOException {
+            for (int step = 0; !complete && step < maximum && System.nanoTime() < deadline; step++) {
+                if (held > availableBytes) return false;
+                complete = cursor.advance(deadline, 1, availableBytes - held, (component, record) -> {
+                    if (ContentRecord.COMPOSITE.equals(record.ref.partition)) return;
+                    ConstructionData.Target target = new ConstructionData.Target(
+                        component.x,
+                        component.y,
+                        component.z,
+                        record.ref,
+                        record,
+                        Collections.emptyList());
+                    if (component.x == x && component.y == y && component.z == z) {
+                        if (current != null) throw new IOException("组合重复格位");
+                        current = target;
+                        if (limited) held = retained(record);
+                    }
+                    leaves++;
+                    if (!limited && leaves <= MAX_MEMBERS) {
+                        members.add(target);
+                        held = Math.addExact(held, retained(record));
+                    } else if (!limited) {
+                        limited = true;
+                        members.clear();
+                        held = current == null ? 0 : retained(current.content);
+                    }
+                });
+                if (!complete && cursor.minimumBytes() > availableBytes - held) return false;
+            }
+            if (complete && current == null) throw new IOException("组合未声明当前格位");
+            return complete;
         }
-        ConstructionData.Target current=target(reader,position.x,position.y,position.z,record,interpreter,transform,Collections.emptyList());
-        ConstructionData.Interpretation content=current.interpretation;
-        if(content==null||!content.hasCompanion)return current;
-        long x=Math.addExact(position.x,content.companionX),y=Math.addExact(position.y,content.companionY),z=Math.addExact(position.z,content.companionZ);
-        if(x<0||y<0||z<0||x>=reader.sizeX()||y>=reader.sizeY()||z>=reader.sizeZ())return current;
-        final ContentRecord[] adjacent={null};reader.readCells(x,y,z,x,y,z,(cx,cy,cz,value)->adjacent[0]=value);
-        if(adjacent[0]==null||ContentRecord.COMPOSITE.equals(adjacent[0].ref.partition))return current;
-        List<ConstructionData.Target> members=new ArrayList<>();members.add(current);members.add(target(reader,x,y,z,adjacent[0],interpreter,transform,Collections.emptyList()));
-        return new ConstructionData.Target(position.x,position.y,position.z,position.ref,record,members,0,content);
+
+        public long minimumBytes() {
+            return Math.addExact(held, cursor.minimumBytes());
+        }
+
+        public long retainedBytes() {
+            return Math.addExact(held, cursor.retainedBytes());
+        }
+
+        public List<ConstructionData.Target> members() {
+            if (!complete) throw new IllegalStateException("组成组选择尚未完成");
+            return limited ? Collections.singletonList(current) : Collections.unmodifiableList(members);
+        }
+
+        public boolean limited() {
+            return limited;
+        }
+
+        public ConstructionData.Target result(ConstructionData.Target position,
+            ConstructionData.Interpreter interpreter, SpatialTransform transform) throws IOException {
+            if (!complete) throw new IllegalStateException("组成组选择尚未完成");
+            List<ConstructionData.Target> explained = new ArrayList<>();
+            ConstructionData.Target selected = null;
+            if (!limited) for (ConstructionData.Target member : members) {
+                ConstructionData.Target target = target(
+                    reader,
+                    member.x,
+                    member.y,
+                    member.z,
+                    member.content,
+                    interpreter,
+                    transform,
+                    Collections.emptyList());
+                explained.add(target);
+                if (member == current) selected = target;
+            }
+            if (selected == null)
+                selected = target(reader, x, y, z, current.content, interpreter, transform, Collections.emptyList());
+            ConstructionData.Interpretation content = selected.interpretation;
+            if (limited && content != null) content = new ConstructionData.Interpretation(
+                content.identity,
+                content.state,
+                content.tileEntity,
+                content.materials,
+                content.returned,
+                content.role,
+                content.hasCompanion ? new int[] { content.companionX, content.companionY, content.companionZ } : null,
+                content.dependent,
+                "该组成超过当前宿主单次动作工作集，需分组施工",
+                content.localState,
+                content.localBasis(),
+                content.components,
+                content.relations,
+                content.semanticComplete);
+            return new ConstructionData.Target(x, y, z, position.ref, current.content, explained, 0, content);
+        }
+
+        private static long retained(ContentRecord record) {
+            return Math.addExact(
+                448L + record.contract.length() * 2L + record.ref.partition.length() * 2L,
+                record.value.memoryBytes());
+        }
+
+        @Override
+        public void close() {
+            cursor.close();
+            members.clear();
+            current = null;
+            held = 0;
+        }
     }
-    private static ConstructionData.Target target(ContentReader reader,long x,long y,long z,ContentRecord record,ConstructionData.Interpreter interpreter,SpatialTransform transform,List<ConstructionData.Target> members)throws IOException{
-        return new ConstructionData.Target(x,y,z,record.ref,record,members,0,interpreter==null?null:interpret(reader,x,y,z,record,interpreter,transform));
+
+    public static ConstructionData.Target resolve(ContentReader reader, ConstructionData.Target position)
+        throws IOException {
+        return resolve(reader, position, reader.record(position.ref));
     }
+
+    public static ConstructionData.Target resolve(ContentReader reader, ConstructionData.Target position,
+        ContentRecord record) throws IOException {
+        return resolve(reader, position, record, null, SpatialTransform.identity(1, 1, 1));
+    }
+
+    public static ConstructionData.Target resolve(ContentReader reader, ConstructionData.Target position,
+        ContentRecord record, ConstructionData.Interpreter interpreter, SpatialTransform transform) throws IOException {
+        if (record.ref.partition.equals(ContentRecord.COMPOSITE)) {
+            try (GroupSelection selection = selectGroup(reader, record, position.x, position.y, position.z)) {
+                while (!selection.advance(Long.MAX_VALUE, 512, Long.MAX_VALUE)) {}
+                return selection.result(position, interpreter, transform);
+            }
+        }
+        ConstructionData.Target current = target(
+            reader,
+            position.x,
+            position.y,
+            position.z,
+            record,
+            interpreter,
+            transform,
+            Collections.emptyList());
+        ConstructionData.Interpretation content = current.interpretation;
+        if (content == null || !content.hasCompanion) return current;
+        long x = Math.addExact(position.x, content.companionX), y = Math.addExact(position.y, content.companionY),
+            z = Math.addExact(position.z, content.companionZ);
+        if (x < 0 || y < 0 || z < 0 || x >= reader.sizeX() || y >= reader.sizeY() || z >= reader.sizeZ())
+            return current;
+        final ContentRecord[] adjacent = { null };
+        reader.readCells(x, y, z, x, y, z, (cx, cy, cz, value) -> adjacent[0] = value);
+        if (adjacent[0] == null || ContentRecord.COMPOSITE.equals(adjacent[0].ref.partition)) return current;
+        List<ConstructionData.Target> members = new ArrayList<>();
+        members.add(current);
+        members.add(target(reader, x, y, z, adjacent[0], interpreter, transform, Collections.emptyList()));
+        return new ConstructionData.Target(
+            position.x,
+            position.y,
+            position.z,
+            position.ref,
+            record,
+            members,
+            0,
+            content);
+    }
+
+    private static ConstructionData.Target target(ContentReader reader, long x, long y, long z, ContentRecord record,
+        ConstructionData.Interpreter interpreter, SpatialTransform transform, List<ConstructionData.Target> members)
+        throws IOException {
+        return new ConstructionData.Target(
+            x,
+            y,
+            z,
+            record.ref,
+            record,
+            members,
+            0,
+            interpreter == null ? null : interpret(reader, x, y, z, record, interpreter, transform));
+    }
+
     /** 只有内容声明需要来源时才查询附件；平台包装与白名单仍由解释提供者裁决。 */
-    public static ConstructionData.Interpretation interpret(ContentReader reader,long x,long y,long z,ContentRecord record,ConstructionData.Interpreter interpreter,SpatialTransform transform)throws IOException{
-        String contract=interpreter.sourceContract(record);if(contract==null)return interpreter.interpret(record,transform);
-        final ContentRecord[] source={null};reader.readAttachments(x,y,z,attachment->{
-            if(contract.equals(attachment.contract)){if(source[0]!=null)throw new IOException("共同内容存在重复来源附件");source[0]=attachment;}
+    public static ConstructionData.Interpretation interpret(ContentReader reader, long x, long y, long z,
+        ContentRecord record, ConstructionData.Interpreter interpreter, SpatialTransform transform) throws IOException {
+        String contract = interpreter.sourceContract(record);
+        if (contract == null) return interpreter.interpret(record, transform);
+        final ContentRecord[] source = { null };
+        reader.readAttachments(x, y, z, attachment -> {
+            if (contract.equals(attachment.contract)) {
+                if (source[0] != null) throw new IOException("共同内容存在重复来源附件");
+                source[0] = attachment;
+            }
         });
-        return interpreter.interpret(record,source[0],transform);
+        return interpreter.interpret(record, source[0], transform);
     }
 }

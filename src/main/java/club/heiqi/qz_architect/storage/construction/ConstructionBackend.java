@@ -9,23 +9,27 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
-import club.heiqi.qz_architect.core.content.RecordRef;
+
 import club.heiqi.qz_architect.core.construction.BuildJob;
 import club.heiqi.qz_architect.core.construction.ConstructionCapability;
+import club.heiqi.qz_architect.core.construction.ConstructionData;
 import club.heiqi.qz_architect.core.construction.ConstructionOrder;
 import club.heiqi.qz_architect.core.construction.ConstructionTargets;
-import club.heiqi.qz_architect.core.construction.ConstructionData;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.ContentRegistry;
+import club.heiqi.qz_architect.core.content.RecordRef;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.library.BlueprintLibrary;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 
-/** 后台按施工顺序直接准备正式主体，省去全图现场扫描、逐格磁盘索引与二次排序。
- * 主体之后按有界步骤分类附加资料，来源备份只提供凭据，独立内容才计入未完成；现场由宿主读取。 */
+/**
+ * 后台按施工顺序直接准备正式主体，省去全图现场扫描、逐格磁盘索引与二次排序。
+ * 主体之后按有界步骤分类附加资料，来源备份只提供凭据，独立内容才计入未完成；现场由宿主读取。
+ */
 public final class ConstructionBackend implements BuildJob.Backend {
-    private static final int MAXIMUM_ROWS=4096;
+
+    private static final int MAXIMUM_ROWS = 4096;
     private final InstanceFacts facts;
     private final BlueprintLibrary library;
     private final ContentRegistry<ConstructionData.Capability> registry;
@@ -34,108 +38,219 @@ public final class ConstructionBackend implements BuildJob.Backend {
     private final Set<String> supportingAttachments;
     private final ConstructionData.Interpreter interpreter;
     private final java.util.function.Consumer<String> contentLog;
-    private final java.util.Map<String,Long> contentGaps=new java.util.LinkedHashMap<>();
-    private long explained,otherGaps;
+    private final java.util.Map<String, Long> contentGaps = new java.util.LinkedHashMap<>();
+    private long explained, otherGaps;
     private boolean reported;
     private BodyReader body;
     private Path card;
     private BasicFileAttributes version;
-    private List<ConstructionData.Target> candidates=Collections.emptyList();
+    private List<ConstructionData.Target> candidates = Collections.emptyList();
     private int cursor;
-    private final ConstructionPreparation preparation=new ConstructionPreparation();
-    private long ordinal,rows,bodyRows;
+    private final ConstructionPreparation preparation = new ConstructionPreparation();
+    private long ordinal, rows, bodyRows;
     private BodyReader.AttachmentScanCursor attachments;
     private RecordRef attachment;
-    private boolean bodyDone,exhausted;
+    private boolean bodyDone, exhausted;
     private volatile boolean cancelled;
-    public ConstructionBackend(InstanceFacts facts,BlueprintLibrary library,ContentRegistry<ConstructionData.Capability> registry,long cellBytes,Set<String> supportingAttachments){
-        this(facts,library,registry,cellBytes,supportingAttachments,null,message->{});
+
+    public ConstructionBackend(InstanceFacts facts, BlueprintLibrary library,
+        ContentRegistry<ConstructionData.Capability> registry, long cellBytes, Set<String> supportingAttachments) {
+        this(facts, library, registry, cellBytes, supportingAttachments, null, message -> {});
     }
-    public ConstructionBackend(InstanceFacts facts,BlueprintLibrary library,ContentRegistry<ConstructionData.Capability> registry,long cellBytes,Set<String> supportingAttachments,ConstructionData.Interpreter interpreter,java.util.function.Consumer<String> contentLog){
-        this.interpreter=interpreter;this.contentLog=contentLog;
-        if(cellBytes<=0)throw new IllegalArgumentException("现场值的内存上界必须为正数");
+
+    public ConstructionBackend(InstanceFacts facts, BlueprintLibrary library,
+        ContentRegistry<ConstructionData.Capability> registry, long cellBytes, Set<String> supportingAttachments,
+        ConstructionData.Interpreter interpreter, java.util.function.Consumer<String> contentLog) {
+        this.interpreter = interpreter;
+        this.contentLog = contentLog;
+        if (cellBytes <= 0) throw new IllegalArgumentException("现场值的内存上界必须为正数");
         // read 持有根与组成现场；execute 的 before 与写后 at 复核可同时驻留，再预留两个现场值。
-        worldWorkBytes=Math.multiplyExact(cellBytes,ConstructionTargets.MAX_MEMBERS+3L);
-        this.facts=facts;this.library=library;this.registry=registry;this.supportingAttachments=Collections.unmodifiableSet(new java.util.HashSet<>(supportingAttachments));order=new ConstructionOrder(facts);
+        worldWorkBytes = Math.multiplyExact(cellBytes, ConstructionTargets.MAX_MEMBERS + 3L);
+        this.facts = facts;
+        this.library = library;
+        this.registry = registry;
+        this.supportingAttachments = Collections.unmodifiableSet(new java.util.HashSet<>(supportingAttachments));
+        order = new ConstructionOrder(facts);
     }
-    private void active(){if(cancelled)throw new java.util.concurrent.CancellationException("实例后台已停止");}
-    @Override public void cancel(){cancelled=true;}
-    @Override public long rows(){return rows;}
-    @Override public void open()throws IOException{
-        active();card=library.file(facts.content.id);version=Files.readAttributes(card,BasicFileAttributes.class);
-        body=PngCardReader.openBody(card,facts.content,()->{active();return true;},256);
-        if(body.sizeX()!=facts.sizeX||body.sizeY()!=facts.sizeY||body.sizeZ()!=facts.sizeZ)throw new IOException("建造蓝图尺寸不匹配");
-        bodyRows=Math.multiplyExact(Math.multiplyExact(facts.sizeX,facts.sizeY),facts.sizeZ);
-        rows=Math.addExact(bodyRows,body.entityCount());attachments=body.scanAttachments();unchanged();
+
+    private void active() {
+        if (cancelled) throw new java.util.concurrent.CancellationException("实例后台已停止");
     }
-    private void unchanged()throws IOException{
-        active();BasicFileAttributes now=Files.readAttributes(card,BasicFileAttributes.class);
-        if(!now.isRegularFile()||now.size()!=version.size()||!now.lastModifiedTime().equals(version.lastModifiedTime())||!Objects.equals(now.fileKey(),version.fileKey()))throw new IOException("建造期间蓝图来源已变化");
+
+    @Override
+    public void cancel() {
+        cancelled = true;
     }
-    private boolean candidates()throws IOException{
-        if(cursor<candidates.size())return true;
-        ConstructionOrder.Box box=order.nextOrdered(MAXIMUM_ROWS);
-        if(box==null){bodyDone=true;return false;}
-        List<ConstructionData.Target> next=new ArrayList<>();
-        body.readCellRefs(box.low[0],box.low[1],box.low[2],box.high[0],box.high[1],box.high[2],(x,y,z,ref)->next.add(new ConstructionData.Target(x,y,z,ref)));
+
+    @Override
+    public long rows() {
+        return rows;
+    }
+
+    @Override
+    public void open() throws IOException {
+        active();
+        card = library.file(facts.content.id);
+        version = Files.readAttributes(card, BasicFileAttributes.class);
+        body = PngCardReader.openBody(card, facts.content, () -> {
+            active();
+            return true;
+        }, 256);
+        if (body.sizeX() != facts.sizeX || body.sizeY() != facts.sizeY || body.sizeZ() != facts.sizeZ)
+            throw new IOException("建造蓝图尺寸不匹配");
+        bodyRows = Math.multiplyExact(Math.multiplyExact(facts.sizeX, facts.sizeY), facts.sizeZ);
+        rows = Math.addExact(bodyRows, body.entityCount());
+        attachments = body.scanAttachments();
+        unchanged();
+    }
+
+    private void unchanged() throws IOException {
+        active();
+        BasicFileAttributes now = Files.readAttributes(card, BasicFileAttributes.class);
+        if (!now.isRegularFile() || now.size() != version.size()
+            || !now.lastModifiedTime()
+                .equals(version.lastModifiedTime())
+            || !Objects.equals(now.fileKey(), version.fileKey())) throw new IOException("建造期间蓝图来源已变化");
+    }
+
+    private boolean candidates() throws IOException {
+        if (cursor < candidates.size()) return true;
+        ConstructionOrder.Box box = order.nextOrdered(MAXIMUM_ROWS);
+        if (box == null) {
+            bodyDone = true;
+            return false;
+        }
+        List<ConstructionData.Target> next = new ArrayList<>();
+        body.readCellRefs(
+            box.low[0],
+            box.low[1],
+            box.low[2],
+            box.high[0],
+            box.high[1],
+            box.high[2],
+            (x, y, z, ref) -> next.add(new ConstructionData.Target(x, y, z, ref)));
         // 行中只有一个局部轴变化；页枚举沿局部正向，镜像后反转即为世界次轴正向。
-        if(next.size()>1){ConstructionData.Target a=next.get(0),b=next.get(next.size()-1);int third=(facts.construction.axis.ordinal()+2)%3;
-            if(facts.transform.cell(a.x,a.y,a.z)[third]>facts.transform.cell(b.x,b.y,b.z)[third])Collections.reverse(next);}
-        candidates=next;cursor=0;return true;
+        if (next.size() > 1) {
+            ConstructionData.Target a = next.get(0), b = next.get(next.size() - 1);
+            int third = (facts.construction.axis.ordinal() + 2) % 3;
+            if (facts.transform.cell(a.x, a.y, a.z)[third] > facts.transform.cell(b.x, b.y, b.z)[third])
+                Collections.reverse(next);
+        }
+        candidates = next;
+        cursor = 0;
+        return true;
     }
-    @Override public BuildJob.Segment next(long available,long workNanos)throws IOException{
-        unchanged();long deadline=System.nanoTime()+workNanos,bytes=0,minimum=512;
-        if(bodyDone)return supplementary(available,deadline);
-        List<BuildJob.Work> selected=new ArrayList<>();
-        while(selected.size()<MAXIMUM_ROWS){
-            active();if(!candidates())break;
-            ConstructionData.Target candidate=candidates.get(cursor);
+
+    @Override
+    public BuildJob.Segment next(long available, long workNanos) throws IOException {
+        unchanged();
+        long deadline = System.nanoTime() + workNanos, bytes = 0, minimum = 512;
+        if (bodyDone) return supplementary(available, deadline);
+        List<BuildJob.Work> selected = new ArrayList<>();
+        while (selected.size() < MAXIMUM_ROWS) {
+            active();
+            if (!candidates()) break;
+            ConstructionData.Target candidate = candidates.get(cursor);
             // 每片只预留一份现场工作集，解码瞬时也不能借用它；空片不持有这份成本。
-            long remaining=Math.max(0,available-bytes-worldWorkBytes);
-            ConstructionData.Prepared prepared=preparation.prepare(body,candidate,remaining,ConstructionPreparation.TARGET_BYTES,interpreter,facts.transform,deadline);
-            minimum=Math.addExact(worldWorkBytes,prepared.minimum);
-            if(prepared.targets.isEmpty()){
-                if(selected.isEmpty())bytes=prepared.bytes;else preparation.clear();
+            long remaining = Math.max(0, available - bytes - worldWorkBytes);
+            ConstructionData.Prepared prepared = preparation.prepare(
+                body,
+                candidate,
+                remaining,
+                ConstructionPreparation.TARGET_BYTES,
+                interpreter,
+                facts.transform,
+                deadline);
+            minimum = Math.addExact(worldWorkBytes, prepared.minimum);
+            if (prepared.targets.isEmpty()) {
+                if (selected.isEmpty()) bytes = prepared.bytes;
+                else preparation.clear();
                 break;
             }
-            ConstructionData.Target target=prepared.targets.get(0);ContentRecord content=target.content;
-            ConstructionData.Interpretation interpretation=target.interpretation;
-            ConstructionData.Capability capability=registry.find(interpretation==null?content.contract:interpretation.identity);
-            if(interpretation!=null){
-                String problem=interpretation.problem;
-                if(problem.isEmpty()&&interpretation.hasCompanion&&target.members.size()!=2)problem="安装组成缺少实际捕获成员";
-                if(problem.isEmpty())explained=Math.incrementExact(explained);
-                else {String key=interpretation.identity+" / "+problem;
-                    if(contentGaps.containsKey(key)||contentGaps.size()<32)contentGaps.put(key,Math.incrementExact(contentGaps.getOrDefault(key,0L)));
-                    else otherGaps=Math.incrementExact(otherGaps);}
+            ConstructionData.Target target = prepared.targets.get(0);
+            ContentRecord content = target.content;
+            ConstructionData.Interpretation interpretation = target.interpretation;
+            ConstructionData.Capability capability = registry
+                .find(interpretation == null ? content.contract : interpretation.identity);
+            if (interpretation != null) {
+                String problem = interpretation.problem;
+                if (problem.isEmpty() && interpretation.hasCompanion && target.members.size() != 2)
+                    problem = "安装组成缺少实际捕获成员";
+                if (problem.isEmpty()) explained = Math.incrementExact(explained);
+                else {
+                    String key = interpretation.identity + " / " + problem;
+                    if (contentGaps.containsKey(key) || contentGaps.size() < 32)
+                        contentGaps.put(key, Math.incrementExact(contentGaps.getOrDefault(key, 0L)));
+                    else otherGaps = Math.incrementExact(otherGaps);
+                }
             }
-            selected.add(new BuildJob.Work(ordinal,target,content,capability instanceof ConstructionCapability?(ConstructionCapability)capability:null,prepared.bytes));ordinal=Math.incrementExact(ordinal);
-            bytes=Math.addExact(bytes,prepared.bytes);cursor++;
-            if(System.nanoTime()>=deadline)break;
+            selected.add(
+                new BuildJob.Work(
+                    ordinal,
+                    target,
+                    content,
+                    capability instanceof ConstructionCapability ? (ConstructionCapability) capability : null,
+                    prepared.bytes));
+            ordinal = Math.incrementExact(ordinal);
+            bytes = Math.addExact(bytes, prepared.bytes);
+            cursor++;
+            if (System.nanoTime() >= deadline) break;
         }
-        if(bodyDone&&ordinal!=bodyRows)throw new IOException("生存建造格位没有覆盖完整蓝图");
-        if(!selected.isEmpty())bytes=Math.addExact(bytes,worldWorkBytes);
-        unchanged();return new BuildJob.Segment(selected,bytes,minimum,false,rows,0,0);
+        if (bodyDone && ordinal != bodyRows) throw new IOException("生存建造格位没有覆盖完整蓝图");
+        if (!selected.isEmpty()) bytes = Math.addExact(bytes, worldWorkBytes);
+        unchanged();
+        return new BuildJob.Segment(selected, bytes, minimum, false, rows, 0, 0);
     }
-    private BuildJob.Segment supplementary(long available,long deadline)throws IOException{
-        long skipped=0,references=0,minimum=512;
-        do{
+
+    private BuildJob.Segment supplementary(long available, long deadline) throws IOException {
+        long skipped = 0, references = 0, minimum = 512;
+        do {
             active();
-            if(attachment==null){
-                boolean done=attachments.advance(1,(x,y,z,id)->attachment=new RecordRef(ContentRecord.ANNEX,id));
-                if(attachment==null&&done){skipped=Math.addExact(skipped,body.entityCount());exhausted=true;break;}
+            if (attachment == null) {
+                boolean done = attachments
+                    .advance(1, (x, y, z, id) -> attachment = new RecordRef(ContentRecord.ANNEX, id));
+                if (attachment == null && done) {
+                    skipped = Math.addExact(skipped, body.entityCount());
+                    exhausted = true;
+                    break;
+                }
             }
-            minimum=body.recordMemoryBytes(attachment);if(minimum>available)break;
-            String contract=body.recordContract(attachment);attachment=null;
-            if(supportingAttachments.contains(contract))references=Math.incrementExact(references);
-            else{rows=Math.incrementExact(rows);skipped=Math.incrementExact(skipped);}
-        }while(System.nanoTime()<deadline);
-        unchanged();return new BuildJob.Segment(Collections.emptyList(),0,minimum,exhausted,rows,skipped,references);
+            minimum = body.recordMemoryBytes(attachment);
+            if (minimum > available) break;
+            String contract = body.recordContract(attachment);
+            attachment = null;
+            if (supportingAttachments.contains(contract)) references = Math.incrementExact(references);
+            else {
+                rows = Math.incrementExact(rows);
+                skipped = Math.incrementExact(skipped);
+            }
+        } while (System.nanoTime() < deadline);
+        unchanged();
+        return new BuildJob.Segment(Collections.emptyList(), 0, minimum, exhausted, rows, skipped, references);
     }
-    @Override public void close()throws IOException{
-        preparation.clear();candidates=Collections.emptyList();cursor=0;
-        try{if(body!=null)body.close();}finally{body=null;
-            if(!reported&&interpreter!=null){reported=true;contentLog.accept("instance="+facts.id+" observed="+ordinal+" explained="+explained+" gaps="+contentGaps+" otherGaps="+otherGaps);}
+
+    @Override
+    public void close() throws IOException {
+        preparation.clear();
+        candidates = Collections.emptyList();
+        cursor = 0;
+        try {
+            if (body != null) body.close();
+        } finally {
+            body = null;
+            if (!reported && interpreter != null) {
+                reported = true;
+                contentLog.accept(
+                    "instance=" + facts.id
+                        + " observed="
+                        + ordinal
+                        + " explained="
+                        + explained
+                        + " gaps="
+                        + contentGaps
+                        + " otherGaps="
+                        + otherGaps);
+            }
         }
     }
 }

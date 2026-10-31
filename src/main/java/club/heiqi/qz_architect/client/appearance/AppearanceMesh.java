@@ -41,7 +41,8 @@ public final class AppearanceMesh {
         private float[] vertices = new float[FLOATS_PER_VERTEX * 64];
         private int size;
 
-        public Builder vertex(float x, float y, float z, float u, float v, float red, float green, float blue, float alpha) {
+        public Builder vertex(float x, float y, float z, float u, float v, float red, float green, float blue,
+            float alpha) {
             ensureCapacity(FLOATS_PER_VERTEX);
             vertices[size++] = x;
             vertices[size++] = y;

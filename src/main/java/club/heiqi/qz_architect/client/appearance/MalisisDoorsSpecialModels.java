@@ -18,7 +18,6 @@
  */
 package club.heiqi.qz_architect.client.appearance;
 
-import club.heiqi.qz_architect.client.appearance.MalisisDoorsSpecialGeometry.Matrix;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockGrass;
 import net.minecraft.init.Blocks;
@@ -26,43 +25,77 @@ import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.util.IIcon;
 import net.minecraftforge.common.util.ForgeDirection;
 
+import club.heiqi.qz_architect.client.appearance.MalisisDoorsSpecialGeometry.Matrix;
+
 /**
  * 从 MalisisDoors 1.19.11-GTNH 的特殊方块和 renderer 移植静态外观语义。
  * 几何写入自有网格，门动画按已保存状态选择端点；实时计时与现场 TE 归宿主。
  */
 final class MalisisDoorsSpecialModels {
-    private MalisisDoorsSpecialModels() { }
+
+    private MalisisDoorsSpecialModels() {}
 
     static boolean append(MalisisDoorsModelContext c, AppearanceMesh.Builder output) {
         switch (c.identity) {
-            case "malisisdoors:player_sensor": sensor(c, output); return true;
+            case "malisisdoors:player_sensor":
+                sensor(c, output);
+                return true;
             case "malisisdoors:vanishing_block":
-            case "malisisdoors:vanishing_block_diamond": vanishing(c, output); return true;
+            case "malisisdoors:vanishing_block_diamond":
+                vanishing(c, output);
+                return true;
             case "malisisdoors:block_mixer":
-            case "malisisdoors:door_factory": machine(c, output); return true;
-            case "malisisdoors:mixed_block": mixed(c, output); return true;
-            case "malisisdoors:rustyHatch": hatch(c, output); return true;
-            case "malisisdoors:rustyLadder": ladder(c, output); return true;
+            case "malisisdoors:door_factory":
+                machine(c, output);
+                return true;
+            case "malisisdoors:mixed_block":
+                mixed(c, output);
+                return true;
+            case "malisisdoors:rustyHatch":
+                hatch(c, output);
+                return true;
+            case "malisisdoors:rustyLadder":
+                ladder(c, output);
+                return true;
             case "malisisdoors:carriage_door":
-            case "malisisdoors:medieval_door": bigDoor(c, output); return true;
+            case "malisisdoors:medieval_door":
+                bigDoor(c, output);
+                return true;
             // CollisionHelperBlock.getRenderType()=-1；只有主格绘制整扇门。
             case "malisisdoors:carriage_door_collisionHelper_CARRIAGE":
-            case "malisisdoors:medieval_door_collisionHelper_MEDIEVAL": return true;
-            case "malisisdoors:forcefieldDoor": forcefield(c, output); return true;
-            default: return false;
+            case "malisisdoors:medieval_door_collisionHelper_MEDIEVAL":
+                return true;
+            case "malisisdoors:forcefieldDoor":
+                forcefield(c, output);
+                return true;
+            default:
+                return false;
         }
     }
 
     private static void sensor(MalisisDoorsModelContext c, AppearanceMesh.Builder out) {
         IIcon icon = c.icon("player_sensor");
         switch (c.metadata & 7) {
-            case 0: c.box(out, icon, .375, .9375, .375, .625, 1, .625); break;
-            case 1: c.box(out, icon, .375, 0, .375, .625, .0625, .625); break;
-            case 2: c.box(out, icon, .125, .125, .875, .875, .25, 1); break;
-            case 3: c.box(out, icon, .125, .125, 0, .875, .25, .125); break;
-            case 4: c.box(out, icon, .875, .125, .125, 1, .25, .875); break;
-            case 5: c.box(out, icon, 0, .125, .125, .125, .25, .875); break;
-            default: throw new IllegalArgumentException("玩家传感器朝向无效: " + c.metadata);
+            case 0:
+                c.box(out, icon, .375, .9375, .375, .625, 1, .625);
+                break;
+            case 1:
+                c.box(out, icon, .375, 0, .375, .625, .0625, .625);
+                break;
+            case 2:
+                c.box(out, icon, .125, .125, .875, .875, .25, 1);
+                break;
+            case 3:
+                c.box(out, icon, .125, .125, 0, .875, .25, .125);
+                break;
+            case 4:
+                c.box(out, icon, .875, .125, .125, 1, .25, .875);
+                break;
+            case 5:
+                c.box(out, icon, 0, .125, .125, .125, .25, .875);
+                break;
+            default:
+                throw new IllegalArgumentException("玩家传感器朝向无效: " + c.metadata);
         }
     }
 
@@ -70,8 +103,8 @@ final class MalisisDoorsSpecialModels {
     private static void machine(MalisisDoorsModelContext c, AppearanceMesh.Builder out) {
         String name = c.identity.substring("malisisdoors:".length());
         int front = c.metadata == 0 ? 3 : c.metadata;
-        for (int side = 0; side < 6; side++) VanillaGhostGeometry.face(c.context, out,
-            c.icon(name + (side == front ? "" : "_side")), side, 0, 0, 0, 1, 1, 1);
+        for (int side = 0; side < 6; side++) VanillaGhostGeometry
+            .face(c.context, out, c.icon(name + (side == front ? "" : "_side")), side, 0, 0, 0, 1, 1, 1);
     }
 
     private static void vanishing(MalisisDoorsModelContext c, AppearanceMesh.Builder out) {
@@ -98,7 +131,8 @@ final class MalisisDoorsSpecialModels {
         if (duration <= 0) throw new IllegalArgumentException("消失方块 Duration 必须为正数");
         double scale = Math.max(0, Math.min(1, (duration - (double) d.getInteger("TransitionTimer")) / duration));
         if (scale == 0) return;
-        Matrix transform = new Matrix().translate(.5, .5, .5).scale(hasCopy ? scale : Math.max(0, scale - .001))
+        Matrix transform = new Matrix().translate(.5, .5, .5)
+            .scale(hasCopy ? scale : Math.max(0, scale - .001))
             .translate(-.5, -.5, -.5);
         c.transform(out, MalisisDoorsSpecialGeometry.alpha(mesh, scale), transform.values);
         if (hasCopy && scale < 1) {
@@ -111,9 +145,18 @@ final class MalisisDoorsSpecialModels {
                     double u = face < 4 ? mesh.get(v, 0) : mesh.get(v, 2);
                     if (face == 2 || face == 5) u = 1 - u;
                     double w = face < 2 ? mesh.get(v, 2) : 1 - mesh.get(v, 1);
-                    u = Math.max(0, Math.min(1, u)); w = Math.max(0, Math.min(1, w));
-                    overlay.vertex(mesh.get(v, 0), mesh.get(v, 1), mesh.get(v, 2), icon.getInterpolatedU(u * 16),
-                        icon.getInterpolatedV(w * 16), mesh.get(v, 5), mesh.get(v, 6), mesh.get(v, 7), (float) (1 - scale));
+                    u = Math.max(0, Math.min(1, u));
+                    w = Math.max(0, Math.min(1, w));
+                    overlay.vertex(
+                        mesh.get(v, 0),
+                        mesh.get(v, 1),
+                        mesh.get(v, 2),
+                        icon.getInterpolatedU(u * 16),
+                        icon.getInterpolatedV(w * 16),
+                        mesh.get(v, 5),
+                        mesh.get(v, 6),
+                        mesh.get(v, 7),
+                        (float) (1 - scale));
                 }
             }
             c.transform(out, overlay.build(), transform.values);
@@ -126,8 +169,13 @@ final class MalisisDoorsSpecialModels {
         c.requireModel(a != null && b != null && a != Blocks.air && b != Blocks.air);
         int direction = c.metadata;
         if (direction < 0 || direction > 5) throw new IllegalArgumentException("混合方块朝向无效: " + direction);
-        boolean transparent = a.canRenderInPass(1) || b.canRenderInPass(1) || a == Blocks.glass || b == Blocks.glass
-            || a == Blocks.leaves || b == Blocks.leaves || a == Blocks.leaves2 || b == Blocks.leaves2;
+        boolean transparent = a.canRenderInPass(1) || b.canRenderInPass(1)
+            || a == Blocks.glass
+            || b == Blocks.glass
+            || a == Blocks.leaves
+            || b == Blocks.leaves
+            || a == Blocks.leaves2
+            || b == Blocks.leaves2;
         mixedPass(c, out, a, c.data.getInteger("metadata1"), direction ^ 1, true, transparent);
         mixedPass(c, out, b, c.data.getInteger("metadata2"), direction, false, true);
     }
@@ -152,9 +200,16 @@ final class MalisisDoorsSpecialModels {
                 double u = face < 4 ? p[0] : p[2];
                 if (face == 2 || face == 5) u = 1 - u;
                 double w = face < 2 ? p[2] : 1 - p[1];
-                out.vertex((float) p[0], (float) p[1], (float) p[2], icon.getInterpolatedU(u * 16), icon.getInterpolatedV(w * 16),
-                    mesh.get(v, 5) * (tint ? red : 1), mesh.get(v, 6) * (tint ? green : 1),
-                    mesh.get(v, 7) * (tint ? blue : 1), alpha);
+                out.vertex(
+                    (float) p[0],
+                    (float) p[1],
+                    (float) p[2],
+                    icon.getInterpolatedU(u * 16),
+                    icon.getInterpolatedV(w * 16),
+                    mesh.get(v, 5) * (tint ? red : 1),
+                    mesh.get(v, 6) * (tint ? green : 1),
+                    mesh.get(v, 7) * (tint ? blue : 1),
+                    alpha);
             }
         }
     }
@@ -176,32 +231,65 @@ final class MalisisDoorsSpecialModels {
                 int v = q + i;
                 double u = (frameMesh.get(v, 3) - base.getMinU()) / (base.getMaxU() - base.getMinU());
                 double w = (frameMesh.get(v, 4) - base.getMinV()) / (base.getMaxV() - base.getMinV());
-                textured.vertex(frameMesh.get(v, 0), frameMesh.get(v, 1), frameMesh.get(v, 2), faceIcon.getInterpolatedU(u * 16),
-                    faceIcon.getInterpolatedV(w * 16), frameMesh.get(v, 5), frameMesh.get(v, 6), frameMesh.get(v, 7), frameMesh.get(v, 8));
+                textured.vertex(
+                    frameMesh.get(v, 0),
+                    frameMesh.get(v, 1),
+                    frameMesh.get(v, 2),
+                    faceIcon.getInterpolatedU(u * 16),
+                    faceIcon.getInterpolatedV(w * 16),
+                    frameMesh.get(v, 5),
+                    frameMesh.get(v, 6),
+                    frameMesh.get(v, 7),
+                    frameMesh.get(v, 8));
             }
         }
         double facing = bigAngle(c.metadata & 3);
-        c.transform(out, textured.build(), new Matrix().translate(.5, .5, .5).rotateY(facing).translate(-.5, -.5, -.5).values);
+        c.transform(
+            out,
+            textured.build(),
+            new Matrix().translate(.5, .5, .5)
+                .rotateY(facing)
+                .translate(-.5, -.5, -.5).values);
         IIcon door = c.icon(c.identity.substring("malisisdoors:".length()));
         boolean opened = opened(c.data, c.metadata);
         for (int right = 0; right < 2; right++) {
             double hinge = right == 0 ? 0 : 3;
-            Matrix matrix = new Matrix().translate(.5, .5, .5).rotateY(facing).translate(hinge, 0, .40625)
-                .rotateY(opened ? right == 0 ? 105 : -105 : 0).translate(-hinge, 0, -.40625).translate(-.5, -.5, -.5);
-            c.transform(out, c.obj("malisisdoors:models/big_door.obj", right == 0 ? "left" : "right", door), matrix.values);
+            Matrix matrix = new Matrix().translate(.5, .5, .5)
+                .rotateY(facing)
+                .translate(hinge, 0, .40625)
+                .rotateY(opened ? right == 0 ? 105 : -105 : 0)
+                .translate(-hinge, 0, -.40625)
+                .translate(-.5, -.5, -.5);
+            c.transform(
+                out,
+                c.obj("malisisdoors:models/big_door.obj", right == 0 ? "left" : "right", door),
+                matrix.values);
         }
     }
 
     private static void ladder(MalisisDoorsModelContext c, AppearanceMesh.Builder out) {
         double angle;
         switch (c.metadata) {
-            case 2: angle = -90; break;
-            case 3: angle = 90; break;
-            case 5: angle = 180; break;
-            default: angle = 0;
+            case 2:
+                angle = -90;
+                break;
+            case 3:
+                angle = 90;
+                break;
+            case 5:
+                angle = 180;
+                break;
+            default:
+                angle = 0;
         }
-        Matrix matrix = new Matrix().translate(.5, .5, .5).rotateY(angle).translate(-1, 0, 0).translate(-.5, -.5, -.5);
-        c.transform(out, c.obj("malisisdoors:models/rustyhatch.obj", "ladder", c.icon("rusty_hatch_handle")), matrix.values);
+        Matrix matrix = new Matrix().translate(.5, .5, .5)
+            .rotateY(angle)
+            .translate(-1, 0, 0)
+            .translate(-.5, -.5, -.5);
+        c.transform(
+            out,
+            c.obj("malisisdoors:models/rustyhatch.obj", "ladder", c.icon("rusty_hatch_handle")),
+            matrix.values);
     }
 
     private static void hatch(MalisisDoorsModelContext c, AppearanceMesh.Builder out) {
@@ -214,26 +302,48 @@ final class MalisisDoorsSpecialModels {
             int dx = c.data.getInteger("mbOffsetX"), dz = c.data.getInteger("mbOffsetZ");
             if ((direction == 2 || direction == 3) && dz == 0 || (direction == 4 || direction == 5) && dx == 0) return;
             if (!c.access.isSideSolid(x(c) + dir.offsetX, y(c), z(c) + dir.offsetZ, dir.getOpposite(), false)) return;
-            Matrix matrix = new Matrix().translate(.5, .5, .5).translate(-dir.offsetX, top ? -1 : 0, -dir.offsetZ)
-                .translate(0, top ? .875 : 0, 0).rotateY(angle).translate(-.5, -.5, -.5);
-            c.transform(out, c.obj("malisisdoors:models/rustyhatch.obj", "ladder", c.icon("rusty_hatch_handle")), matrix.values);
+            Matrix matrix = new Matrix().translate(.5, .5, .5)
+                .translate(-dir.offsetX, top ? -1 : 0, -dir.offsetZ)
+                .translate(0, top ? .875 : 0, 0)
+                .rotateY(angle)
+                .translate(-.5, -.5, -.5);
+            c.transform(
+                out,
+                c.obj("malisisdoors:models/rustyhatch.obj", "ladder", c.icon("rusty_hatch_handle")),
+                matrix.values);
             return;
         }
         Matrix frame = hatchSetup(top, angle);
-        c.transform(out, c.obj("malisisdoors:models/rustyhatch.obj", "frame", c.icon(Blocks.furnace, 0, 1)), frame.translate(-.5, -.5, -.5).values);
+        c.transform(
+            out,
+            c.obj("malisisdoors:models/rustyhatch.obj", "frame", c.icon(Blocks.furnace, 0, 1)),
+            frame.translate(-.5, -.5, -.5).values);
         boolean opened = opened(c.data, metadata);
         Matrix door = hatchSetup(top, angle).translate(-.375, top ? -.375 : -.5, 0)
-            .rotateZ(opened ? top ? 90 : -90 : 0).translate(.375, top ? .375 : .5, 0);
-        c.transform(out, c.obj("malisisdoors:models/rustyhatch.obj", "door", c.icon("rusty_hatch")), door.translate(-.5, -.5, -.5).values);
+            .rotateZ(opened ? top ? 90 : -90 : 0)
+            .translate(.375, top ? .375 : .5, 0);
+        c.transform(
+            out,
+            c.obj("malisisdoors:models/rustyhatch.obj", "door", c.icon("rusty_hatch")),
+            door.translate(-.5, -.5, -.5).values);
         // ParallelTransformation 先追加门的旋转，再追加手柄绕其自身轴的 400 度旋转。
         Matrix handle = hatchSetup(top, angle).translate(-.375, top ? -.375 : -.5, 0)
-            .rotateZ(opened ? top ? 90 : -90 : 0).translate(.375, top ? .375 : .5, 0)
-            .translate(.5, 0, .5).rotateY(opened ? 400 : 0).translate(-.5, 0, -.5).translate(-.5, -.5, -.5);
-        c.transform(out, c.obj("malisisdoors:models/rustyhatch.obj", "handle", c.icon("rusty_hatch_handle")), handle.values);
+            .rotateZ(opened ? top ? 90 : -90 : 0)
+            .translate(.375, top ? .375 : .5, 0)
+            .translate(.5, 0, .5)
+            .rotateY(opened ? 400 : 0)
+            .translate(-.5, 0, -.5)
+            .translate(-.5, -.5, -.5);
+        c.transform(
+            out,
+            c.obj("malisisdoors:models/rustyhatch.obj", "handle", c.icon("rusty_hatch_handle")),
+            handle.values);
     }
 
     private static Matrix hatchSetup(boolean top, double angle) {
-        return new Matrix().translate(.5, .5, .5).translate(0, top ? .875 : 0, 0).rotateY(angle);
+        return new Matrix().translate(.5, .5, .5)
+            .translate(0, top ? .875 : 0, 0)
+            .rotateY(angle);
     }
 
     private static void forcefield(MalisisDoorsModelContext c, AppearanceMesh.Builder out) {
@@ -244,26 +354,47 @@ final class MalisisDoorsSpecialModels {
         double[] max = { c.data.getDouble("mbMaxX"), c.data.getDouble("mbMaxY"), c.data.getDouble("mbMaxZ") };
         int direction = c.data.getInteger("mbDirection");
         if (direction == 4 || direction == 5) {
-            double t = min[0]; min[0] = min[2]; min[2] = t;
-            t = max[0]; max[0] = max[2]; max[2] = t;
+            double t = min[0];
+            min[0] = min[2];
+            min[2] = t;
+            t = max[0];
+            max[0] = max[2];
+            max[2] = t;
         }
         double shiftX = 1 - max[0] - min[0], shiftZ = 1 - max[2] - min[2];
-        if (direction == 3 || direction == 4) { min[0] += shiftX; max[0] += shiftX; }
-        if (direction == 2 || direction == 4) { min[2] += shiftZ; max[2] += shiftZ; }
+        if (direction == 3 || direction == 4) {
+            min[0] += shiftX;
+            max[0] += shiftX;
+        }
+        if (direction == 2 || direction == 4) {
+            min[2] += shiftZ;
+            max[2] += shiftZ;
+        }
         for (int i = 0; i < 3; i++) if (!Double.isFinite(min[i]) || !Double.isFinite(max[i]) || max[i] - min[i] < 1)
             throw new IllegalArgumentException("力场多格边界无效");
         int axis = max[1] - min[1] == 1 ? 1 : max[0] - min[0] == 1 ? 0 : max[2] - min[2] == 1 ? 2 : -1;
         if (axis < 0) throw new IllegalArgumentException("力场必须有单格厚度的平面");
-        double[] offset = { c.data.getInteger("mbOffsetX"), c.data.getInteger("mbOffsetY"), c.data.getInteger("mbOffsetZ") };
+        double[] offset = { c.data.getInteger("mbOffsetX"), c.data.getInteger("mbOffsetY"),
+            c.data.getInteger("mbOffsetZ") };
         double fixed = min[axis] + .5 + offset[axis];
         if (fixed < 0 || fixed > 1) return;
         int uAxis = axis == 0 ? 2 : 0, vAxis = axis == 1 ? 2 : 1;
         double u0 = Math.max(0, min[uAxis] + offset[uAxis]), u1 = Math.min(1, max[uAxis] + offset[uAxis]);
         double v0 = Math.max(0, min[vAxis] + offset[vAxis]), v1 = Math.min(1, max[vAxis] + offset[vAxis]);
         if (u1 <= u0 || v1 <= v0) return;
-        MalisisDoorsSpecialGeometry.forcefield(out, c.icon("forcefield/forcefield00"), axis, fixed, u0, v0, u1, v1,
-            (u0 - offset[uAxis] - min[uAxis]) / 3, (v0 - offset[vAxis] - min[vAxis]) / 3,
-            (u1 - offset[uAxis] - min[uAxis]) / 3, (v1 - offset[vAxis] - min[vAxis]) / 3,
+        MalisisDoorsSpecialGeometry.forcefield(
+            out,
+            c.icon("forcefield/forcefield00"),
+            axis,
+            fixed,
+            u0,
+            v0,
+            u1,
+            v1,
+            (u0 - offset[uAxis] - min[uAxis]) / 3,
+            (v0 - offset[vAxis] - min[vAxis]) / 3,
+            (u1 - offset[uAxis] - min[uAxis]) / 3,
+            (v1 - offset[vAxis] - min[vAxis]) / 3,
             axis == 1 && max[2] - min[2] > max[0] - min[0]);
     }
 
@@ -275,9 +406,11 @@ final class MalisisDoorsSpecialModels {
         c.requireModel(c.access.getBlock(ox, oy, oz) == c.block);
         return c.access.getBlockMetadata(ox, oy, oz);
     }
+
     private static boolean origin(NBTTagCompound d) {
         return d.getInteger("mbOffsetX") == 0 && d.getInteger("mbOffsetY") == 0 && d.getInteger("mbOffsetZ") == 0;
     }
+
     private static boolean opened(NBTTagCompound d, int metadata) {
         if (!d.hasKey("state")) return (metadata & 4) != 0;
         int state = d.getInteger("state");
@@ -285,9 +418,11 @@ final class MalisisDoorsSpecialModels {
         // 动画相位归宿主运行状态，OPENING/CLOSING 按保存状态选择运动目标端点。
         return state == 2 || state == 3;
     }
+
     private static double bigAngle(int direction) {
         return direction == 0 ? 90 : direction == 2 ? -90 : direction == 3 ? 180 : 0;
     }
+
     private static int side(AppearanceMesh mesh, int q) {
         double ax = mesh.get(q + 1, 0) - mesh.get(q, 0), ay = mesh.get(q + 1, 1) - mesh.get(q, 1),
             az = mesh.get(q + 1, 2) - mesh.get(q, 2);
@@ -298,7 +433,16 @@ final class MalisisDoorsSpecialModels {
         if (Math.abs(nz) >= Math.abs(nx)) return nz < 0 ? 2 : 3;
         return nx < 0 ? 4 : 5;
     }
-    private static int x(MalisisDoorsModelContext c) { return Math.toIntExact(c.context.getLocalX()); }
-    private static int y(MalisisDoorsModelContext c) { return Math.toIntExact(c.context.getLocalY()); }
-    private static int z(MalisisDoorsModelContext c) { return Math.toIntExact(c.context.getLocalZ()); }
+
+    private static int x(MalisisDoorsModelContext c) {
+        return Math.toIntExact(c.context.getLocalX());
+    }
+
+    private static int y(MalisisDoorsModelContext c) {
+        return Math.toIntExact(c.context.getLocalY());
+    }
+
+    private static int z(MalisisDoorsModelContext c) {
+        return Math.toIntExact(c.context.getLocalZ());
+    }
 }

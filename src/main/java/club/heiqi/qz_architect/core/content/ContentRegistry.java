@@ -5,41 +5,65 @@ import java.util.Map;
 
 /** 每个职责下的精确身份对应一个能力入口，替换时声明原提供者。 */
 public final class ContentRegistry<T> {
+
     public final String responsibility;
     private final Map<String, Registration<T>> registrations = new HashMap<>();
     private volatile long revision;
-    public ContentRegistry() { this("content"); }
+
+    public ContentRegistry() {
+        this("content");
+    }
+
     /** 每个注册表维护一种职责，解释、外观和放置分别注册与替换。 */
     public ContentRegistry(String responsibility) {
-        this.responsibility=java.util.Objects.requireNonNull(responsibility);
+        this.responsibility = java.util.Objects.requireNonNull(responsibility);
         if (responsibility.isEmpty()) throw new IllegalArgumentException("注册责任不能为空");
     }
+
     public synchronized void register(String identity, String provider, String replaces, T capability) {
-        java.util.Objects.requireNonNull(identity); java.util.Objects.requireNonNull(provider); java.util.Objects.requireNonNull(capability);
+        java.util.Objects.requireNonNull(identity);
+        java.util.Objects.requireNonNull(provider);
+        java.util.Objects.requireNonNull(capability);
         Registration<T> previous = registrations.get(identity);
-        if (previous != null && !previous.provider.equals(replaces)) throw new IllegalArgumentException("能力冲突：" + responsibility + "/" + identity);
+        if (previous != null && !previous.provider.equals(replaces))
+            throw new IllegalArgumentException("能力冲突：" + responsibility + "/" + identity);
         if (previous == null && replaces != null) throw new IllegalArgumentException("替换目标不存在：" + replaces);
         long next = Math.incrementExact(revision);
         registrations.put(identity, new Registration<>(provider, capability));
         revision = next;
     }
+
     /** 后台使用同一注册版本的独立快照，依赖方按版本变化使缓存失效。 */
     public synchronized ContentRegistry<T> snapshot() {
         ContentRegistry<T> copy = new ContentRegistry<>(responsibility);
-        copy.registrations.putAll(registrations); copy.revision = revision;
+        copy.registrations.putAll(registrations);
+        copy.revision = revision;
         return copy;
     }
-    public long revision() { return revision; }
+
+    public long revision() {
+        return revision;
+    }
+
     /** 刷新默认能力前查询职责所有者，保留扩展显式接管的提供者。 */
     public String provider(String identity) {
-        Registration<T> registration=registrations.get(identity);return registration==null?null:registration.provider;
+        Registration<T> registration = registrations.get(identity);
+        return registration == null ? null : registration.provider;
     }
+
     public T find(String identity) {
         Registration<T> registration = registrations.get(identity);
         return registration == null ? null : registration.capability;
     }
+
     private static final class Registration<T> {
-        final String provider; final T capability;
-        Registration(String provider, T capability) { this.provider=provider; this.capability=capability; }
+
+        final String provider;
+        final T capability;
+
+        Registration(String provider, T capability) {
+            this.provider = provider;
+            this.capability = capability;
+        }
     }
 }

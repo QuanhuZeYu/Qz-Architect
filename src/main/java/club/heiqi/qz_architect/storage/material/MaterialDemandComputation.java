@@ -7,6 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
+
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.RecordRef;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
@@ -20,6 +21,7 @@ import club.heiqi.qz_architect.storage.png.PngCardReader;
 
 /** 实际格位、核心组成叶、附加项和外部归并各保留续进位置；每个实际格位只承担一次材料需求。 */
 final class MaterialDemandComputation implements AutoCloseable {
+
     private static final long MAX_GROUP_BYTES = 64L * 1024 * 1024;
     private final BodyReader body;
     private final Path directory;
@@ -40,26 +42,57 @@ final class MaterialDemandComputation implements AutoCloseable {
     private boolean bodyClosed, complete;
 
     private MaterialDemandComputation(BodyReader body, MaterialDemandResolver.Snapshot resolver,
-            MaterialDemandRows rows, BooleanSupplier active, Path directory) {
-        this.directory = directory; this.body = body; this.resolver = resolver; this.rows = rows; this.active = active;
+        MaterialDemandRows rows, BooleanSupplier active, Path directory) {
+        this.directory = directory;
+        this.body = body;
+        this.resolver = resolver;
+        this.rows = rows;
+        this.active = active;
         totalCells = Math.multiplyExact(Math.multiplyExact(body.sizeX(), body.sizeY()), body.sizeZ());
         totalExtras = Math.addExact(body.attachmentCount(), body.entityCount());
     }
+
     static MaterialDemandComputation open(Path card, BlueprintIdentity identity, Path directory,
-            MaterialDemandResolver.Snapshot resolver, BooleanSupplier active) throws IOException {
+        MaterialDemandResolver.Snapshot resolver, BooleanSupplier active) throws IOException {
         BodyReader body = PngCardReader.openBody(card, identity, active, 0);
         MaterialDemandRows rows = new MaterialDemandRows(directory, active);
-        try { return new MaterialDemandComputation(body, resolver, rows, active, directory); }
-        catch (RuntimeException | Error failure) {
-            try { body.close(); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
-            try { rows.close(); } catch (IOException cleanup) { failure.addSuppressed(cleanup); } throw failure;
+        try {
+            return new MaterialDemandComputation(body, resolver, rows, active, directory);
+        } catch (RuntimeException | Error failure) {
+            try {
+                body.close();
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            try {
+                rows.close();
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
         }
     }
-    MaterialDemandRows.Preview observe(String query) { return rows.observe(query); }
-    void release(MaterialDemandRows.Preview preview) { rows.release(preview); }
-    boolean complete() { return complete; }
-    long processedMergeRows() { return rows.processedMergeRows(); }
-    MaterialDemandRows.Run takeResult() { return rows.takeResult(); }
+
+    MaterialDemandRows.Preview observe(String query) {
+        return rows.observe(query);
+    }
+
+    void release(MaterialDemandRows.Preview preview) {
+        rows.release(preview);
+    }
+
+    boolean complete() {
+        return complete;
+    }
+
+    long processedMergeRows() {
+        return rows.processedMergeRows();
+    }
+
+    MaterialDemandRows.Run takeResult() {
+        return rows.takeResult();
+    }
+
     void advance(MaterialDemandWork work) throws IOException {
         long started = work.used();
         try {
@@ -67,11 +100,18 @@ final class MaterialDemandComputation implements AutoCloseable {
                 check();
                 if (rows.hasWork()) {
                     rows.advance(work);
-                    if (rows.finished()) { complete = true; break; }
+                    if (rows.finished()) {
+                        complete = true;
+                        break;
+                    }
                     if (rows.hasWork()) break;
                 }
                 if (pendingRows != null) {
-                    if (pendingIndex == pendingRows.size()) { pendingRows = null; pendingIndex = 0; continue; }
+                    if (pendingIndex == pendingRows.size()) {
+                        pendingRows = null;
+                        pendingIndex = 0;
+                        continue;
+                    }
                     if (!work.take()) break;
                     if (rows.add(pendingRows.get(pendingIndex))) pendingIndex++;
                     continue;
@@ -82,14 +122,18 @@ final class MaterialDemandComputation implements AutoCloseable {
                         check();
                         long position = position(member.x, member.y, member.z);
                         // 叶归属由核心游标统一核对；跨组合别名只认领同一实际格位一次。
-                        if (!marks.firstCell(position, member.content.ref.id) || beforeGroupScan(member.x, member.y, member.z)) return;
-                        if (ContentRecord.ENTRY.equals(member.content.ref.partition) || ContentRecord.SOURCE.equals(member.content.ref.partition))
+                        if (!marks.firstCell(position, member.content.ref.id)
+                            || beforeGroupScan(member.x, member.y, member.z)) return;
+                        if (ContentRecord.ENTRY.equals(member.content.ref.partition)
+                            || ContentRecord.SOURCE.equals(member.content.ref.partition))
                             entry(member.x, member.y, member.z, member.content);
                         else accept(Resolution.unresolved());
                     });
                     if (leaves.minimumBytes() > MAX_GROUP_BYTES) throw new IOException("材料组成递归工作集超出额度：" + groupRef);
                     if (done) {
-                        leaves.close(); leaves = null; groupRef = null;
+                        leaves.close();
+                        leaves = null;
+                        groupRef = null;
                         if (!marks.hasCell(groupFirstCell)) throw new IOException("材料组合未声明当前实际格位");
                     }
                     continue;
@@ -98,14 +142,21 @@ final class MaterialDemandComputation implements AutoCloseable {
                     if (!work.take()) break;
                     if (cellRefs == null) loadPage();
                     int index = cellIndex++;
-                    cell(baseX + index / pageSizeZ / pageSizeY, baseY + index / pageSizeZ % pageSizeY,
-                        baseZ + index % pageSizeZ, cellRefs[index]);
+                    cell(
+                        baseX + index / pageSizeZ / pageSizeY,
+                        baseY + index / pageSizeZ % pageSizeY,
+                        baseZ + index % pageSizeZ,
+                        cellRefs[index]);
                     processedCells++;
                     if (cellIndex == cellRefs.length) {
-                        cellRefs = null; cellIndex = 0;
+                        cellRefs = null;
+                        cellIndex = 0;
                         if (++pageZ > (body.sizeZ() - 1) / BodyWriter.PAGE_SIZE) {
                             pageZ = 0;
-                            if (++pageY > (body.sizeY() - 1) / BodyWriter.PAGE_SIZE) { pageY = 0; pageX++; }
+                            if (++pageY > (body.sizeY() - 1) / BodyWriter.PAGE_SIZE) {
+                                pageY = 0;
+                                pageX++;
+                            }
                         }
                     }
                     continue;
@@ -114,83 +165,148 @@ final class MaterialDemandComputation implements AutoCloseable {
                     if (!work.take()) break;
                     ContentRecord record = processedExtras < body.attachmentCount() ? body.attachment(processedExtras)
                         : body.entity(processedExtras - body.attachmentCount());
-                    accept(resolver.resolve(new Unit(record, Collections.emptyList()))); processedExtras++; continue;
+                    accept(resolver.resolve(new Unit(record, Collections.emptyList())));
+                    processedExtras++;
+                    continue;
                 }
                 // 扫描结束即释放卡片 reader；最终归并继续独立流式推进。
-                closeBody(); entries.clear(); cacheBytes = 0; rows.finish();
+                closeBody();
+                entries.clear();
+                cacheBytes = 0;
+                rows.finish();
             }
-        } finally { generation = Math.addExact(generation, work.used() - started); }
+        } finally {
+            generation = Math.addExact(generation, work.used() - started);
+        }
     }
+
     private void loadPage() throws IOException {
-        baseX = pageX * BodyWriter.PAGE_SIZE; baseY = pageY * BodyWriter.PAGE_SIZE; baseZ = pageZ * BodyWriter.PAGE_SIZE;
+        baseX = pageX * BodyWriter.PAGE_SIZE;
+        baseY = pageY * BodyWriter.PAGE_SIZE;
+        baseZ = pageZ * BodyWriter.PAGE_SIZE;
         int nx = (int) Math.min(BodyWriter.PAGE_SIZE, body.sizeX() - baseX);
         pageSizeY = (int) Math.min(BodyWriter.PAGE_SIZE, body.sizeY() - baseY);
         pageSizeZ = (int) Math.min(BodyWriter.PAGE_SIZE, body.sizeZ() - baseZ);
-        cellRefs = new RecordRef[nx * pageSizeY * pageSizeZ]; int[] index = { 0 };
-        body.readCellRefs(baseX, baseY, baseZ, baseX + nx - 1, baseY + pageSizeY - 1, baseZ + pageSizeZ - 1,
+        cellRefs = new RecordRef[nx * pageSizeY * pageSizeZ];
+        int[] index = { 0 };
+        body.readCellRefs(
+            baseX,
+            baseY,
+            baseZ,
+            baseX + nx - 1,
+            baseY + pageSizeY - 1,
+            baseZ + pageSizeZ - 1,
             (x, y, z, ref) -> cellRefs[index[0]++] = ref);
     }
+
     private void check() throws IOException {
-        if (!active.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new IOException("材料解算用途已结束");
+        if (!active.getAsBoolean() || Thread.currentThread()
+            .isInterrupted()) throw new IOException("材料解算用途已结束");
     }
+
     private void accept(Resolution resolution) {
         if (pendingRows != null) throw new IllegalStateException("材料单元尚未消费完成");
         if (!resolution.resolved) unresolved = Math.incrementExact(unresolved);
-        pendingRows = resolution.rows; pendingIndex = 0;
+        pendingRows = resolution.rows;
+        pendingIndex = 0;
     }
+
     private void closeBody() throws IOException {
         IOException failure = null;
-        if (leaves != null) { leaves.close(); leaves = null; }
+        if (leaves != null) {
+            leaves.close();
+            leaves = null;
+        }
         if (marks != null) {
-            MaterialDemandMarks closing = marks; marks = null;
-            try { closing.close(); } catch (IOException error) { failure = error; }
+            MaterialDemandMarks closing = marks;
+            marks = null;
+            try {
+                closing.close();
+            } catch (IOException error) {
+                failure = error;
+            }
         }
         if (!bodyClosed) {
             bodyClosed = true;
-            try { body.close(); } catch (IOException error) { if (failure == null) failure = error; else failure.addSuppressed(error); }
+            try {
+                body.close();
+            } catch (IOException error) {
+                if (failure == null) failure = error;
+                else failure.addSuppressed(error);
+            }
         }
         if (failure != null) throw failure;
     }
-    @Override public void close() throws IOException {
+
+    @Override
+    public void close() throws IOException {
         IOException failure = null;
-        try { closeBody(); } catch (IOException error) { failure = error; }
-        try { rows.close(); } catch (IOException error) { if (failure == null) failure = error; else failure.addSuppressed(error); }
-        entries.clear(); cellRefs = null; pendingRows = null;
+        try {
+            closeBody();
+        } catch (IOException error) {
+            failure = error;
+        }
+        try {
+            rows.close();
+        } catch (IOException error) {
+            if (failure == null) failure = error;
+            else failure.addSuppressed(error);
+        }
+        entries.clear();
+        cellRefs = null;
+        pendingRows = null;
         if (failure != null) throw failure;
     }
+
     /** 位图在首次遇到组合时才创建；此前已按存储页顺序消费的直接格位沿用扫描位置去重。 */
     private boolean beforeGroupScan(long x, long y, long z) {
         for (int stage = 0; stage < 2; stage++) for (int axis = 0; axis < 3; axis++) {
             long point = axis == 0 ? x : axis == 1 ? y : z;
             long first = axis == 0 ? groupX : axis == 1 ? groupY : groupZ;
-            int order = Long.compare(stage == 0 ? point / BodyWriter.PAGE_SIZE : point, stage == 0 ? first / BodyWriter.PAGE_SIZE : first);
+            int order = Long.compare(
+                stage == 0 ? point / BodyWriter.PAGE_SIZE : point,
+                stage == 0 ? first / BodyWriter.PAGE_SIZE : first);
             if (order != 0) return order < 0;
         }
         return false;
     }
+
     private long position(long x, long y, long z) throws IOException {
         if (x < 0 || y < 0 || z < 0 || x >= body.sizeX() || y >= body.sizeY() || z >= body.sizeZ())
             throw new IOException("材料组成叶坐标越界");
-        return Math.addExact(Math.multiplyExact(Math.addExact(Math.multiplyExact(x, body.sizeY()), y), body.sizeZ()), z);
+        return Math
+            .addExact(Math.multiplyExact(Math.addExact(Math.multiplyExact(x, body.sizeY()), y), body.sizeZ()), z);
     }
+
     private void entry(long x, long y, long z, ContentRecord record) throws IOException {
         Resolution resolution = entries.get(record.ref);
         if (resolution == null) {
-            if (resolver.positionDependent(record)) { accept(resolver.resolveAt(body, x, y, z, new Unit(record, Collections.emptyList()))); return; }
+            if (resolver.positionDependent(record)) {
+                accept(resolver.resolveAt(body, x, y, z, new Unit(record, Collections.emptyList())));
+                return;
+            }
             resolution = resolver.resolve(new Unit(record, Collections.emptyList()));
             long bytes = 64;
             for (MaterialDemand.Row row : resolution.rows) bytes = Math.addExact(bytes, row.memoryBytes());
-            if (entries.size() >= 256 || cacheBytes + bytes > 1024 * 1024) { entries.clear(); cacheBytes = 0; }
-            if (bytes <= 1024 * 1024) { entries.put(record.ref, resolution); cacheBytes += bytes; }
+            if (entries.size() >= 256 || cacheBytes + bytes > 1024 * 1024) {
+                entries.clear();
+                cacheBytes = 0;
+            }
+            if (bytes <= 1024 * 1024) {
+                entries.put(record.ref, resolution);
+                cacheBytes += bytes;
+            }
         }
         accept(resolution);
     }
+
     private void cell(long x, long y, long z, RecordRef ref) throws IOException {
         check();
         if (ContentRecord.ENTRY.equals(ref.partition) || ContentRecord.SOURCE.equals(ref.partition)) {
             if (marks != null && marks.hasCell(position(x, y, z))) return;
             Resolution cached = entries.get(ref);
-            if (cached == null) entry(x, y, z, body.record(ref)); else accept(cached);
+            if (cached == null) entry(x, y, z, body.record(ref));
+            else accept(cached);
             return;
         }
         if (!ContentRecord.COMPOSITE.equals(ref.partition)) throw new IOException("主体格位引用了非法分区");
@@ -203,6 +319,11 @@ final class MaterialDemandComputation implements AutoCloseable {
         if (marks.hasCell(current)) return;
         if (body.recordMemoryBytes(ref) > MAX_GROUP_BYTES) throw new IOException("材料组合根记录超出工作集额度：" + ref);
         ContentRecord group = body.recordForBudget(ref);
-        groupRef = ref; groupFirstCell = current; groupX = x; groupY = y; groupZ = z; leaves = resolver.leaves(body, group);
+        groupRef = ref;
+        groupFirstCell = current;
+        groupX = x;
+        groupY = y;
+        groupZ = z;
+        leaves = resolver.leaves(body, group);
     }
 }

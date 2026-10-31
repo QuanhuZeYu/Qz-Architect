@@ -19,7 +19,6 @@ pluginManagement {
         mavenLocal()
     }
 }
-
 plugins {
     id("com.gtnewhorizons.gtnhsettingsconvention") version("2.0.25")
 }

@@ -1,4 +1,3 @@
-
 plugins {
     id("com.github.ElytraServers.elytra-conventions") version("v1.1.2")
     id("com.gtnewhorizons.gtnhconvention")
@@ -12,10 +11,17 @@ val desktop by sourceSets.creating {
 val desktopUilibVersion = providers.gradleProperty("uilibVersion").get()
 dependencies {
     add(desktop.implementationConfigurationName, "asia.quanhuzeyu.uilib:desktop:$desktopUilibVersion")
-    add(desktop.implementationConfigurationName, "asia.quanhuzeyu.uilib:minecraft-host:${findProperty("uilibHostVersion") ?: desktopUilibVersion}:development-java8") { isTransitive = false }
+    add(
+        desktop.implementationConfigurationName,
+        "asia.quanhuzeyu.uilib:minecraft-host:${findProperty("uilibHostVersion") ?: desktopUilibVersion}:development-java8"
+    ) {
+        isTransitive = false
+    }
 }
 tasks.named<JavaCompile>(desktop.compileJavaTaskName) {
-    javaCompiler.set(javaToolchains.compilerFor { languageVersion.set(JavaLanguageVersion.of(21)) })
+    javaCompiler.set(javaToolchains.compilerFor {
+        languageVersion.set(JavaLanguageVersion.of(21))
+    })
     options.release.set(21)
 }
 // Mod 构建检查生产 source set，desktopCheck 按需编译和检查桌面预览。
@@ -33,7 +39,9 @@ tasks.register<JavaExec>("desktopGallery") {
     description = "打开 Architect 桌面广场：位置圆盘、实例工作面与共享设置"
     classpath = desktop.runtimeClasspath
     mainClass.set("club.heiqi.qz_architect.client.ui.ArchitectDesktop")
-    javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(21)) })
+    javaLauncher.set(javaToolchains.launcherFor {
+        languageVersion.set(JavaLanguageVersion.of(21))
+    })
     jvmArgs("-Dfile.encoding=UTF-8", "-Xmx1g")
     val directory = layout.buildDirectory.dir("architect-desktop").get().asFile
     workingDir(directory)

@@ -1,12 +1,7 @@
 package club.heiqi.qz_architect.client.appearance;
 
 import java.io.IOException;
-import club.heiqi.qz_architect.client.PreviewPart;
-import club.heiqi.qz_architect.core.content.ContentRecord;
-import club.heiqi.qz_architect.core.content.SemanticValue;
-import club.heiqi.qz_architect.platform.forge.content.NbtSnapshot;
-import club.heiqi.qz_architect.platform.forge.content.ForgeVanillaStateCodec;
-import cpw.mods.fml.common.eventhandler.SubscribeEvent;
+
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockDoublePlant;
 import net.minecraft.block.BlockRailBase;
@@ -17,95 +12,182 @@ import net.minecraft.util.IIcon;
 import net.minecraftforge.client.event.TextureStitchEvent;
 import net.minecraftforge.common.MinecraftForge;
 
-/** 模型家族输出单格局部四边形，由自有 backend 绘制。
- * 身份与姿态来自同轮共同内容解释，模型能力只编译几何，不维护另一份安装资格。 */
+import club.heiqi.qz_architect.client.PreviewPart;
+import club.heiqi.qz_architect.core.content.ContentRecord;
+import club.heiqi.qz_architect.core.content.SemanticValue;
+import club.heiqi.qz_architect.platform.forge.content.NbtSnapshot;
+import cpw.mods.fml.common.eventhandler.SubscribeEvent;
+
+/**
+ * 模型家族输出单格局部四边形，由自有 backend 绘制。
+ * 身份与姿态来自同轮共同内容解释，模型能力只编译几何，不维护另一份安装资格。
+ */
 public final class VanillaBlockAppearance {
-    private static final float GHOST_ALPHA=1.0F;
+
+    private static final float GHOST_ALPHA = 1.0F;
+
     /** 内容或资源能力缺口；与提供者抛出的非预期错误分开处理。 */
     public static class Unavailable extends RuntimeException {
-        private static final long serialVersionUID=1L;
-        public Unavailable(String message){super(message,null,false,false);}
-    }
-    public interface Renderer {
-        AppearanceMesh compile(PreviewPart part,PreviewPart.Cell cell,boolean terrain);
-    }
-    private final club.heiqi.qz_architect.core.content.ContentRegistry<Renderer> registry=
-        new club.heiqi.qz_architect.core.content.ContentRegistry<>("appearance");
-    public VanillaBlockAppearance(){
-        VanillaAppearanceTransform.install();
-        // 平台已完成方块注册后装配当前原版身份；第三方经同一入口显式注册或替换。
-        for(String identity:club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.snapshot().identities()){
-            if(identity.startsWith("minecraft:"))registry.register(identity,"qz:vanilla",null,this::vanilla);
+
+        private static final long serialVersionUID = 1L;
+
+        public Unavailable(String message) {
+            super(message, null, false, false);
         }
     }
-    public club.heiqi.qz_architect.core.content.ContentRegistry<Renderer> registry(){return registry;}
+
+    public interface Renderer {
+
+        AppearanceMesh compile(PreviewPart part, PreviewPart.Cell cell, boolean terrain);
+    }
+
+    private final club.heiqi.qz_architect.core.content.ContentRegistry<Renderer> registry = new club.heiqi.qz_architect.core.content.ContentRegistry<>(
+        "appearance");
+
+    public VanillaBlockAppearance() {
+        VanillaAppearanceTransform.install();
+        // 平台已完成方块注册后装配当前原版身份；第三方经同一入口显式注册或替换。
+        for (String identity : club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.snapshot()
+            .identities()) {
+            if (identity.startsWith("minecraft:")) registry.register(identity, "qz:vanilla", null, this::vanilla);
+        }
+    }
+
+    public club.heiqi.qz_architect.core.content.ContentRegistry<Renderer> registry() {
+        return registry;
+    }
+
     private static boolean texturesInstalled;
-    private static final TextureEvents TEXTURES=new TextureEvents();
+    private static final TextureEvents TEXTURES = new TextureEvents();
 
     /** 客户端初始化调用一次；必须先于下一轮方块图集 stitch。每轮新 sprite 替换旧 UV。 */
-    public static synchronized void installTextures(){
-        if(texturesInstalled)return;
-        MinecraftForge.EVENT_BUS.register(TEXTURES);texturesInstalled=true;
-    }
-    public static final class TextureEvents {
-        @SubscribeEvent public void before(TextureStitchEvent.Pre event){VanillaGhostTextures.register(event.map);}
-    }
-    /** 客户端线程编译模型；模型对共享 Block bounds 的临时调整在 finally 中恢复。 */
-    public AppearanceMesh compile(PreviewPart part,PreviewPart.Cell cell,boolean terrain){
-        String identity=identity(cell.record);
-        Renderer renderer=identity==null?null:registry.find(identity);
-        if(renderer==null&&part.blockContent.supports(cell.record)&&part.blockContent.installationIdentity(cell.record).startsWith("minecraft:"))renderer=this::vanilla;
-        return renderer==null?null:renderer.compile(part,cell,terrain);
-    }
-    /** 外观分发与占位诊断共用来源身份，保留完整来源中的真实注册名。 */
-    public static String identity(ContentRecord record){
-        return club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.identity(record);
-    }
-    AppearanceMesh vanilla(PreviewPart part,PreviewPart.Cell cell,boolean terrain){
-        BlockAccess access=new BlockAccess(part,terrain);
-        BlockAccess.State state=access.resolve(cell.record);
-        if(state==null)return null;
-        AppearanceMesh.Builder output=AppearanceMesh.builder();
-        if(state.block==Blocks.air)return output.build();
-        ModelContext context=new ModelContext(cell.x,cell.y,cell.z);
-        if(!appendModel(context,output,access,state.block,state.metadata))return null;
-        return output.build();
-    }
-    public boolean opaque(ContentRecord record){return opaque(null,record);}
-    public boolean opaque(PreviewPart part,ContentRecord record){
-        BlockAccess.State state=part==null?AppearanceStates.resolve(record):AppearanceStates.resolve(part.blockContent,record);
-        return state!=null&&state.block!=Blocks.air&&state.block.isOpaqueCube()&&state.block.renderAsNormalBlock();
-    }
-    static SemanticValue property(SemanticValue value,String key){return value!=null&&value.type==SemanticValue.Type.PROPERTIES?value.propertyValues().get(key):null;}
-    private static String text(SemanticValue value,String key){SemanticValue field=property(value,key);return field!=null&&field.type==SemanticValue.Type.TEXT?field.text():null;}
-    private static SemanticValue source(ContentRecord record){
-        return club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.source(record);
-    }
-    static BlockAccess.State state(ContentRecord record){
-        return record==null?null:AppearanceStates.common(club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.snapshot(),record);
-    }
-    static boolean hasSnapshot(String identity){return "minecraft:skull".equals(identity)||"minecraft:piston_extension".equals(identity)||"minecraft:flower_pot".equals(identity)||"minecraft:powered_comparator".equals(identity)||"minecraft:unpowered_comparator".equals(identity);}
-    /** 后台从实际 data 包装提取白名单标量；返回独立快照，原始 NBT 归来源读取层。 */
-    public static SemanticValue snapshot(ContentRecord record)throws IOException{
-        SemanticValue value=source(record);if(value==null)return null;
-        String identity=text(value,"identity");String expected;String[] bytes;String[] ints;String[] floats;
-        if("minecraft:skull".equals(identity)){expected="Skull";bytes=new String[]{"SkullType","Rot"};ints=new String[0];floats=new String[0];}
-        else if("minecraft:piston_extension".equals(identity)){expected="Piston";bytes=new String[]{"extending"};ints=new String[]{"blockId","blockData","facing"};floats=new String[]{"progress"};}
-        else if("minecraft:flower_pot".equals(identity)){expected="FlowerPot";bytes=new String[0];ints=new String[]{"Item","Data"};floats=new String[0];}
-        else if("minecraft:powered_comparator".equals(identity)||"minecraft:unpowered_comparator".equals(identity)){expected="Comparator";bytes=new String[0];ints=new String[]{"OutputSignal"};floats=new String[0];}
-        else return null;
-        SemanticValue data=property(value,"data");
-        if(!NbtSnapshot.DATA_TYPE.equals(text(data,"data_type"))||!NbtSnapshot.ENCODING.equals(text(data,"encoding")))return null;
-        SemanticValue raw=property(data,"raw");if(raw==null||raw.type!=SemanticValue.Type.BYTES)return null;
-        return SourceAppearanceFields.read(raw.bytes(),expected,bytes,ints,floats);
+    public static synchronized void installTextures() {
+        if (texturesInstalled) return;
+        MinecraftForge.EVENT_BUS.register(TEXTURES);
+        texturesInstalled = true;
     }
 
-    boolean appendModel(ModelContext context, AppearanceMesh.Builder output, BlockAccess access, Block block, int metadata) {
+    public static final class TextureEvents {
+
+        @SubscribeEvent
+        public void before(TextureStitchEvent.Pre event) {
+            VanillaGhostTextures.register(event.map);
+        }
+    }
+
+    /** 客户端线程编译模型；模型对共享 Block bounds 的临时调整在 finally 中恢复。 */
+    public AppearanceMesh compile(PreviewPart part, PreviewPart.Cell cell, boolean terrain) {
+        String identity = identity(cell.record);
+        Renderer renderer = identity == null ? null : registry.find(identity);
+        if (renderer == null && part.blockContent.supports(cell.record)
+            && part.blockContent.installationIdentity(cell.record)
+                .startsWith("minecraft:"))
+            renderer = this::vanilla;
+        return renderer == null ? null : renderer.compile(part, cell, terrain);
+    }
+
+    /** 外观分发与占位诊断共用来源身份，保留完整来源中的真实注册名。 */
+    public static String identity(ContentRecord record) {
+        return club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.identity(record);
+    }
+
+    AppearanceMesh vanilla(PreviewPart part, PreviewPart.Cell cell, boolean terrain) {
+        BlockAccess access = new BlockAccess(part, terrain);
+        BlockAccess.State state = access.resolve(cell.record);
+        if (state == null) return null;
+        AppearanceMesh.Builder output = AppearanceMesh.builder();
+        if (state.block == Blocks.air) return output.build();
+        ModelContext context = new ModelContext(cell.x, cell.y, cell.z);
+        if (!appendModel(context, output, access, state.block, state.metadata)) return null;
+        return output.build();
+    }
+
+    public boolean opaque(ContentRecord record) {
+        return opaque(null, record);
+    }
+
+    public boolean opaque(PreviewPart part, ContentRecord record) {
+        BlockAccess.State state = part == null ? AppearanceStates.resolve(record)
+            : AppearanceStates.resolve(part.blockContent, record);
+        return state != null && state.block != Blocks.air
+            && state.block.isOpaqueCube()
+            && state.block.renderAsNormalBlock();
+    }
+
+    static SemanticValue property(SemanticValue value, String key) {
+        return value != null && value.type == SemanticValue.Type.PROPERTIES ? value.propertyValues()
+            .get(key) : null;
+    }
+
+    private static String text(SemanticValue value, String key) {
+        SemanticValue field = property(value, key);
+        return field != null && field.type == SemanticValue.Type.TEXT ? field.text() : null;
+    }
+
+    private static SemanticValue source(ContentRecord record) {
+        return club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.source(record);
+    }
+
+    static BlockAccess.State state(ContentRecord record) {
+        return record == null ? null
+            : AppearanceStates
+                .common(club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.snapshot(), record);
+    }
+
+    static boolean hasSnapshot(String identity) {
+        return "minecraft:skull".equals(identity) || "minecraft:piston_extension".equals(identity)
+            || "minecraft:flower_pot".equals(identity)
+            || "minecraft:powered_comparator".equals(identity)
+            || "minecraft:unpowered_comparator".equals(identity);
+    }
+
+    /** 后台从实际 data 包装提取白名单标量；返回独立快照，原始 NBT 归来源读取层。 */
+    public static SemanticValue snapshot(ContentRecord record) throws IOException {
+        SemanticValue value = source(record);
+        if (value == null) return null;
+        String identity = text(value, "identity");
+        String expected;
+        String[] bytes;
+        String[] ints;
+        String[] floats;
+        if ("minecraft:skull".equals(identity)) {
+            expected = "Skull";
+            bytes = new String[] { "SkullType", "Rot" };
+            ints = new String[0];
+            floats = new String[0];
+        } else if ("minecraft:piston_extension".equals(identity)) {
+            expected = "Piston";
+            bytes = new String[] { "extending" };
+            ints = new String[] { "blockId", "blockData", "facing" };
+            floats = new String[] { "progress" };
+        } else if ("minecraft:flower_pot".equals(identity)) {
+            expected = "FlowerPot";
+            bytes = new String[0];
+            ints = new String[] { "Item", "Data" };
+            floats = new String[0];
+        } else
+            if ("minecraft:powered_comparator".equals(identity) || "minecraft:unpowered_comparator".equals(identity)) {
+                expected = "Comparator";
+                bytes = new String[0];
+                ints = new String[] { "OutputSignal" };
+                floats = new String[0];
+            } else return null;
+        SemanticValue data = property(value, "data");
+        if (!NbtSnapshot.DATA_TYPE.equals(text(data, "data_type"))
+            || !NbtSnapshot.ENCODING.equals(text(data, "encoding"))) return null;
+        SemanticValue raw = property(data, "raw");
+        if (raw == null || raw.type != SemanticValue.Type.BYTES) return null;
+        return SourceAppearanceFields.read(raw.bytes(), expected, bytes, ints, floats);
+    }
+
+    boolean appendModel(ModelContext context, AppearanceMesh.Builder output, BlockAccess access, Block block,
+        int metadata) {
         // 原版活板门按注册身份选取 metadata 静态模型，替换方块的 renderId 与现场实体由宿主管理。
         if ("minecraft:trapdoor".equals(Block.blockRegistry.getNameForObject(block)))
             return VanillaTrapdoorGhostModel.append(context, output, access, block);
         VanillaTileGhostModels.Model tile = VanillaTileGhostModels.select(block);
-        if (tile != null) return tile.append(context, output, access, block, metadata, new CarriedGhostModel(this, access));
+        if (tile != null)
+            return tile.append(context, output, access, block, metadata, new CarriedGhostModel(this, access));
         VanillaNaturalGhostModels.Model natural = VanillaNaturalGhostModels.select(block);
         if (natural != null) return natural.append(context, output, access, block, metadata);
         VanillaRedstoneGhostModels.Model redstone = VanillaRedstoneGhostModels.select(block);
@@ -120,29 +202,34 @@ public final class VanillaBlockAppearance {
         if (shaped != null) return shaped.append(context, output, access, block);
         int type = block.getRenderType();
         switch (type) {
-            case 0: return VanillaCuboidGhostModel.append(context, output, access, block);
-            case 1: return appendCrossedSquares(context, access, output, block, metadata);
-            case 2: return appendTorch(context, output, block, metadata);
-            case 8: return appendLadder(context, output, block, metadata);
+            case 0:
+                return VanillaCuboidGhostModel.append(context, output, access, block);
+            case 1:
+                return appendCrossedSquares(context, access, output, block, metadata);
+            case 2:
+                return appendTorch(context, output, block, metadata);
+            case 8:
+                return appendLadder(context, output, block, metadata);
             case 9:
-                if (block instanceof BlockRailBase) return appendRail(context, access, output, (BlockRailBase) block, metadata);
+                if (block instanceof BlockRailBase)
+                    return appendRail(context, access, output, (BlockRailBase) block, metadata);
                 break;
             case 31:
-                if (block instanceof BlockRotatedPillar) return VanillaCuboidGhostModel.appendPillar(context, output, access, (BlockRotatedPillar) block, metadata);
+                if (block instanceof BlockRotatedPillar) return VanillaCuboidGhostModel
+                    .appendPillar(context, output, access, (BlockRotatedPillar) block, metadata);
                 break;
             case 40:
-                if (block instanceof BlockDoublePlant) return appendDoublePlant(context, access, output, (BlockDoublePlant) block, metadata);
+                if (block instanceof BlockDoublePlant)
+                    return appendDoublePlant(context, access, output, (BlockDoublePlant) block, metadata);
                 break;
-            default: break;
+            default:
+                break;
         }
         return false;
     }
 
-    private boolean appendCrossedSquares(
-        ModelContext context, BlockAccess access,
-        AppearanceMesh.Builder output,
-        Block block,
-        int metadata) {
+    private boolean appendCrossedSquares(ModelContext context, BlockAccess access, AppearanceMesh.Builder output,
+        Block block, int metadata) {
         int x = Math.toIntExact(context.getLocalX());
         int y = Math.toIntExact(context.getLocalY());
         int z = Math.toIntExact(context.getLocalZ());
@@ -172,22 +259,11 @@ public final class VanillaBlockAppearance {
             offsetY = ((double) ((float) (random >> 20 & 15L) / 15.0F) - 1.0D) * 0.2D;
             offsetZ = ((double) ((float) (random >> 24 & 15L) / 15.0F) - 0.5D) * 0.5D;
         }
-        appendCrossedQuads(
-            output,
-            icon,
-            (0) + offsetX,
-            (0) + offsetY,
-            (0) + offsetZ,
-            red,
-            green,
-            blue);
+        appendCrossedQuads(output, icon, (0) + offsetX, (0) + offsetY, (0) + offsetZ, red, green, blue);
         return true;
     }
 
-    private static boolean appendLadder(
-        ModelContext context,
-        AppearanceMesh.Builder output,
-        Block block,
+    private static boolean appendLadder(ModelContext context, AppearanceMesh.Builder output, Block block,
         int metadata) {
         if (metadata < 2 || metadata > 5) return false;
         IIcon icon = block.getBlockTextureFromSide(0);
@@ -198,12 +274,7 @@ public final class VanillaBlockAppearance {
         return appendLadderGeometry(output, icon, x, y, z, metadata);
     }
 
-    static boolean appendLadderGeometry(
-        AppearanceMesh.Builder output,
-        IIcon icon,
-        double x,
-        double y,
-        double z,
+    static boolean appendLadderGeometry(AppearanceMesh.Builder output, IIcon icon, double x, double y, double z,
         int metadata) {
         if (metadata < 2 || metadata > 5 || icon == null) return false;
         double inset = 0.05000000074505806D;
@@ -235,11 +306,8 @@ public final class VanillaBlockAppearance {
         return true;
     }
 
-    private boolean appendRail(
-        ModelContext context, BlockAccess access,
-        AppearanceMesh.Builder output,
-        BlockRailBase rail,
-        int metadata) {
+    private boolean appendRail(ModelContext context, BlockAccess access, AppearanceMesh.Builder output,
+        BlockRailBase rail, int metadata) {
         IIcon icon = rail.getIcon(0, metadata);
         if (icon == null) return false;
         int blockX = Math.toIntExact(context.getLocalX());
@@ -253,12 +321,7 @@ public final class VanillaBlockAppearance {
         return appendRailGeometry(output, icon, x, y, z, shape);
     }
 
-    static boolean appendRailGeometry(
-        AppearanceMesh.Builder output,
-        IIcon icon,
-        double x,
-        double y,
-        double z,
+    static boolean appendRailGeometry(AppearanceMesh.Builder output, IIcon icon, double x, double y, double z,
         int shape) {
         if (shape < 0 || shape > 9 || icon == null) return false;
         double[] px = { x + 1.0D, x + 1.0D, x, x };
@@ -292,11 +355,7 @@ public final class VanillaBlockAppearance {
         return true;
     }
 
-    private static boolean appendTorch(
-        ModelContext context,
-        AppearanceMesh.Builder output,
-        Block block,
-        int metadata) {
+    private static boolean appendTorch(ModelContext context, AppearanceMesh.Builder output, Block block, int metadata) {
         IIcon icon = block.getIcon(0, 0);
         if (icon == null) return false;
         double x = 0L;
@@ -305,12 +364,7 @@ public final class VanillaBlockAppearance {
         return appendTorchGeometry(output, icon, x, y, z, metadata);
     }
 
-    static boolean appendTorchGeometry(
-        AppearanceMesh.Builder output,
-        IIcon icon,
-        double x,
-        double y,
-        double z,
+    static boolean appendTorchGeometry(AppearanceMesh.Builder output, IIcon icon, double x, double y, double z,
         int metadata) {
         if (icon == null) return false;
         double lean = 0.4000000059604645D;
@@ -323,14 +377,8 @@ public final class VanillaBlockAppearance {
         return appendTorchAtAngle(output, icon, x, y, z, 0.0D, 0.0D);
     }
 
-    static boolean appendTorchAtAngle(
-        AppearanceMesh.Builder output,
-        IIcon icon,
-        double x,
-        double y,
-        double z,
-        double leanX,
-        double leanZ) {
+    static boolean appendTorchAtAngle(AppearanceMesh.Builder output, IIcon icon, double x, double y, double z,
+        double leanX, double leanZ) {
         float minU = icon.getMinU();
         float minV = icon.getMinV();
         float maxU = icon.getMaxU();
@@ -351,22 +399,50 @@ public final class VanillaBlockAppearance {
         double maxZ = z + 0.5D;
         double radius = 0.0625D;
         double top = 0.625D;
-        vertex(output, x + leanX * (1.0D - top) - radius, y + top, z + leanZ * (1.0D - top) - radius,
-            topMinU, topMinV, 1.0F, 1.0F, 1.0F);
-        vertex(output, x + leanX * (1.0D - top) - radius, y + top, z + leanZ * (1.0D - top) + radius,
-            topMinU, topMaxV, 1.0F, 1.0F, 1.0F);
-        vertex(output, x + leanX * (1.0D - top) + radius, y + top, z + leanZ * (1.0D - top) + radius,
-            topMaxU, topMaxV, 1.0F, 1.0F, 1.0F);
-        vertex(output, x + leanX * (1.0D - top) + radius, y + top, z + leanZ * (1.0D - top) - radius,
-            topMaxU, topMinV, 1.0F, 1.0F, 1.0F);
-        vertex(output, x + radius + leanX, y, z - radius + leanZ,
-            bottomMaxU, bottomMinV, 1.0F, 1.0F, 1.0F);
-        vertex(output, x + radius + leanX, y, z + radius + leanZ,
-            bottomMaxU, bottomMaxV, 1.0F, 1.0F, 1.0F);
-        vertex(output, x - radius + leanX, y, z + radius + leanZ,
-            bottomMinU, bottomMaxV, 1.0F, 1.0F, 1.0F);
-        vertex(output, x - radius + leanX, y, z - radius + leanZ,
-            bottomMinU, bottomMinV, 1.0F, 1.0F, 1.0F);
+        vertex(
+            output,
+            x + leanX * (1.0D - top) - radius,
+            y + top,
+            z + leanZ * (1.0D - top) - radius,
+            topMinU,
+            topMinV,
+            1.0F,
+            1.0F,
+            1.0F);
+        vertex(
+            output,
+            x + leanX * (1.0D - top) - radius,
+            y + top,
+            z + leanZ * (1.0D - top) + radius,
+            topMinU,
+            topMaxV,
+            1.0F,
+            1.0F,
+            1.0F);
+        vertex(
+            output,
+            x + leanX * (1.0D - top) + radius,
+            y + top,
+            z + leanZ * (1.0D - top) + radius,
+            topMaxU,
+            topMaxV,
+            1.0F,
+            1.0F,
+            1.0F);
+        vertex(
+            output,
+            x + leanX * (1.0D - top) + radius,
+            y + top,
+            z + leanZ * (1.0D - top) - radius,
+            topMaxU,
+            topMinV,
+            1.0F,
+            1.0F,
+            1.0F);
+        vertex(output, x + radius + leanX, y, z - radius + leanZ, bottomMaxU, bottomMinV, 1.0F, 1.0F, 1.0F);
+        vertex(output, x + radius + leanX, y, z + radius + leanZ, bottomMaxU, bottomMaxV, 1.0F, 1.0F, 1.0F);
+        vertex(output, x - radius + leanX, y, z + radius + leanZ, bottomMinU, bottomMaxV, 1.0F, 1.0F, 1.0F);
+        vertex(output, x - radius + leanX, y, z - radius + leanZ, bottomMinU, bottomMinV, 1.0F, 1.0F, 1.0F);
         vertex(output, x - radius, y + 1.0D, minZ, minU, minV, 1.0F, 1.0F, 1.0F);
         vertex(output, x - radius + leanX, y, minZ + leanZ, minU, maxV, 1.0F, 1.0F, 1.0F);
         vertex(output, x - radius + leanX, y, maxZ + leanZ, maxU, maxV, 1.0F, 1.0F, 1.0F);
@@ -386,15 +462,8 @@ public final class VanillaBlockAppearance {
         return true;
     }
 
-    private static void appendCrossedQuads(
-        AppearanceMesh.Builder out,
-        IIcon icon,
-        double x,
-        double y,
-        double z,
-        float red,
-        float green,
-        float blue) {
+    private static void appendCrossedQuads(AppearanceMesh.Builder out, IIcon icon, double x, double y, double z,
+        float red, float green, float blue) {
         float minU = icon.getMinU();
         float minV = icon.getMinV();
         float maxU = icon.getMaxU();
@@ -421,11 +490,8 @@ public final class VanillaBlockAppearance {
         vertex(out, minX, y + 1.0D, maxZ, maxU, minV, red, green, blue);
     }
 
-    private boolean appendDoublePlant(
-        ModelContext context, BlockAccess access,
-        AppearanceMesh.Builder output,
-        BlockDoublePlant plant,
-        int metadata) {
+    private boolean appendDoublePlant(ModelContext context, BlockAccess access, AppearanceMesh.Builder output,
+        BlockDoublePlant plant, int metadata) {
         int x = Math.toIntExact(context.getLocalX());
         int y = Math.toIntExact(context.getLocalY());
         int z = Math.toIntExact(context.getLocalZ());
@@ -469,18 +535,9 @@ public final class VanillaBlockAppearance {
         return true;
     }
 
-    private static boolean appendSunflower(
-        AppearanceMesh.Builder output,
-        BlockDoublePlant plant,
-        long random,
-        double x,
-        double y,
-        double z,
-        float red,
-        float green,
-        float blue) {
-        if (plant.sunflowerIcons == null
-            || plant.sunflowerIcons.length < 2
+    private static boolean appendSunflower(AppearanceMesh.Builder output, BlockDoublePlant plant, long random, double x,
+        double y, double z, float red, float green, float blue) {
+        if (plant.sunflowerIcons == null || plant.sunflowerIcons.length < 2
             || plant.sunflowerIcons[0] == null
             || plant.sunflowerIcons[1] == null) {
             return false;
@@ -497,28 +554,20 @@ public final class VanillaBlockAppearance {
         double xBottomLeft = 0.5D + 0.3D * cosine + 0.5D * sine;
         double zBottomLeft = 0.5D - 0.5D * cosine + 0.3D * sine;
         IIcon front = plant.sunflowerIcons[0];
-        vertex(output, x + xTopLeft, y + 1.0D, z + zTopLeft,
-            front.getMinU(), front.getMaxV(), red, green, blue);
-        vertex(output, x + xTopRight, y + 1.0D, z + zTopRight,
-            front.getMaxU(), front.getMaxV(), red, green, blue);
-        vertex(output, x + xBottomRight, y, z + zBottomRight,
-            front.getMaxU(), front.getMinV(), red, green, blue);
-        vertex(output, x + xBottomLeft, y, z + zBottomLeft,
-            front.getMinU(), front.getMinV(), red, green, blue);
+        vertex(output, x + xTopLeft, y + 1.0D, z + zTopLeft, front.getMinU(), front.getMaxV(), red, green, blue);
+        vertex(output, x + xTopRight, y + 1.0D, z + zTopRight, front.getMaxU(), front.getMaxV(), red, green, blue);
+        vertex(output, x + xBottomRight, y, z + zBottomRight, front.getMaxU(), front.getMinV(), red, green, blue);
+        vertex(output, x + xBottomLeft, y, z + zBottomLeft, front.getMinU(), front.getMinV(), red, green, blue);
         IIcon back = plant.sunflowerIcons[1];
-        vertex(output, x + xTopRight, y + 1.0D, z + zTopRight,
-            back.getMinU(), back.getMaxV(), red, green, blue);
-        vertex(output, x + xTopLeft, y + 1.0D, z + zTopLeft,
-            back.getMaxU(), back.getMaxV(), red, green, blue);
-        vertex(output, x + xBottomLeft, y, z + zBottomLeft,
-            back.getMaxU(), back.getMinV(), red, green, blue);
-        vertex(output, x + xBottomRight, y, z + zBottomRight,
-            back.getMinU(), back.getMinV(), red, green, blue);
+        vertex(output, x + xTopRight, y + 1.0D, z + zTopRight, back.getMinU(), back.getMaxV(), red, green, blue);
+        vertex(output, x + xTopLeft, y + 1.0D, z + zTopLeft, back.getMaxU(), back.getMaxV(), red, green, blue);
+        vertex(output, x + xBottomLeft, y, z + zBottomLeft, back.getMaxU(), back.getMinV(), red, green, blue);
+        vertex(output, x + xBottomRight, y, z + zBottomRight, back.getMinU(), back.getMinV(), red, green, blue);
         return true;
     }
 
-    private static void vertex(AppearanceMesh.Builder out, double x, double y, double z, float u, float v,
-        float red, float green, float blue) {
+    private static void vertex(AppearanceMesh.Builder out, double x, double y, double z, float u, float v, float red,
+        float green, float blue) {
         out.vertex((float) x, (float) y, (float) z, u, v, red, green, blue, GHOST_ALPHA);
     }
 }

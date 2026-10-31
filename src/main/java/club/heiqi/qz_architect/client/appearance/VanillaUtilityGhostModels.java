@@ -1,8 +1,5 @@
 package club.heiqi.qz_architect.client.appearance;
 
-
-import cpw.mods.fml.relauncher.Side;
-import cpw.mods.fml.relauncher.SideOnly;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockAnvil;
 import net.minecraft.block.BlockBrewingStand;
@@ -16,9 +13,13 @@ import net.minecraft.item.ItemBlock;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.util.IIcon;
 
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
+
 /** 原版器具的形态与纹理状态生成自有四边形，由预览 backend 绘制。 */
 @SideOnly(Side.CLIENT)
 final class VanillaUtilityGhostModels {
+
     private static final int[] OFFSET_X = { 0, 0, 0, 0, -1, 1 };
     private static final int[] OFFSET_Y = { -1, 1, 0, 0, 0, 0 };
     private static final int[] OFFSET_Z = { 0, 0, -1, 1, 0, 0 };
@@ -27,24 +28,52 @@ final class VanillaUtilityGhostModels {
     private static final int[] EGG_RADIUS = { 2, 3, 4, 5, 6, 7, 6, 3 };
     private static final int[] EGG_HEIGHT = { 1, 1, 1, 2, 3, 5, 2, 1 };
 
-    private VanillaUtilityGhostModels() { }
+    private VanillaUtilityGhostModels() {}
 
     enum Model {
-        CAULDRON, BREWING_STAND, PORTAL_FRAME, DRAGON_EGG, FLOWER_POT, BEACON, ANVIL, HOPPER, QUARTZ;
 
-        boolean append(ModelContext context, AppearanceMesh.Builder output, BlockAccess access,
-            Block block, int metadata) {
+        CAULDRON,
+        BREWING_STAND,
+        PORTAL_FRAME,
+        DRAGON_EGG,
+        FLOWER_POT,
+        BEACON,
+        ANVIL,
+        HOPPER,
+        QUARTZ;
+
+        boolean append(ModelContext context, AppearanceMesh.Builder output, BlockAccess access, Block block,
+            int metadata) {
             switch (this) {
-                case CAULDRON: appendCauldron(context, output, metadata); break;
-                case BREWING_STAND: appendBrewingStand(context, output, metadata); break;
-                case PORTAL_FRAME: appendEndPortalFrame(context, output, metadata); break;
-                case DRAGON_EGG: appendDragonEgg(context, output, metadata); break;
-                case FLOWER_POT: appendFlowerPot(context, output, access, metadata); break;
-                case BEACON: appendBeacon(context, output); break;
-                case ANVIL: appendAnvil(context, output, (BlockAnvil) block, metadata); break;
-                case HOPPER: appendHopper(context, output, metadata); break;
-                case QUARTZ: appendQuartz(context, output, access, block, metadata); break;
-                default: throw new IllegalStateException("Unknown utility ghost model");
+                case CAULDRON:
+                    appendCauldron(context, output, metadata);
+                    break;
+                case BREWING_STAND:
+                    appendBrewingStand(context, output, metadata);
+                    break;
+                case PORTAL_FRAME:
+                    appendEndPortalFrame(context, output, metadata);
+                    break;
+                case DRAGON_EGG:
+                    appendDragonEgg(context, output, metadata);
+                    break;
+                case FLOWER_POT:
+                    appendFlowerPot(context, output, access, metadata);
+                    break;
+                case BEACON:
+                    appendBeacon(context, output);
+                    break;
+                case ANVIL:
+                    appendAnvil(context, output, (BlockAnvil) block, metadata);
+                    break;
+                case HOPPER:
+                    appendHopper(context, output, metadata);
+                    break;
+                case QUARTZ:
+                    appendQuartz(context, output, access, block, metadata);
+                    break;
+                default:
+                    throw new IllegalStateException("Unknown utility ghost model");
             }
             return true;
         }
@@ -76,8 +105,17 @@ final class VanillaUtilityGhostModels {
         VanillaGhostGeometry.face(context, output, inner, 0, .125, .25, .125, .875, .25, .875);
         if (metadata > 0) {
             double level = BlockCauldron.getRenderLiquidLevel(metadata);
-            VanillaGhostGeometry.face(context, output, BlockLiquid.getLiquidIcon("water_still"), 1,
-                .125, level, .125, .875, level, .875);
+            VanillaGhostGeometry.face(
+                context,
+                output,
+                BlockLiquid.getLiquidIcon("water_still"),
+                1,
+                .125,
+                level,
+                .125,
+                .875,
+                level,
+                .875);
         }
     }
 
@@ -95,23 +133,50 @@ final class VanillaUtilityGhostModels {
             double z = .5 + .5 * Math.cos(angle);
             // 图集左右半幅分别表示已插瓶与空瓶位，按各槽位的 metadata 位选择。
             double outerU = (metadata & (1 << slot)) == 0 ? 1 : 0;
-            VanillaGhostGeometry.quad(context, output, bottles,
+            VanillaGhostGeometry.quad(
+                context,
+                output,
+                bottles,
                 new double[][] { { .5, 1, .5 }, { .5, 0, .5 }, { x, 0, z }, { x, 1, z } },
-                new double[][] { { .5, 0 }, { .5, 1 }, { outerU, 1 }, { outerU, 0 } }, 0xFFFFFF, true);
+                new double[][] { { .5, 0 }, { .5, 1 }, { outerU, 1 }, { outerU, 0 } },
+                0xFFFFFF,
+                true);
         }
     }
 
     private static void appendEndPortalFrame(ModelContext context, AppearanceMesh.Builder output, int metadata) {
         BlockEndPortalFrame frame = (BlockEndPortalFrame) Blocks.end_portal_frame;
         for (int side = 0; side < 6; side++) {
-            appendFace(context, output, frame.getIcon(side, metadata), side, side == 1 ? EYE_TOP_ROTATION[metadata & 3] : 0,
-                0, 0, 0, 1, .8125, 1, 0);
+            appendFace(
+                context,
+                output,
+                frame.getIcon(side, metadata),
+                side,
+                side == 1 ? EYE_TOP_ROTATION[metadata & 3] : 0,
+                0,
+                0,
+                0,
+                1,
+                .8125,
+                1,
+                0);
         }
         if (BlockEndPortalFrame.isEnderEyeInserted(metadata)) {
             IIcon eye = frame.getIconEndPortalFrameEye();
             for (int side = 0; side < 6; side++) {
-                appendFace(context, output, eye, side, side == 1 ? EYE_TOP_ROTATION[metadata & 3] : 0,
-                    .25, .8125, .25, .75, 1, .75, 0);
+                appendFace(
+                    context,
+                    output,
+                    eye,
+                    side,
+                    side == 1 ? EYE_TOP_ROTATION[metadata & 3] : 0,
+                    .25,
+                    .8125,
+                    .25,
+                    .75,
+                    1,
+                    .75,
+                    0);
             }
         }
     }
@@ -122,14 +187,14 @@ final class VanillaUtilityGhostModels {
             int bottom = top - EGG_HEIGHT[layer];
             double min = (8 - EGG_RADIUS[layer]) / 16.0;
             double max = (8 + EGG_RADIUS[layer]) / 16.0;
-            VanillaGhostGeometry.box(context, output, Blocks.dragon_egg, metadata,
-                min, bottom / 16.0, min, max, top / 16.0, max);
+            VanillaGhostGeometry
+                .box(context, output, Blocks.dragon_egg, metadata, min, bottom / 16.0, min, max, top / 16.0, max);
             top = bottom;
         }
     }
 
-    private static void appendFlowerPot(ModelContext context, AppearanceMesh.Builder output,
-        BlockAccess access, int metadata) {
+    private static void appendFlowerPot(ModelContext context, AppearanceMesh.Builder output, BlockAccess access,
+        int metadata) {
         NBTTagCompound fields = readFlowerPotFields(context, access);
         int itemId = fields.getInteger("Item");
         int plantMetadata = fields.getInteger("Data");
@@ -149,44 +214,74 @@ final class VanillaUtilityGhostModels {
         VanillaGhostGeometry.face(context, output, pot, 4, .626, 0, .3125, .626, .375, .6875);
         VanillaGhostGeometry.face(context, output, pot, 3, .3125, 0, .374, .6875, .375, .374);
         VanillaGhostGeometry.face(context, output, pot, 2, .3125, 0, .626, .6875, .375, .626);
-        VanillaGhostGeometry.face(context, output, Blocks.dirt.getIcon(1, 0), 1,
-            .374, .249, .374, .626, .249, .626);
+        VanillaGhostGeometry.face(context, output, Blocks.dirt.getIcon(1, 0), 1, .374, .249, .374, .626, .249, .626);
         if (plant == null) return;
         if (plant == Blocks.cactus) {
             // 仙人掌在盆中缩至四分之一宽，顶端与其它盆栽一样到达方块上沿。
             for (int side = 0; side < 6; side++) {
-                appendFace(context, output, plant.getIcon(side, plantMetadata), side, 0,
-                    .375, 0, .375, .625, .75, .625, .25);
+                appendFace(
+                    context,
+                    output,
+                    plant.getIcon(side, plantMetadata),
+                    side,
+                    0,
+                    .375,
+                    0,
+                    .375,
+                    .625,
+                    .75,
+                    .625,
+                    .25);
             }
             return;
         }
         int x = Math.toIntExact(context.getLocalX());
         int y = Math.toIntExact(context.getLocalY());
         int z = Math.toIntExact(context.getLocalZ());
-        int rgb = plant == Blocks.tallgrass ? access.getBiomeGenForCoords(x, z).getBiomeGrassColor(x, y, z)
-            : plant.colorMultiplier(access, x, y, z);
+        int rgb = plant == Blocks.tallgrass ? access.getBiomeGenForCoords(x, z)
+            .getBiomeGrassColor(x, y, z) : plant.colorMultiplier(access, x, y, z);
         IIcon flower = plant.getIcon(0, plantMetadata);
         double min = .5 - .45 * .75;
         double max = .5 + .45 * .75;
         double[][] uv = { { 0, 0 }, { 0, 1 }, { 1, 1 }, { 1, 0 } };
-        VanillaGhostGeometry.quad(context, output, flower,
-            new double[][] { { min, 1, min }, { min, .25, min }, { max, .25, max }, { max, 1, max } }, uv, rgb, true);
-        VanillaGhostGeometry.quad(context, output, flower,
-            new double[][] { { min, 1, max }, { min, .25, max }, { max, .25, min }, { max, 1, min } }, uv, rgb, true);
+        VanillaGhostGeometry.quad(
+            context,
+            output,
+            flower,
+            new double[][] { { min, 1, min }, { min, .25, min }, { max, .25, max }, { max, 1, max } },
+            uv,
+            rgb,
+            true);
+        VanillaGhostGeometry.quad(
+            context,
+            output,
+            flower,
+            new double[][] { { min, 1, max }, { min, .25, max }, { max, .25, min }, { max, 1, min } },
+            uv,
+            rgb,
+            true);
     }
 
     /** 盆栽只解释来源快照中已提取的花盆外观字段。 */
     private static NBTTagCompound readFlowerPotFields(ModelContext context, BlockAccess access) {
-        NBTTagCompound fields = access.fields(Math.toIntExact(context.getLocalX()), Math.toIntExact(context.getLocalY()), Math.toIntExact(context.getLocalZ()));
-        if (fields == null || !"FlowerPot".equals(fields.getString("id")) || !fields.hasKey("Item", 3) || !fields.hasKey("Data", 3))
-            throw new IllegalArgumentException("花盆外观组件缺少 Item/Data");
+        NBTTagCompound fields = access.fields(
+            Math.toIntExact(context.getLocalX()),
+            Math.toIntExact(context.getLocalY()),
+            Math.toIntExact(context.getLocalZ()));
+        if (fields == null || !"FlowerPot".equals(fields.getString("id"))
+            || !fields.hasKey("Item", 3)
+            || !fields.hasKey("Data", 3)) throw new IllegalArgumentException("花盆外观组件缺少 Item/Data");
         return fields;
     }
 
     private static boolean isPottedPlant(Block block, int metadata) {
-        return block == Blocks.yellow_flower || block == Blocks.red_flower || block == Blocks.cactus
-            || block == Blocks.brown_mushroom || block == Blocks.red_mushroom || block == Blocks.sapling
-            || block == Blocks.deadbush || block == Blocks.tallgrass && metadata == 2;
+        return block == Blocks.yellow_flower || block == Blocks.red_flower
+            || block == Blocks.cactus
+            || block == Blocks.brown_mushroom
+            || block == Blocks.red_mushroom
+            || block == Blocks.sapling
+            || block == Blocks.deadbush
+            || block == Blocks.tallgrass && metadata == 2;
     }
 
     private static void appendBeacon(ModelContext context, AppearanceMesh.Builder output) {
@@ -195,7 +290,8 @@ final class VanillaUtilityGhostModels {
         VanillaGhostGeometry.box(context, output, Blocks.beacon.getIcon(0, 0), .1875, .1875, .1875, .8125, .875, .8125);
     }
 
-    private static void appendAnvil(ModelContext context, AppearanceMesh.Builder output, BlockAnvil anvil, int metadata) {
+    private static void appendAnvil(ModelContext context, AppearanceMesh.Builder output, BlockAnvil anvil,
+        int metadata) {
         IIcon base;
         IIcon top;
         int oldRenderSide = anvil.anvilRenderSide;
@@ -209,14 +305,9 @@ final class VanillaUtilityGhostModels {
             anvil.anvilRenderSide = oldRenderSide;
         }
         int direction = metadata & 3;
-        int[][] rotations = { { 3, 3, 0, 0, 1, 2 }, { 1, 2, 1, 2, 0, 0 },
-            { 0, 0, 0, 0, 2, 1 }, { 2, 1, 2, 1, 0, 0 } };
-        double[][] bounds = {
-            { .125, 0, .125, .875, .25, .875 },
-            { .25, .25, .1875, .75, .3125, .8125 },
-            { .375, .3125, .25, .625, .625, .75 },
-            { .1875, .625, 0, .8125, 1, 1 }
-        };
+        int[][] rotations = { { 3, 3, 0, 0, 1, 2 }, { 1, 2, 1, 2, 0, 0 }, { 0, 0, 0, 0, 2, 1 }, { 2, 1, 2, 1, 0, 0 } };
+        double[][] bounds = { { .125, 0, .125, .875, .25, .875 }, { .25, .25, .1875, .75, .3125, .8125 },
+            { .375, .3125, .25, .625, .625, .75 }, { .1875, .625, 0, .8125, 1, 1 } };
         for (int part = 0; part < bounds.length; part++) {
             double[] b = bounds[part];
             appendAnvilPart(context, output, base, top, direction, rotations, part, b);
@@ -224,13 +315,23 @@ final class VanillaUtilityGhostModels {
     }
 
     /** 单个铁砧部件按朝向交换边界，并保持各面纹理与输出顺序。 */
-    private static void appendAnvilPart(ModelContext context, AppearanceMesh.Builder output,
-        IIcon base, IIcon top, int direction, int[][] rotations, int part, double[] b) {
+    private static void appendAnvilPart(ModelContext context, AppearanceMesh.Builder output, IIcon base, IIcon top,
+        int direction, int[][] rotations, int part, double[] b) {
         boolean swap = (direction & 1) != 0;
         for (int side = 0; side < 6; side++) {
-            appendFace(context, output, part == 3 && side == 1 ? top : base, side, rotations[direction][side],
-                swap ? b[2] : b[0], b[1], swap ? b[0] : b[2],
-                swap ? b[5] : b[3], b[4], swap ? b[3] : b[5], 0);
+            appendFace(
+                context,
+                output,
+                part == 3 && side == 1 ? top : base,
+                side,
+                rotations[direction][side],
+                swap ? b[2] : b[0],
+                b[1],
+                swap ? b[0] : b[2],
+                swap ? b[5] : b[3],
+                b[4],
+                swap ? b[3] : b[5],
+                0);
         }
     }
 
@@ -245,8 +346,8 @@ final class VanillaUtilityGhostModels {
         VanillaGhostGeometry.face(context, output, outside, 4, .875, .625, 0, .875, 1, 1);
         VanillaGhostGeometry.face(context, output, outside, 3, 0, .625, .125, 1, 1, .125);
         VanillaGhostGeometry.face(context, output, outside, 2, 0, .625, .875, 1, 1, .875);
-        VanillaGhostGeometry.face(context, output, BlockHopper.getHopperIcon("hopper_inside"), 1,
-            .125, .625, .125, .875, .625, .875);
+        VanillaGhostGeometry
+            .face(context, output, BlockHopper.getHopperIcon("hopper_inside"), 1, .125, .625, .125, .875, .625, .875);
         VanillaGhostGeometry.box(context, output, outside, .25, .25, .25, .75, .623, .75);
         if (direction == 0) VanillaGhostGeometry.box(context, output, outside, .375, 0, .375, .625, .25, .625);
         else if (direction == 2) VanillaGhostGeometry.box(context, output, outside, .375, .25, 0, .625, .5, .25);
@@ -255,8 +356,8 @@ final class VanillaUtilityGhostModels {
         else VanillaGhostGeometry.box(context, output, outside, .75, .25, .375, 1, .5, .625);
     }
 
-    private static void appendQuartz(ModelContext context, AppearanceMesh.Builder output,
-        BlockAccess access, Block block, int metadata) {
+    private static void appendQuartz(ModelContext context, AppearanceMesh.Builder output, BlockAccess access,
+        Block block, int metadata) {
         int x = Math.toIntExact(context.getLocalX());
         int y = Math.toIntExact(context.getLocalY());
         int z = Math.toIntExact(context.getLocalZ());
@@ -270,7 +371,6 @@ final class VanillaUtilityGhostModels {
 
     private static void appendFace(ModelContext context, AppearanceMesh.Builder output, IIcon icon, int side,
         int rotation, double minX, double minY, double minZ, double maxX, double maxY, double maxZ, double yOffset) {
-        VanillaGhostGeometry.face(context, output, icon, side, rotation,
-            minX, minY, minZ, maxX, maxY, maxZ, yOffset);
+        VanillaGhostGeometry.face(context, output, icon, side, rotation, minX, minY, minZ, maxX, maxY, maxZ, yOffset);
     }
 }

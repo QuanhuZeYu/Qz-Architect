@@ -1,7 +1,5 @@
 package club.heiqi.qz_architect.client.appearance;
 
-import cpw.mods.fml.relauncher.Side;
-import cpw.mods.fml.relauncher.SideOnly;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockBed;
 import net.minecraft.block.BlockLever;
@@ -10,6 +8,9 @@ import net.minecraft.init.Blocks;
 import net.minecraft.util.Direction;
 import net.minecraft.util.IIcon;
 import net.minecraft.util.MathHelper;
+
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
 
 /** 原版机械部件的自有四边形模型。 */
 @SideOnly(Side.CLIENT)
@@ -23,34 +24,41 @@ final class VanillaMechanicalGhostModels {
     private VanillaMechanicalGhostModels() {}
 
     enum Model {
-        LEVER, BED, PISTON;
 
-        boolean append(ModelContext context, AppearanceMesh.Builder output, BlockAccess access,
-            Block block, int metadata) {
+        LEVER,
+        BED,
+        PISTON;
+
+        boolean append(ModelContext context, AppearanceMesh.Builder output, BlockAccess access, Block block,
+            int metadata) {
             switch (this) {
-                case LEVER: return appendLever(context, output, access, (BlockLever) block, metadata);
-                case BED: return appendBed(context, output, access, (BlockBed) block, metadata);
-                case PISTON: return appendPistonBase(context, output, access, (BlockPistonBase) block, metadata);
-                default: throw new IllegalStateException("Unknown mechanical ghost model");
+                case LEVER:
+                    return appendLever(context, output, access, (BlockLever) block, metadata);
+                case BED:
+                    return appendBed(context, output, access, (BlockBed) block, metadata);
+                case PISTON:
+                    return appendPistonBase(context, output, access, (BlockPistonBase) block, metadata);
+                default:
+                    throw new IllegalStateException("Unknown mechanical ghost model");
             }
         }
     }
 
     static Model select(Block block) {
         switch (block.getRenderType()) {
-            case 12: return block instanceof BlockLever ? Model.LEVER : null;
-            case 14: return block instanceof BlockBed ? Model.BED : null;
-            case 16: return block instanceof BlockPistonBase ? Model.PISTON : null;
-            default: return null;
+            case 12:
+                return block instanceof BlockLever ? Model.LEVER : null;
+            case 14:
+                return block instanceof BlockBed ? Model.BED : null;
+            case 16:
+                return block instanceof BlockPistonBase ? Model.PISTON : null;
+            default:
+                return null;
         }
     }
 
-    static boolean appendLever(
-        ModelContext context,
-        AppearanceMesh.Builder output,
-        BlockAccess access,
-        BlockLever lever,
-        int metadata) {
+    static boolean appendLever(ModelContext context, AppearanceMesh.Builder output, BlockAccess access,
+        BlockLever lever, int metadata) {
         int x = Math.toIntExact(context.getLocalX());
         int y = Math.toIntExact(context.getLocalY());
         int z = Math.toIntExact(context.getLocalZ());
@@ -71,11 +79,7 @@ final class VanillaMechanicalGhostModels {
         }
     }
 
-    static boolean appendBed(
-        ModelContext context,
-        AppearanceMesh.Builder output,
-        BlockAccess access,
-        BlockBed bed,
+    static boolean appendBed(ModelContext context, AppearanceMesh.Builder output, BlockAccess access, BlockBed bed,
         int metadata) {
         int x = Math.toIntExact(context.getLocalX());
         int y = Math.toIntExact(context.getLocalY());
@@ -100,8 +104,24 @@ final class VanillaMechanicalGhostModels {
             double cellY = 0;
             double cellZ = 0;
 
-            VanillaGhostGeometry.blockFace(output, 0, bottom, cellX, cellY, cellZ,
-                minX, minY + 0.1875D, minZ, maxX, maxY, maxZ, 0, false, 0.5F, 0.5F, 0.5F);
+            VanillaGhostGeometry.blockFace(
+                output,
+                0,
+                bottom,
+                cellX,
+                cellY,
+                cellZ,
+                minX,
+                minY + 0.1875D,
+                minZ,
+                maxX,
+                maxY,
+                maxZ,
+                0,
+                false,
+                0.5F,
+                0.5F,
+                0.5F);
             appendBedTop(output, top, cellX, cellY, cellZ, minX, minZ, maxX, maxY, maxZ, direction);
 
             int omittedSide = Direction.directionToFacing[direction];
@@ -112,8 +132,24 @@ final class VanillaMechanicalGhostModels {
                 IIcon icon = bed.getIcon(access, x, y, z, side);
                 if (icon == null) return false;
                 float shade = side < 4 ? 0.8F : 0.6F;
-                VanillaGhostGeometry.blockFace(output, side, icon, cellX, cellY, cellZ,
-                    minX, minY, minZ, maxX, maxY, maxZ, 0, side == flippedSide, shade, shade, shade);
+                VanillaGhostGeometry.blockFace(
+                    output,
+                    side,
+                    icon,
+                    cellX,
+                    cellY,
+                    cellZ,
+                    minX,
+                    minY,
+                    minZ,
+                    maxX,
+                    maxY,
+                    maxZ,
+                    0,
+                    side == flippedSide,
+                    shade,
+                    shade,
+                    shade);
             }
             return true;
         } finally {
@@ -121,12 +157,8 @@ final class VanillaMechanicalGhostModels {
         }
     }
 
-    static boolean appendPistonBase(
-        ModelContext context,
-        AppearanceMesh.Builder output,
-        BlockAccess access,
-        BlockPistonBase piston,
-        int metadata) {
+    static boolean appendPistonBase(ModelContext context, AppearanceMesh.Builder output, BlockAccess access,
+        BlockPistonBase piston, int metadata) {
         if (BlockPistonBase.isExtended(metadata)) return false;
         int orientation = BlockPistonBase.getPistonOrientation(metadata);
         if (orientation < 0 || orientation > 5) return false;
@@ -138,34 +170,32 @@ final class VanillaMechanicalGhostModels {
             piston.func_150070_b(0.0F, 0.0F, 0.0F, 1.0F, 1.0F, 1.0F);
             int[] rotations = pistonRotations(orientation);
             float[] color = color(piston, access, x, y, z);
-            appendCuboid(output, piston, access, x, y, z,
-                new double[] { 0.0D, 0.0D, 0.0D, 1.0D, 1.0D, 1.0D }, null, color, rotations);
+            appendCuboid(
+                output,
+                piston,
+                access,
+                x,
+                y,
+                z,
+                new double[] { 0.0D, 0.0D, 0.0D, 1.0D, 1.0D, 1.0D },
+                null,
+                color,
+                rotations);
             return true;
         } finally {
             restoreBounds(piston, oldBounds);
         }
     }
 
-    private static void appendLeverHandle(
-        AppearanceMesh.Builder output,
-        IIcon icon,
-        int x,
-        int y,
-        int z,
-        int orientation,
-        boolean powered) {
-        double[][] vertices = {
-            { -0.0625D, 0.0D, -0.0625D }, { 0.0625D, 0.0D, -0.0625D },
-            { 0.0625D, 0.0D, 0.0625D }, { -0.0625D, 0.0D, 0.0625D },
-            { -0.0625D, 0.625D, -0.0625D }, { 0.0625D, 0.625D, -0.0625D },
-            { 0.0625D, 0.625D, 0.0625D }, { -0.0625D, 0.625D, 0.0625D }
-        };
+    private static void appendLeverHandle(AppearanceMesh.Builder output, IIcon icon, int x, int y, int z,
+        int orientation, boolean powered) {
+        double[][] vertices = { { -0.0625D, 0.0D, -0.0625D }, { 0.0625D, 0.0D, -0.0625D }, { 0.0625D, 0.0D, 0.0625D },
+            { -0.0625D, 0.0D, 0.0625D }, { -0.0625D, 0.625D, -0.0625D }, { 0.0625D, 0.625D, -0.0625D },
+            { 0.0625D, 0.625D, 0.0625D }, { -0.0625D, 0.625D, 0.0625D } };
         positionLeverHandle(vertices, x, y, z, orientation, powered);
 
-        int[][] faces = {
-            { 0, 1, 2, 3 }, { 7, 6, 5, 4 }, { 1, 0, 4, 5 },
-            { 2, 1, 5, 6 }, { 3, 2, 6, 7 }, { 0, 3, 7, 4 }
-        };
+        int[][] faces = { { 0, 1, 2, 3 }, { 7, 6, 5, 4 }, { 1, 0, 4, 5 }, { 2, 1, 5, 6 }, { 3, 2, 6, 7 },
+            { 0, 3, 7, 4 } };
         for (int side = 0; side < faces.length; side++) {
             float minU = icon.getInterpolatedU(7.0D);
             float minV = icon.getInterpolatedV(6.0D);
@@ -179,7 +209,8 @@ final class VanillaMechanicalGhostModels {
         }
     }
 
-    private static void positionLeverHandle(double[][] vertices, int x, int y, int z, int orientation, boolean powered) {
+    private static void positionLeverHandle(double[][] vertices, int x, int y, int z, int orientation,
+        boolean powered) {
         float angle = powered ? (float) Math.PI * 2.0F / 9.0F : -(float) Math.PI * 2.0F / 9.0F;
         for (double[] vertex : vertices) {
             vertex[2] += powered ? -0.0625D : 0.0625D;
@@ -207,25 +238,19 @@ final class VanillaMechanicalGhostModels {
 
     private static int bedFlippedSide(int direction) {
         switch (direction) {
-            case 0: return 5;
-            case 1: return 3;
-            case 3: return 2;
-            default: return 4;
+            case 0:
+                return 5;
+            case 1:
+                return 3;
+            case 3:
+                return 2;
+            default:
+                return 4;
         }
     }
 
-    private static void appendBedTop(
-        AppearanceMesh.Builder output,
-        IIcon icon,
-        double x,
-        double y,
-        double z,
-        double minX,
-        double minZ,
-        double maxX,
-        double maxY,
-        double maxZ,
-        int direction) {
+    private static void appendBedTop(AppearanceMesh.Builder output, IIcon icon, double x, double y, double z,
+        double minX, double minZ, double maxX, double maxY, double maxZ, int direction) {
         float minU = icon.getMinU();
         float maxU = icon.getMaxU();
         float minV = icon.getMinV();
@@ -264,27 +289,32 @@ final class VanillaMechanicalGhostModels {
         vertex(output, x + minX, y + maxY, z + maxZ, u3, v3, 1.0F, 1.0F, 1.0F);
     }
 
-    private static void appendCuboid(
-        AppearanceMesh.Builder output,
-        Block block,
-        BlockAccess access,
-        int x,
-        int y,
-        int z,
-        double[] box,
-        IIcon override,
-        float[] color,
-        int[] rotations) {
+    private static void appendCuboid(AppearanceMesh.Builder output, Block block, BlockAccess access, int x, int y,
+        int z, double[] box, IIcon override, float[] color, int[] rotations) {
         float[] shades = { 0.5F, 1.0F, 0.8F, 0.8F, 0.6F, 0.6F };
         for (int side = 0; side < 6; side++) {
             if (!visible(block, access, x, y, z, side)) continue;
             IIcon icon = override == null ? block.getIcon(access, x, y, z, side) : override;
             if (icon == null) throw new IllegalArgumentException("Mechanical ghost icon is missing");
             float shade = shades[side];
-            VanillaGhostGeometry.blockFace(output, side, icon, 0, 0, 0,
-                box[0], box[1], box[2], box[3], box[4], box[5],
-                rotations == null ? 0 : rotations[side], false,
-                color[0] * shade, color[1] * shade, color[2] * shade);
+            VanillaGhostGeometry.blockFace(
+                output,
+                side,
+                icon,
+                0,
+                0,
+                0,
+                box[0],
+                box[1],
+                box[2],
+                box[3],
+                box[4],
+                box[5],
+                rotations == null ? 0 : rotations[side],
+                false,
+                color[0] * shade,
+                color[1] * shade,
+                color[2] * shade);
         }
     }
 
@@ -333,15 +363,18 @@ final class VanillaMechanicalGhostModels {
     }
 
     private static double[] bounds(Block block) {
-        return new double[] {
-            block.getBlockBoundsMinX(), block.getBlockBoundsMinY(), block.getBlockBoundsMinZ(),
-            block.getBlockBoundsMaxX(), block.getBlockBoundsMaxY(), block.getBlockBoundsMaxZ()
-        };
+        return new double[] { block.getBlockBoundsMinX(), block.getBlockBoundsMinY(), block.getBlockBoundsMinZ(),
+            block.getBlockBoundsMaxX(), block.getBlockBoundsMaxY(), block.getBlockBoundsMaxZ() };
     }
 
     private static void restoreBounds(Block block, double[] bounds) {
-        block.setBlockBounds((float) bounds[0], (float) bounds[1], (float) bounds[2],
-            (float) bounds[3], (float) bounds[4], (float) bounds[5]);
+        block.setBlockBounds(
+            (float) bounds[0],
+            (float) bounds[1],
+            (float) bounds[2],
+            (float) bounds[3],
+            (float) bounds[4],
+            (float) bounds[5]);
     }
 
     private static void rotateX(double[] point, float angle) {
@@ -381,16 +414,8 @@ final class VanillaMechanicalGhostModels {
         vertex(output, point[0], point[1], point[2], u, v, 1.0F, 1.0F, 1.0F);
     }
 
-    private static void vertex(
-        AppearanceMesh.Builder output,
-        double x,
-        double y,
-        double z,
-        float u,
-        float v,
-        float red,
-        float green,
-        float blue) {
+    private static void vertex(AppearanceMesh.Builder output, double x, double y, double z, float u, float v, float red,
+        float green, float blue) {
         output.vertex((float) x, (float) y, (float) z, u, v, red, green, blue, GHOST_ALPHA);
     }
 }

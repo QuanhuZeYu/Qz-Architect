@@ -17,9 +17,6 @@ import javax.imageio.ImageIO;
 import javax.imageio.ImageReader;
 import javax.imageio.stream.MemoryCacheImageInputStream;
 
-import cpw.mods.fml.client.FMLClientHandler;
-import cpw.mods.fml.relauncher.Side;
-import cpw.mods.fml.relauncher.SideOnly;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.renderer.texture.TextureMap;
 import net.minecraft.client.resources.IResourceManager;
@@ -27,54 +24,67 @@ import net.minecraft.util.IIcon;
 import net.minecraft.util.MathHelper;
 import net.minecraft.util.ResourceLocation;
 
+import cpw.mods.fml.client.FMLClientHandler;
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
+
 /**
  * 将原版模型的白名单实体 PNG 拼入方块图集，供同一 atlas 的 ghost mesh 使用。
  *
- * <p>每次方块 {@code TextureStitchEvent.Pre} 注册一次新 sprite，更新当轮图集引用。
+ * <p>
+ * 每次方块 {@code TextureStitchEvent.Pre} 注册一次新 sprite，更新当轮图集引用。
  * {@link #icon(String)} 在当轮 stitch 完成后可用；icon、UV、模型与 mesh 缓存随标准 stitch 失效。
  * 全部访问归客户端资源加载／渲染线程，按宿主顺序执行。当前 {@code IResourceManager} 按白名单完整路径
- * {@code minecraft:textures/...png} 读取资源，资源包负责资产与覆盖，玩家皮肤由宿主管理。</p>
+ * {@code minecraft:textures/...png} 读取资源，资源包负责资产与覆盖，玩家皮肤由宿主管理。
+ * </p>
  *
- * <p>像素来源限于 PNG 静态整图并保留 ARGB。icon 暴露原图实际宽高与 UV 范围，
+ * <p>
+ * 像素来源限于 PNG 静态整图并保留 ARGB。icon 暴露原图实际宽高与 UV 范围，
  * {@code getInterpolatedU/V(0..16)} 映射整张原图，面 UV 归一化由模型负责。矩形与非二次幂图片
  * 在内部补边为方形二次幂 sprite，解决 1.7.10 Stitcher 旋转矩形而标准上传保持像素原向的错位。
  * 输入至多 32 MiB、原图每边为 1..2048 像素，超限报告加载失败。mipmap 生成、stitch、上传
- * 与帧数据释放归标准 TextureMap 流程，图集容量不足由 stitch 报错。</p>
+ * 与帧数据释放归标准 TextureMap 流程，图集容量不足由 stitch 报错。
+ * </p>
  */
 @SideOnly(Side.CLIENT)
 public final class VanillaGhostTextures {
+
     // 解码前校验尺寸与输入长度，超限记录加载失败；像素按原尺寸保留。
     private static final int MAX_IMAGE_SIDE = 2048;
     private static final int MAX_PNG_BYTES = 32 * 1024 * 1024;
     private static final String SPRITE_PREFIX = "qz_architect:ghost/vanilla/";
-    private static final Set<String> RESOURCE_PATHS = Collections.unmodifiableSet(new LinkedHashSet<>(Arrays.asList(
-        "minecraft:textures/entity/chest/normal.png",
-        "minecraft:textures/entity/chest/normal_double.png",
-        "minecraft:textures/entity/chest/trapped.png",
-        "minecraft:textures/entity/chest/trapped_double.png",
-        "minecraft:textures/entity/chest/ender.png",
-        "minecraft:textures/entity/chest/christmas.png",
-        "minecraft:textures/entity/chest/christmas_double.png",
-        "minecraft:textures/entity/sign.png",
-        "minecraft:textures/entity/enchanting_table_book.png",
-        "minecraft:textures/entity/end_portal.png",
-        "minecraft:textures/environment/end_sky.png",
-        "minecraft:textures/entity/skeleton/skeleton.png",
-        "minecraft:textures/entity/skeleton/wither_skeleton.png",
-        "minecraft:textures/entity/zombie/zombie.png",
-        "minecraft:textures/entity/steve.png",
-        "minecraft:textures/entity/creeper/creeper.png")));
+    private static final Set<String> RESOURCE_PATHS = Collections.unmodifiableSet(
+        new LinkedHashSet<>(
+            Arrays.asList(
+                "minecraft:textures/entity/chest/normal.png",
+                "minecraft:textures/entity/chest/normal_double.png",
+                "minecraft:textures/entity/chest/trapped.png",
+                "minecraft:textures/entity/chest/trapped_double.png",
+                "minecraft:textures/entity/chest/ender.png",
+                "minecraft:textures/entity/chest/christmas.png",
+                "minecraft:textures/entity/chest/christmas_double.png",
+                "minecraft:textures/entity/sign.png",
+                "minecraft:textures/entity/enchanting_table_book.png",
+                "minecraft:textures/entity/end_portal.png",
+                "minecraft:textures/environment/end_sky.png",
+                "minecraft:textures/entity/skeleton/skeleton.png",
+                "minecraft:textures/entity/skeleton/wither_skeleton.png",
+                "minecraft:textures/entity/zombie/zombie.png",
+                "minecraft:textures/entity/steve.png",
+                "minecraft:textures/entity/creeper/creeper.png")));
 
     private static Map<String, PngSprite> sprites = Collections.emptyMap();
     private static TextureMap blockAtlas;
 
-    private VanillaGhostTextures() { }
+    private VanillaGhostTextures() {}
 
     /**
      * 在方块图集 Pre 中注册本轮的新 sprite；物品图集调用无操作。
      *
-     * <p>TextureMap 在每次 Pre 前清空注册表；setTextureEntry 遇到已有身份返回 false，
-     * 同轮重复注册或命名冲突时抛出异常。</p>
+     * <p>
+     * TextureMap 在每次 Pre 前清空注册表；setTextureEntry 遇到已有身份返回 false，
+     * 同轮重复注册或命名冲突时抛出异常。
+     * </p>
      */
     public static void register(TextureMap map) {
         Objects.requireNonNull(map, "map");
@@ -99,7 +109,7 @@ public final class VanillaGhostTextures {
      * 返回本轮成功加载并上传的原图 icon；失败或图集身份变化时抛出异常。
      *
      * @throws IllegalArgumentException key 超出固定白名单，包括省略域名、char.png 或任意外部资源
-     * @throws IllegalStateException 尚未注册、未完成 stitch、资源读取／解码失败或图集注册身份改变
+     * @throws IllegalStateException    尚未注册、未完成 stitch、资源读取／解码失败或图集注册身份改变
      */
     public static IIcon icon(String resourcePath) {
         if (!RESOURCE_PATHS.contains(resourcePath)) {
@@ -121,8 +131,8 @@ public final class VanillaGhostTextures {
 
     private static BufferedImage readImage(IResourceManager manager, ResourceLocation source) throws IOException {
         byte[] encoded;
-        try (InputStream input = manager.getResource(source).getInputStream();
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
+        try (InputStream input = manager.getResource(source)
+            .getInputStream(); ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
             byte[] buffer = new byte[8192];
             int count;
             while ((count = input.read(buffer)) != -1) {
@@ -134,7 +144,8 @@ public final class VanillaGhostTextures {
             encoded = bytes.toByteArray();
         }
         // PNG reader 在像素分配前检查头部尺寸，缓存归独立内存流。
-        ImageReader reader = ImageIO.getImageReadersByFormatName("png").next();
+        ImageReader reader = ImageIO.getImageReadersByFormatName("png")
+            .next();
         try (MemoryCacheImageInputStream input = new MemoryCacheImageInputStream(new ByteArrayInputStream(encoded))) {
             reader.setInput(input, true, true);
             int width = reader.getWidth(0);
@@ -149,6 +160,7 @@ public final class VanillaGhostTextures {
     }
 
     private static final class PngSprite extends TextureAtlasSprite {
+
         private final ResourceLocation source;
         private final IIcon sourceIcon = new SourceIcon(this);
         private int sourceWidth;
@@ -195,10 +207,12 @@ public final class VanillaGhostTextures {
                 return false;
             } catch (IOException failure) {
                 loadFailure = failure;
-                FMLClientHandler.instance().trackMissingTexture(source);
+                FMLClientHandler.instance()
+                    .trackMissingTexture(source);
             } catch (RuntimeException failure) {
                 loadFailure = failure;
-                FMLClientHandler.instance().trackBrokenTexture(source, failure.toString());
+                FMLClientHandler.instance()
+                    .trackBrokenTexture(source, failure.toString());
             }
             // true 使 TextureMap 跳过此 sprite；icon() 按 loadFailure 报错，保留原始失败原因。
             return true;
@@ -223,6 +237,7 @@ public final class VanillaGhostTextures {
 
     /** sprite 负责方形物理存储；此视图只向模型暴露原 PNG 的矩形尺寸及范围。 */
     private static final class SourceIcon implements IIcon {
+
         private final PngSprite sprite;
 
         private SourceIcon(PngSprite sprite) {
@@ -230,16 +245,24 @@ public final class VanillaGhostTextures {
         }
 
         @Override
-        public int getIconWidth() { return sprite.sourceWidth; }
+        public int getIconWidth() {
+            return sprite.sourceWidth;
+        }
 
         @Override
-        public int getIconHeight() { return sprite.sourceHeight; }
+        public int getIconHeight() {
+            return sprite.sourceHeight;
+        }
 
         @Override
-        public float getMinU() { return sprite.getMinU(); }
+        public float getMinU() {
+            return sprite.getMinU();
+        }
 
         @Override
-        public float getMaxU() { return sprite.sourceMaxU; }
+        public float getMaxU() {
+            return sprite.sourceMaxU;
+        }
 
         @Override
         public float getInterpolatedU(double value) {
@@ -247,10 +270,14 @@ public final class VanillaGhostTextures {
         }
 
         @Override
-        public float getMinV() { return sprite.getMinV(); }
+        public float getMinV() {
+            return sprite.getMinV();
+        }
 
         @Override
-        public float getMaxV() { return sprite.sourceMaxV; }
+        public float getMaxV() {
+            return sprite.sourceMaxV;
+        }
 
         @Override
         public float getInterpolatedV(double value) {
@@ -258,6 +285,8 @@ public final class VanillaGhostTextures {
         }
 
         @Override
-        public String getIconName() { return sprite.getIconName(); }
+        public String getIconName() {
+            return sprite.getIconName();
+        }
     }
 }

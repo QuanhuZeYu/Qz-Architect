@@ -5,8 +5,10 @@ import club.heiqi.qz_architect.core.tool.SingleplayerSession;
 
 /** 面板和世界抓取共用当前施工作业的占用事实。 */
 public final class InstanceMovementRules {
+
     private InstanceMovementRules() {}
-    public static boolean locked(InstanceFacts item,SingleplayerSession session){
-        return item==null||session.constructionBusy(item.id);
+
+    public static boolean locked(InstanceFacts item, SingleplayerSession session) {
+        return item == null || session.constructionBusy(item.id);
     }
 }

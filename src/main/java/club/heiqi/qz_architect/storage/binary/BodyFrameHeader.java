@@ -6,6 +6,7 @@ import java.io.IOException;
 
 /** 本体帧的字段布局与校验由解码和额度预检共用。 */
 final class BodyFrameHeader {
+
     static final int BYTES = Integer.BYTES * 2 + Byte.BYTES;
     final int rawLength, storedLength, encoding;
 
@@ -30,5 +31,7 @@ final class BodyFrameHeader {
         out.writeByte(encoding);
     }
 
-    int frameLength() { return BYTES + storedLength; }
+    int frameLength() {
+        return BYTES + storedLength;
+    }
 }

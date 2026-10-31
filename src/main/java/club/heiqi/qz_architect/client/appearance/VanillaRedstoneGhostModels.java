@@ -1,8 +1,5 @@
 package club.heiqi.qz_architect.client.appearance;
 
-
-import cpw.mods.fml.relauncher.Side;
-import cpw.mods.fml.relauncher.SideOnly;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockPistonBase;
 import net.minecraft.block.BlockRedstoneRepeater;
@@ -14,28 +11,40 @@ import net.minecraft.util.Direction;
 import net.minecraft.util.IIcon;
 import net.minecraftforge.common.util.ForgeDirection;
 
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
+
 /** 原版红石部件的纯网格贡献者；连接来自蓝图快照，部件形状由局部数值几何表达。 */
 @SideOnly(Side.CLIENT)
 final class VanillaRedstoneGhostModels {
 
     private static final double PIXEL = 1.0D / 16.0D;
     private static final double LAYER_OFFSET = 1.0D / 4096.0D;
-    private static final int[][] PRISM_FACES = {
-        { 0, 1, 5, 4 }, { 2, 6, 7, 3 }, { 0, 2, 3, 1 },
-        { 4, 5, 7, 6 }, { 0, 4, 6, 2 }, { 1, 3, 7, 5 }
-    };
+    private static final int[][] PRISM_FACES = { { 0, 1, 5, 4 }, { 2, 6, 7, 3 }, { 0, 2, 3, 1 }, { 4, 5, 7, 6 },
+        { 0, 4, 6, 2 }, { 1, 3, 7, 5 } };
 
     private VanillaRedstoneGhostModels() {}
 
     enum Model {
-        WIRE, DIODE, PISTON_HEAD, GATE, HOOK, TRIPWIRE;
 
-        boolean append(ModelContext ctx, AppearanceMesh.Builder out, BlockAccess access,
-            Block block, int metadata) {
+        WIRE,
+        DIODE,
+        PISTON_HEAD,
+        GATE,
+        HOOK,
+        TRIPWIRE;
+
+        boolean append(ModelContext ctx, AppearanceMesh.Builder out, BlockAccess access, Block block, int metadata) {
             switch (this) {
-                case WIRE: appendWire(ctx, out, access, metadata); break;
-                case PISTON_HEAD: appendPistonHead(ctx, out, block, metadata); break;
-                case TRIPWIRE: appendTripwire(ctx, out, access, block, metadata); break;
+                case WIRE:
+                    appendWire(ctx, out, access, metadata);
+                    break;
+                case PISTON_HEAD:
+                    appendPistonHead(ctx, out, block, metadata);
+                    break;
+                case TRIPWIRE:
+                    appendTripwire(ctx, out, access, block, metadata);
+                    break;
                 default:
                     AppearanceMesh.Builder local = AppearanceMesh.builder();
                     appendHorizontal(ctx, local, access, block, metadata);
@@ -45,13 +54,20 @@ final class VanillaRedstoneGhostModels {
             return true;
         }
 
-        private void appendHorizontal(ModelContext ctx, AppearanceMesh.Builder out, BlockAccess access,
-            Block block, int metadata) {
+        private void appendHorizontal(ModelContext ctx, AppearanceMesh.Builder out, BlockAccess access, Block block,
+            int metadata) {
             switch (this) {
-                case GATE: appendGate(ctx, out, access, block, metadata); break;
-                case HOOK: appendHook(ctx, out, access, block, metadata); break;
-                case DIODE: appendDiode(ctx, out, access, block, metadata); break;
-                default: throw new IllegalStateException("Ghost model has no horizontal form");
+                case GATE:
+                    appendGate(ctx, out, access, block, metadata);
+                    break;
+                case HOOK:
+                    appendHook(ctx, out, access, block, metadata);
+                    break;
+                case DIODE:
+                    appendDiode(ctx, out, access, block, metadata);
+                    break;
+                default:
+                    throw new IllegalStateException("Ghost model has no horizontal form");
             }
         }
     }
@@ -59,7 +75,8 @@ final class VanillaRedstoneGhostModels {
     static Model select(Block block) {
         if (block == Blocks.redstone_wire) return Model.WIRE;
         if (block == Blocks.unpowered_repeater || block == Blocks.powered_repeater
-            || block == Blocks.unpowered_comparator || block == Blocks.powered_comparator) return Model.DIODE;
+            || block == Blocks.unpowered_comparator
+            || block == Blocks.powered_comparator) return Model.DIODE;
         if (block == Blocks.piston_head) return Model.PISTON_HEAD;
         if (block == Blocks.fence_gate) return Model.GATE;
         if (block == Blocks.tripwire_hook) return Model.HOOK;
@@ -67,25 +84,26 @@ final class VanillaRedstoneGhostModels {
         return null;
     }
 
-    private static void appendWire(ModelContext ctx, AppearanceMesh.Builder out,
-        BlockAccess access, int metadata) {
+    private static void appendWire(ModelContext ctx, AppearanceMesh.Builder out, BlockAccess access, int metadata) {
         int x = Math.toIntExact(ctx.getLocalX());
         int y = Math.toIntExact(ctx.getLocalY());
         int z = Math.toIntExact(ctx.getLocalZ());
         boolean[] connected = new boolean[4];
         boolean[] climbing = new boolean[4];
-        boolean clearAbove = !access.getBlock(x, y + 1, z).isBlockNormalCube();
+        boolean clearAbove = !access.getBlock(x, y + 1, z)
+            .isBlockNormalCube();
         findWireConnections(access, x, y, z, clearAbove, connected, climbing);
         int color = appendWireFloor(ctx, out, connected, metadata);
         appendWireClimbs(ctx, out, climbing, color);
     }
 
-    private static void findWireConnections(BlockAccess access, int x, int y, int z,
-        boolean clearAbove, boolean[] connected, boolean[] climbing) {
+    private static void findWireConnections(BlockAccess access, int x, int y, int z, boolean clearAbove,
+        boolean[] connected, boolean[] climbing) {
         for (int direction = 0; direction < 4; direction++) {
             int nx = x + Direction.offsetX[direction];
             int nz = z + Direction.offsetZ[direction];
-            boolean solid = access.getBlock(nx, y, nz).isBlockNormalCube();
+            boolean solid = access.getBlock(nx, y, nz)
+                .isBlockNormalCube();
             connected[direction] = BlockRedstoneWire.isPowerProviderOrWire(access, nx, y, nz, direction)
                 || !solid && BlockRedstoneWire.isPowerProviderOrWire(access, nx, y - 1, nz, -1)
                 || clearAbove && solid && BlockRedstoneWire.isPowerProviderOrWire(access, nx, y + 1, nz, -1);
@@ -93,8 +111,8 @@ final class VanillaRedstoneGhostModels {
         }
     }
 
-    private static int appendWireFloor(ModelContext ctx, AppearanceMesh.Builder out,
-        boolean[] connected, int metadata) {
+    private static int appendWireFloor(ModelContext ctx, AppearanceMesh.Builder out, boolean[] connected,
+        int metadata) {
         boolean alongX = (connected[1] || connected[3]) && !connected[0] && !connected[2];
         boolean alongZ = (connected[0] || connected[2]) && !connected[1] && !connected[3];
         boolean line = alongX || alongZ;
@@ -124,19 +142,21 @@ final class VanillaRedstoneGhostModels {
         return uv;
     }
 
-    private static void appendWireClimbs(ModelContext ctx, AppearanceMesh.Builder out,
-        boolean[] climbing, int color) {
+    private static void appendWireClimbs(ModelContext ctx, AppearanceMesh.Builder out, boolean[] climbing, int color) {
         for (int direction = 0; direction < 4; direction++) {
             if (!climbing[direction]) continue;
             AppearanceMesh.Builder rise = AppearanceMesh.builder();
             double wall = 1 - PIXEL / 4;
             double height = 1 + 0.021875D;
-            double[][] wallPoints = {
-                { 0, 0, wall }, { 0, height, wall }, { 1, height, wall }, { 1, 0, wall }
-            };
-            appendWireLayers(ctx, rise, BlockRedstoneWire.getRedstoneWireIcon("line"),
-                BlockRedstoneWire.getRedstoneWireIcon("line_overlay"), wallPoints,
-                new double[][] { { 0, 1 }, { 1, 1 }, { 1, 0 }, { 0, 0 } }, color);
+            double[][] wallPoints = { { 0, 0, wall }, { 0, height, wall }, { 1, height, wall }, { 1, 0, wall } };
+            appendWireLayers(
+                ctx,
+                rise,
+                BlockRedstoneWire.getRedstoneWireIcon("line"),
+                BlockRedstoneWire.getRedstoneWireIcon("line_overlay"),
+                wallPoints,
+                new double[][] { { 0, 1 }, { 1, 1 }, { 1, 0 }, { 0, 0 } },
+                color);
             VanillaGhostGeometry.rotateY(ctx, out, rise.build(), direction);
         }
     }
@@ -149,8 +169,8 @@ final class VanillaRedstoneGhostModels {
         return ((int) (red * 255) << 16) | ((int) (green * 255) << 8) | (int) (blue * 255);
     }
 
-    private static void appendWireLayers(ModelContext ctx, AppearanceMesh.Builder out, IIcon base,
-        IIcon overlay, double[][] points, double[][] uv, int rgb) {
+    private static void appendWireLayers(ModelContext ctx, AppearanceMesh.Builder out, IIcon base, IIcon overlay,
+        double[][] points, double[][] uv, int rgb) {
         VanillaGhostGeometry.quad(ctx, out, base, points, uv, rgb, true);
         // 叠加纹理与着色层留出微小间距，分离透明网格的深度层。
         double[] normal = normal(points);
@@ -164,13 +184,13 @@ final class VanillaRedstoneGhostModels {
         VanillaGhostGeometry.quad(ctx, out, overlay, upper, uv, 0xFFFFFF, true);
     }
 
-    private static void appendDiode(ModelContext ctx, AppearanceMesh.Builder out,
-        BlockAccess access, Block block, int metadata) {
+    private static void appendDiode(ModelContext ctx, AppearanceMesh.Builder out, BlockAccess access, Block block,
+        int metadata) {
         // 中继器与比较器共用 type36 薄底板；side0 提供火把图标，底板侧面与底面使用石材纹理。
         IIcon stone = Blocks.double_stone_slab.getIcon(1, 0);
         for (int side = 0; side < 6; side++) {
-            VanillaGhostGeometry.face(ctx, out, side == 1 ? block.getIcon(1, metadata) : stone,
-                side, 0, 0, 0, 1, 2 * PIXEL, 1);
+            VanillaGhostGeometry
+                .face(ctx, out, side == 1 ? block.getIcon(1, metadata) : stone, side, 0, 0, 0, 1, 2 * PIXEL, 1);
         }
         if (block == Blocks.unpowered_repeater || block == Blocks.powered_repeater) {
             IIcon torch = block.getIcon(0, 0);
@@ -178,8 +198,17 @@ final class VanillaRedstoneGhostModels {
             double rear = 0.5D + BlockRedstoneRepeater.repeaterTorchOffset[(metadata & 12) >> 2];
             boolean locked = repeaterLocked(ctx, access, metadata);
             if (locked) {
-                VanillaGhostGeometry.box(ctx, out, Blocks.bedrock, 0,
-                    2 * PIXEL, 2 * PIXEL, rear - PIXEL, 14 * PIXEL, 4 * PIXEL, rear + PIXEL);
+                VanillaGhostGeometry.box(
+                    ctx,
+                    out,
+                    Blocks.bedrock,
+                    0,
+                    2 * PIXEL,
+                    2 * PIXEL,
+                    rear - PIXEL,
+                    14 * PIXEL,
+                    4 * PIXEL,
+                    rear + PIXEL);
             } else {
                 appendDiodeTorch(ctx, out, torch, 0.5D, rear, -3 * PIXEL);
             }
@@ -214,8 +243,7 @@ final class VanillaRedstoneGhostModels {
         return false;
     }
 
-    private static int comparatorOutput(ModelContext ctx, BlockAccess access,
-        int x, int y, int z, boolean powered) {
+    private static int comparatorOutput(ModelContext ctx, BlockAccess access, int x, int y, int z, boolean powered) {
         NBTTagCompound fields = access.fields(x, y, z);
         if (fields == null) {
             if (!powered) return 0;
@@ -229,8 +257,8 @@ final class VanillaRedstoneGhostModels {
         return powered ? signal : 0;
     }
 
-    private static void appendDiodeTorch(ModelContext ctx, AppearanceMesh.Builder out,
-        IIcon icon, double centerX, double centerZ, double baseY) {
+    private static void appendDiodeTorch(ModelContext ctx, AppearanceMesh.Builder out, IIcon icon, double centerX,
+        double centerZ, double baseY) {
         // 细火把使用四张正交纹理面，保留资源包的透明轮廓；亮头端面取贴图中的帽顶区域。
         for (int axis = 0; axis < 2; axis++) {
             for (int sign = -1; sign <= 1; sign += 2) {
@@ -238,18 +266,26 @@ final class VanillaRedstoneGhostModels {
                 VanillaGhostGeometry.quad(ctx, out, icon, points, true);
             }
         }
-        VanillaGhostGeometry.quad(ctx, out, icon,
-            top(centerX - PIXEL, baseY + 10 * PIXEL, centerZ - PIXEL,
-                centerX + PIXEL, centerZ + PIXEL), new double[][] {
-                    { 7 * PIXEL, 6 * PIXEL }, { 7 * PIXEL, 8 * PIXEL },
-                    { 9 * PIXEL, 8 * PIXEL }, { 9 * PIXEL, 6 * PIXEL } }, 0xFFFFFF, true);
-        VanillaGhostGeometry.quad(ctx, out, icon,
+        VanillaGhostGeometry.quad(
+            ctx,
+            out,
+            icon,
+            top(centerX - PIXEL, baseY + 10 * PIXEL, centerZ - PIXEL, centerX + PIXEL, centerZ + PIXEL),
+            new double[][] { { 7 * PIXEL, 6 * PIXEL }, { 7 * PIXEL, 8 * PIXEL }, { 9 * PIXEL, 8 * PIXEL },
+                { 9 * PIXEL, 6 * PIXEL } },
+            0xFFFFFF,
+            true);
+        VanillaGhostGeometry.quad(
+            ctx,
+            out,
+            icon,
             top(centerX - PIXEL, baseY, centerZ - PIXEL, centerX + PIXEL, centerZ + PIXEL),
-            rect(7 * PIXEL, 13 * PIXEL, 9 * PIXEL, 15 * PIXEL), 0xFFFFFF, true);
+            rect(7 * PIXEL, 13 * PIXEL, 9 * PIXEL, 15 * PIXEL),
+            0xFFFFFF,
+            true);
     }
 
-    private static double[][] diodeTorchSidePoints(int axis, int sign,
-        double centerX, double centerZ, double baseY) {
+    private static double[][] diodeTorchSidePoints(int axis, int sign, double centerX, double centerZ, double baseY) {
         double[][] points = new double[4][3];
         for (int vertex = 0; vertex < 4; vertex++) {
             double across = vertex == 0 || vertex == 3 ? -0.5D : 0.5D;
@@ -260,8 +296,8 @@ final class VanillaRedstoneGhostModels {
         return points;
     }
 
-    private static void appendGate(ModelContext ctx, AppearanceMesh.Builder out,
-        BlockAccess access, Block block, int metadata) {
+    private static void appendGate(ModelContext ctx, AppearanceMesh.Builder out, BlockAccess access, Block block,
+        int metadata) {
         int x = Math.toIntExact(ctx.getLocalX());
         int y = Math.toIntExact(ctx.getLocalY());
         int z = Math.toIntExact(ctx.getLocalZ());
@@ -278,44 +314,91 @@ final class VanillaRedstoneGhostModels {
 
     private static boolean gateBetweenWalls(BlockAccess access, int x, int y, int z, boolean acrossX) {
         return acrossX
-            ? access.getBlock(x - 1, y, z) == Blocks.cobblestone_wall && access.getBlock(x + 1, y, z) == Blocks.cobblestone_wall
-            : access.getBlock(x, y, z - 1) == Blocks.cobblestone_wall && access.getBlock(x, y, z + 1) == Blocks.cobblestone_wall;
+            ? access.getBlock(x - 1, y, z) == Blocks.cobblestone_wall
+                && access.getBlock(x + 1, y, z) == Blocks.cobblestone_wall
+            : access.getBlock(x, y, z - 1) == Blocks.cobblestone_wall
+                && access.getBlock(x, y, z + 1) == Blocks.cobblestone_wall;
     }
 
-    private static void appendGatePosts(ModelContext ctx, AppearanceMesh.Builder out,
-        Block block, int metadata, double lower) {
+    private static void appendGatePosts(ModelContext ctx, AppearanceMesh.Builder out, Block block, int metadata,
+        double lower) {
         for (int post = 0; post < 2; post++) {
             double minX = post == 0 ? 0 : 14 * PIXEL;
-            VanillaGhostGeometry.box(ctx, out, block, metadata,
-                minX, 5 * PIXEL + lower, 7 * PIXEL, minX + 2 * PIXEL, 1 + lower, 9 * PIXEL);
+            VanillaGhostGeometry.box(
+                ctx,
+                out,
+                block,
+                metadata,
+                minX,
+                5 * PIXEL + lower,
+                7 * PIXEL,
+                minX + 2 * PIXEL,
+                1 + lower,
+                9 * PIXEL);
         }
     }
 
-    private static void appendOpenGateLeaves(ModelContext ctx, AppearanceMesh.Builder out,
-        Block block, int metadata, double lower) {
+    private static void appendOpenGateLeaves(ModelContext ctx, AppearanceMesh.Builder out, Block block, int metadata,
+        double lower) {
         for (int leaf = 0; leaf < 2; leaf++) {
             double minX = leaf == 0 ? 0 : 14 * PIXEL;
-            VanillaGhostGeometry.box(ctx, out, block, metadata,
-                minX, 6 * PIXEL + lower, 13 * PIXEL, minX + 2 * PIXEL, 15 * PIXEL + lower, 15 * PIXEL);
+            VanillaGhostGeometry.box(
+                ctx,
+                out,
+                block,
+                metadata,
+                minX,
+                6 * PIXEL + lower,
+                13 * PIXEL,
+                minX + 2 * PIXEL,
+                15 * PIXEL + lower,
+                15 * PIXEL);
             for (int rail = 0; rail < 2; rail++) {
                 double minY = (rail == 0 ? 6 : 12) * PIXEL + lower;
-                VanillaGhostGeometry.box(ctx, out, block, metadata,
-                    minX, minY, 9 * PIXEL, minX + 2 * PIXEL, minY + 3 * PIXEL, 13 * PIXEL);
+                VanillaGhostGeometry.box(
+                    ctx,
+                    out,
+                    block,
+                    metadata,
+                    minX,
+                    minY,
+                    9 * PIXEL,
+                    minX + 2 * PIXEL,
+                    minY + 3 * PIXEL,
+                    13 * PIXEL);
             }
         }
     }
 
-    private static void appendClosedGateLeaves(ModelContext ctx, AppearanceMesh.Builder out,
-        Block block, int metadata, double lower) {
+    private static void appendClosedGateLeaves(ModelContext ctx, AppearanceMesh.Builder out, Block block, int metadata,
+        double lower) {
         for (int leaf = 0; leaf < 2; leaf++) {
             double minX = (leaf == 0 ? 6 : 8) * PIXEL;
-            VanillaGhostGeometry.box(ctx, out, block, metadata,
-                minX, 6 * PIXEL + lower, 7 * PIXEL, minX + 2 * PIXEL, 15 * PIXEL + lower, 9 * PIXEL);
+            VanillaGhostGeometry.box(
+                ctx,
+                out,
+                block,
+                metadata,
+                minX,
+                6 * PIXEL + lower,
+                7 * PIXEL,
+                minX + 2 * PIXEL,
+                15 * PIXEL + lower,
+                9 * PIXEL);
             double railX = (leaf == 0 ? 2 : 10) * PIXEL;
             for (int rail = 0; rail < 2; rail++) {
                 double minY = (rail == 0 ? 6 : 12) * PIXEL + lower;
-                VanillaGhostGeometry.box(ctx, out, block, metadata,
-                    railX, minY, 7 * PIXEL, railX + 4 * PIXEL, minY + 3 * PIXEL, 9 * PIXEL);
+                VanillaGhostGeometry.box(
+                    ctx,
+                    out,
+                    block,
+                    metadata,
+                    railX,
+                    minY,
+                    7 * PIXEL,
+                    railX + 4 * PIXEL,
+                    minY + 3 * PIXEL,
+                    9 * PIXEL);
             }
         }
     }
@@ -326,16 +409,21 @@ final class VanillaRedstoneGhostModels {
         AppearanceMesh.Builder up = AppearanceMesh.builder();
         VanillaGhostGeometry.box(ctx, up, block, (metadata & 8) | 1, 0, 12 * PIXEL, 0, 1, 1, 1);
         IIcon shaft = BlockPistonBase.getPistonBaseIcon("piston_side");
-        double[][] ring = { { 6 * PIXEL, 6 * PIXEL }, { 6 * PIXEL, 10 * PIXEL },
-            { 10 * PIXEL, 10 * PIXEL }, { 10 * PIXEL, 6 * PIXEL } };
+        double[][] ring = { { 6 * PIXEL, 6 * PIXEL }, { 6 * PIXEL, 10 * PIXEL }, { 10 * PIXEL, 10 * PIXEL },
+            { 10 * PIXEL, 6 * PIXEL } };
         // 静态伸出的杆长一格，向底座伸入四分之一格；只输出杆的四个侧面。
         for (int edge = 0; edge < 4; edge++) {
             double[] a = ring[edge];
             double[] b = ring[(edge + 1) & 3];
-            VanillaGhostGeometry.quad(ctx, up, shaft, new double[][] {
-                { a[0], -4 * PIXEL, a[1] }, { b[0], -4 * PIXEL, b[1] },
-                { b[0], 12 * PIXEL, b[1] }, { a[0], 12 * PIXEL, a[1] }
-            }, new double[][] { { 0, 0 }, { 0, 4 * PIXEL }, { 1, 4 * PIXEL }, { 1, 0 } }, 0xFFFFFF, false);
+            VanillaGhostGeometry.quad(
+                ctx,
+                up,
+                shaft,
+                new double[][] { { a[0], -4 * PIXEL, a[1] }, { b[0], -4 * PIXEL, b[1] }, { b[0], 12 * PIXEL, b[1] },
+                    { a[0], 12 * PIXEL, a[1] } },
+                new double[][] { { 0, 0 }, { 0, 4 * PIXEL }, { 1, 4 * PIXEL }, { 1, 0 } },
+                0xFFFFFF,
+                false);
         }
         AppearanceMesh mesh = up.build();
         double cellX = 0L;
@@ -344,16 +432,26 @@ final class VanillaRedstoneGhostModels {
         for (int first = 0; first < mesh.getVertexCount(); first += 4) {
             double[][] points = new double[4][3];
             for (int vertex = 0; vertex < 4; vertex++) {
-                points[vertex] = pistonPoint(facing, mesh.get(first + vertex, 0) - cellX,
-                    mesh.get(first + vertex, 1) - cellY, mesh.get(first + vertex, 2) - cellZ);
+                points[vertex] = pistonPoint(
+                    facing,
+                    mesh.get(first + vertex, 0) - cellX,
+                    mesh.get(first + vertex, 1) - cellY,
+                    mesh.get(first + vertex, 2) - cellZ);
             }
             double[] n = normal(points);
             float shade = pistonShade(n);
             for (int vertex = 0; vertex < 4; vertex++) {
                 int source = first + vertex;
-                out.vertex((float) (cellX + points[vertex][0]), (float) (cellY + points[vertex][1]),
-                    (float) (cellZ + points[vertex][2]), mesh.get(source, 3), mesh.get(source, 4),
-                    shade, shade, shade, mesh.get(source, 8));
+                out.vertex(
+                    (float) (cellX + points[vertex][0]),
+                    (float) (cellY + points[vertex][1]),
+                    (float) (cellZ + points[vertex][2]),
+                    mesh.get(source, 3),
+                    mesh.get(source, 4),
+                    shade,
+                    shade,
+                    shade,
+                    mesh.get(source, 8));
             }
         }
     }
@@ -364,18 +462,25 @@ final class VanillaRedstoneGhostModels {
 
     private static double[] pistonPoint(int facing, double x, double y, double z) {
         switch (facing) {
-            case 0: return new double[] { 1 - x, 1 - y, z };
-            case 1: return new double[] { x, y, z };
-            case 2: return new double[] { x, z, 1 - y };
-            case 3: return new double[] { x, 1 - z, y };
-            case 4: return new double[] { 1 - y, x, z };
-            case 5: return new double[] { y, 1 - x, z };
-            default: throw new IllegalArgumentException("Invalid vanilla piston head facing: " + facing);
+            case 0:
+                return new double[] { 1 - x, 1 - y, z };
+            case 1:
+                return new double[] { x, y, z };
+            case 2:
+                return new double[] { x, z, 1 - y };
+            case 3:
+                return new double[] { x, 1 - z, y };
+            case 4:
+                return new double[] { 1 - y, x, z };
+            case 5:
+                return new double[] { y, 1 - x, z };
+            default:
+                throw new IllegalArgumentException("Invalid vanilla piston head facing: " + facing);
         }
     }
 
-    private static void appendTripwire(ModelContext ctx, AppearanceMesh.Builder out,
-        BlockAccess access, Block block, int metadata) {
+    private static void appendTripwire(ModelContext ctx, AppearanceMesh.Builder out, BlockAccess access, Block block,
+        int metadata) {
         int x = Math.toIntExact(ctx.getLocalX());
         int y = Math.toIntExact(ctx.getLocalY());
         int z = Math.toIntExact(ctx.getLocalZ());
@@ -394,8 +499,8 @@ final class VanillaRedstoneGhostModels {
         appendTripwireAxis(ctx, out, icon, connected[1], connected[3], connected[2] || connected[0], false, height, v);
     }
 
-    private static void appendTripwireAxis(ModelContext ctx, AppearanceMesh.Builder out, IIcon icon,
-        boolean negative, boolean positive, boolean perpendicular, boolean alongZ, double height, double v) {
+    private static void appendTripwireAxis(ModelContext ctx, AppearanceMesh.Builder out, IIcon icon, boolean negative,
+        boolean positive, boolean perpendicular, boolean alongZ, double height, double v) {
         for (int quarter = 0; quarter < 4; quarter++) {
             boolean visible = tripwireQuarterVisible(quarter, negative, positive, perpendicular);
             if (!visible) continue;
@@ -405,22 +510,32 @@ final class VanillaRedstoneGhostModels {
         }
     }
 
-    private static boolean tripwireQuarterVisible(int quarter, boolean negative,
-        boolean positive, boolean perpendicular) {
-        return quarter == 0 ? negative : quarter == 3 ? positive
-            : quarter == 1 ? negative || positive && !perpendicular : positive || negative && !perpendicular;
+    private static boolean tripwireQuarterVisible(int quarter, boolean negative, boolean positive,
+        boolean perpendicular) {
+        return quarter == 0 ? negative
+            : quarter == 3 ? positive
+                : quarter == 1 ? negative || positive && !perpendicular : positive || negative && !perpendicular;
     }
 
-    private static void appendTripwireQuarter(ModelContext ctx, AppearanceMesh.Builder out, IIcon icon,
-        boolean alongZ, double height, double v, double from, double to) {
-        appendThread(ctx, out, icon, alongZ ? 0.5D : from, height, alongZ ? from : 0.5D,
-            alongZ ? 0.5D : to, height, alongZ ? to : 0.5D, v, 0xFFFFFF);
+    private static void appendTripwireQuarter(ModelContext ctx, AppearanceMesh.Builder out, IIcon icon, boolean alongZ,
+        double height, double v, double from, double to) {
+        appendThread(
+            ctx,
+            out,
+            icon,
+            alongZ ? 0.5D : from,
+            height,
+            alongZ ? from : 0.5D,
+            alongZ ? 0.5D : to,
+            height,
+            alongZ ? to : 0.5D,
+            v,
+            0xFFFFFF);
     }
 
-    private static void appendHook(ModelContext ctx, AppearanceMesh.Builder out,
-        BlockAccess access, Block block, int metadata) {
-        VanillaGhostGeometry.box(ctx, out, Blocks.planks, 0, 6 * PIXEL, 0.05D, 0,
-            10 * PIXEL, 0.55D, 2 * PIXEL);
+    private static void appendHook(ModelContext ctx, AppearanceMesh.Builder out, BlockAccess access, Block block,
+        int metadata) {
+        VanillaGhostGeometry.box(ctx, out, Blocks.planks, 0, 6 * PIXEL, 0.05D, 0, 10 * PIXEL, 0.55D, 2 * PIXEL);
         IIcon metal = block.getIcon(0, metadata);
         appendHookMetal(ctx, out, metal, metadata, false);
         appendHookMetal(ctx, out, metal, metadata, true);
@@ -428,15 +543,16 @@ final class VanillaRedstoneGhostModels {
         int x = Math.toIntExact(ctx.getLocalX());
         int y = Math.toIntExact(ctx.getLocalY());
         int z = Math.toIntExact(ctx.getLocalZ());
-        boolean suspended = !access.getBlock(x, y - 1, z).isSideSolid(access, x, y - 1, z, ForgeDirection.UP);
+        boolean suspended = !access.getBlock(x, y - 1, z)
+            .isSideSolid(access, x, y - 1, z, ForgeDirection.UP);
         double height = (suspended ? 3.5D : 1.5D) * PIXEL;
         double anchorHeight = hookPoint(-1.5D * PIXEL, 0, -1.5D * PIXEL, metadata, true)[1];
         appendThread(ctx, out, metal, 0.5D, anchorHeight, 0.5D, 0.5D, height, 0.75D, 2 * PIXEL, 0xBFBFBF);
         appendThread(ctx, out, metal, 0.5D, height, 0.75D, 0.5D, height, 1, 2 * PIXEL, 0xBFBFBF);
     }
 
-    private static void appendHookMetal(ModelContext ctx, AppearanceMesh.Builder out,
-        IIcon icon, int metadata, boolean ring) {
+    private static void appendHookMetal(ModelContext ctx, AppearanceMesh.Builder out, IIcon icon, int metadata,
+        boolean ring) {
         double halfWidth = (ring ? 1.5D : 0.75D) * PIXEL;
         double height = (ring ? 0.5D : 5) * PIXEL;
         double[][] corners = hookMetalCorners(metadata, ring, halfWidth, height);
@@ -451,8 +567,12 @@ final class VanillaRedstoneGhostModels {
     private static double[][] hookMetalCorners(int metadata, boolean ring, double halfWidth, double height) {
         double[][] corners = new double[8][3];
         for (int corner = 0; corner < 8; corner++) {
-            corners[corner] = hookPoint((corner & 1) == 0 ? -halfWidth : halfWidth,
-                (corner & 2) == 0 ? 0 : height, (corner & 4) == 0 ? -halfWidth : halfWidth, metadata, ring);
+            corners[corner] = hookPoint(
+                (corner & 1) == 0 ? -halfWidth : halfWidth,
+                (corner & 2) == 0 ? 0 : height,
+                (corner & 4) == 0 ? -halfWidth : halfWidth,
+                metadata,
+                ring);
         }
         return corners;
     }
@@ -486,17 +606,22 @@ final class VanillaRedstoneGhostModels {
         return Math.toRadians(ring ? powered ? 0 : attached ? 10 : 50 : powered ? 30 : attached ? 5 : -40);
     }
 
-    private static void appendThread(ModelContext ctx, AppearanceMesh.Builder out, IIcon icon,
-        double x0, double y0, double z0, double x1, double y1, double z1, double v, int rgb) {
+    private static void appendThread(ModelContext ctx, AppearanceMesh.Builder out, IIcon icon, double x0, double y0,
+        double z0, double x1, double y1, double z1, double v, int rgb) {
         double dx = x1 - x0;
         double dz = z1 - z0;
         double length = Math.sqrt(dx * dx + dz * dz);
         double halfX = -dz / length * PIXEL / 4;
         double halfZ = dx / length * PIXEL / 4;
-        VanillaGhostGeometry.quad(ctx, out, icon, new double[][] {
-            { x0 - halfX, y0, z0 - halfZ }, { x1 - halfX, y1, z1 - halfZ },
-            { x1 + halfX, y1, z1 + halfZ }, { x0 + halfX, y0, z0 + halfZ }
-        }, new double[][] { { 0, v }, { 1, v }, { 1, v + 2 * PIXEL }, { 0, v + 2 * PIXEL } }, rgb, true);
+        VanillaGhostGeometry.quad(
+            ctx,
+            out,
+            icon,
+            new double[][] { { x0 - halfX, y0, z0 - halfZ }, { x1 - halfX, y1, z1 - halfZ },
+                { x1 + halfX, y1, z1 + halfZ }, { x0 + halfX, y0, z0 + halfZ } },
+            new double[][] { { 0, v }, { 1, v }, { 1, v + 2 * PIXEL }, { 0, v + 2 * PIXEL } },
+            rgb,
+            true);
     }
 
     private static double[][] top(double minX, double y, double minZ, double maxX, double maxZ) {

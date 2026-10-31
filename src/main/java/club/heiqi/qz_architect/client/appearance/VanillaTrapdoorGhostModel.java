@@ -1,16 +1,18 @@
 package club.heiqi.qz_architect.client.appearance;
 
-import cpw.mods.fml.relauncher.Side;
-import cpw.mods.fml.relauncher.SideOnly;
 import net.minecraft.block.Block;
 import net.minecraft.util.IIcon;
+
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
 
 /** 原版活板门按已保存的 metadata 生成稳定几何，替换方块的渲染与实体归宿主管理。 */
 @SideOnly(Side.CLIENT)
 final class VanillaTrapdoorGhostModel {
+
     private static final double THICKNESS = 3.0D / 16.0D;
 
-    private VanillaTrapdoorGhostModel() { }
+    private VanillaTrapdoorGhostModel() {}
 
     static boolean append(ModelContext context, AppearanceMesh.Builder output, BlockAccess access, Block block) {
         int x = Math.toIntExact(context.getLocalX()), y = Math.toIntExact(context.getLocalY());
@@ -27,10 +29,18 @@ final class VanillaTrapdoorGhostModel {
             else minY = 1 - THICKNESS;
         } else {
             switch (metadata & 3) {
-                case 0: minZ = 1 - THICKNESS; break;
-                case 1: maxZ = THICKNESS; break;
-                case 2: minX = 1 - THICKNESS; break;
-                default: maxX = THICKNESS; break;
+                case 0:
+                    minZ = 1 - THICKNESS;
+                    break;
+                case 1:
+                    maxZ = THICKNESS;
+                    break;
+                case 2:
+                    minX = 1 - THICKNESS;
+                    break;
+                default:
+                    maxX = THICKNESS;
+                    break;
             }
         }
         // MalisisDoors 等可替换原版身份，其边界依赖现场实体；这里仅解释已保存的原版状态。

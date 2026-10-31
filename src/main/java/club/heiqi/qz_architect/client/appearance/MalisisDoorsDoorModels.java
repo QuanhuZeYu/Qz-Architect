@@ -22,40 +22,49 @@ import net.minecraft.util.IIcon;
 
 /** 消费局部快照与资源缓存，模型与终态取自 MalisisDoors 1.19.11-GTNH。 */
 final class MalisisDoorsDoorModels {
-    private static final int[][][] CORNERS = {
-        { { 1, 0, 0 }, { 1, 0, 1 }, { 0, 0, 1 }, { 0, 0, 0 } },
-        { { 0, 1, 0 }, { 0, 1, 1 }, { 1, 1, 1 }, { 1, 1, 0 } },
-        { { 1, 1, 0 }, { 1, 0, 0 }, { 0, 0, 0 }, { 0, 1, 0 } },
-        { { 0, 1, 1 }, { 0, 0, 1 }, { 1, 0, 1 }, { 1, 1, 1 } },
-        { { 0, 1, 0 }, { 0, 0, 0 }, { 0, 0, 1 }, { 0, 1, 1 } },
-        { { 1, 1, 1 }, { 1, 0, 1 }, { 1, 0, 0 }, { 1, 1, 0 } }
-    };
+
+    private static final int[][][] CORNERS = { { { 1, 0, 0 }, { 1, 0, 1 }, { 0, 0, 1 }, { 0, 0, 0 } },
+        { { 0, 1, 0 }, { 0, 1, 1 }, { 1, 1, 1 }, { 1, 1, 0 } }, { { 1, 1, 0 }, { 1, 0, 0 }, { 0, 0, 0 }, { 0, 1, 0 } },
+        { { 0, 1, 1 }, { 0, 0, 1 }, { 1, 0, 1 }, { 1, 1, 1 } }, { { 0, 1, 0 }, { 0, 0, 0 }, { 0, 0, 1 }, { 0, 1, 1 } },
+        { { 1, 1, 1 }, { 1, 0, 1 }, { 1, 0, 0 }, { 1, 1, 0 } } };
     private static final double[][] STANDARD_UV = { { 0, 0 }, { 0, 1 }, { 1, 1 }, { 1, 0 } };
-    private MalisisDoorsDoorModels() { }
+
+    private MalisisDoorsDoorModels() {}
 
     static boolean append(MalisisDoorsModelContext c, AppearanceMesh.Builder out) {
         String id = c.identity;
         boolean vanilla = id.startsWith("minecraft:");
         if (!vanilla && !id.startsWith("malisisdoors:")) return false;
         String name = id.substring(id.indexOf(':') + 1);
-        if (vanilla && !c.block.getClass().getName().startsWith("net.malisis.doors.")) return false;
-        if (name.equals("trapdoor") || name.equals("iron_trapdoor") || name.equals("sliding_trapdoor")
+        if (vanilla && !c.block.getClass()
+            .getName()
+            .startsWith("net.malisis.doors.")) return false;
+        if (name.equals("trapdoor") || name.equals("iron_trapdoor")
+            || name.equals("sliding_trapdoor")
             || name.matches("trapdoor_(acacia|birch|dark_oak|jungle|spruce)")) return trapdoor(c, out, name);
         if (name.equals("fence_gate") || name.matches("(acacia|birch|darkOak|jungle|spruce|camo)FenceGate"))
             return fenceGate(c, out);
         if (name.equals("garage_door")) return garage(c, out);
         boolean custom = name.equals("null");
-        if (!(custom || name.equals("wooden_door") || name.equals("iron_door") || name.equals("saloon")
+        if (!(custom || name.equals("wooden_door")
+            || name.equals("iron_door")
+            || name.equals("saloon")
             || name.matches("door_(acacia|birch|dark_oak|jungle|spruce)")
-            || name.equals("wood_sliding_door") || name.equals("iron_sliding_door") || name.equals("jail_door")
-            || name.equals("shoji_door") || name.equals("laboratory_door") || name.equals("factory_door")
-            || name.matches("curtain_(white|orange|magenta|light_blue|yellow|lime|pink|gray|silver|cyan|purple|blue|brown|green|red|black)")))
+            || name.equals("wood_sliding_door")
+            || name.equals("iron_sliding_door")
+            || name.equals("jail_door")
+            || name.equals("shoji_door")
+            || name.equals("laboratory_door")
+            || name.equals("factory_door")
+            || name.matches(
+                "curtain_(white|orange|magenta|light_blue|yellow|lime|pink|gray|silver|cyan|purple|blue|brown|green|red|black)")))
             return false;
         int x = x(c), y = y(c), z = z(c);
         boolean top = (c.metadata & 8) != 0;
         int companionY = y + (top ? -1 : 1);
-        c.requireModel(c.access.getBlock(x, companionY, z) == c.block
-            && ((c.access.getBlockMetadata(x, companionY, z) & 8) != 0) != top);
+        c.requireModel(
+            c.access.getBlock(x, companionY, z) == c.block
+                && ((c.access.getBlockMetadata(x, companionY, z) & 8) != 0) != top);
         int bottomMeta = top ? c.access.getBlockMetadata(x, y - 1, z) : c.metadata;
         int topMeta = top ? c.metadata : c.access.getBlockMetadata(x, y + 1, z);
         int metadata = (bottomMeta & 7) | (top ? 8 : 0) | ((topMeta & 1) != 0 ? 16 : 0);
@@ -84,14 +93,16 @@ final class MalisisDoorsDoorModels {
         if (mesh == null) return false;
         if (movement.equals("curtain") && open) mesh = curtain(mesh, top, reversed);
         int half = top ? 1 : 0;
-        double[] matrix = multiply(translate(0, -half, 0), multiply(setup,
-            multiply(door(movement, open, reversed, top), translate(0, half, 0))));
+        double[] matrix = multiply(
+            translate(0, -half, 0),
+            multiply(setup, multiply(door(movement, open, reversed, top), translate(0, half, 0))));
         c.transform(out, mesh, matrix);
         return true;
     }
 
     private static String defaultMovement(String name) {
-        if (name.contains("sliding_door") || name.equals("jail_door") || name.equals("shoji_door")) return "sliding_door";
+        if (name.contains("sliding_door") || name.equals("jail_door") || name.equals("shoji_door"))
+            return "sliding_door";
         if (name.equals("laboratory_door")) return "sliding_up_door";
         if (name.equals("factory_door")) return "sliding_split_door";
         if (name.startsWith("curtain_")) return "curtain";
@@ -104,12 +115,13 @@ final class MalisisDoorsDoorModels {
         for (int side = 0; side < 6; side++) {
             IIcon icon = c.icon(c.block, metadata, side);
             if (icon == null) return null;
-            sourceFace(c, mesh, new SnapshotIcon(icon), 0xFFFFFF, side, false, side < 2 ? 1 : 0,
-                0, 0, 0, 1, 1, 1);
+            sourceFace(c, mesh, new SnapshotIcon(icon), 0xFFFFFF, side, false, side < 2 ? 1 : 0, 0, 0, 0, 1, 1, 1);
         }
         AppearanceMesh.Builder result = AppearanceMesh.builder();
-        c.transform(result, mesh.build(), new double[] { 1, 0, 0, 0, 0, 1, 0, 0,
-            0, 0, WIDTH * .995D, .5D * (1 - .995D) });
+        c.transform(
+            result,
+            mesh.build(),
+            new double[] { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, WIDTH * .995D, .5D * (1 - .995D) });
         return result.build();
     }
 
@@ -117,7 +129,8 @@ final class MalisisDoorsDoorModels {
         Block frame = c.material(data, "frame"), fill = c.material(data, top ? "topMaterial" : "bottomMaterial");
         if (frame == null || fill == null) return null;
         IIcon frameIcon = c.icon(frame, data.getInteger("frameMetadata"), 2);
-        IIcon fillIcon = fill == Blocks.air ? null : c.icon(fill, data.getInteger(top ? "topMaterialMetadata" : "bottomMaterialMetadata"), 2);
+        IIcon fillIcon = fill == Blocks.air ? null
+            : c.icon(fill, data.getInteger(top ? "topMaterialMetadata" : "bottomMaterialMetadata"), 2);
         if (frameIcon == null || (fill != Blocks.air && fillIcon == null)) return null;
         AppearanceMesh.Builder mesh = AppearanceMesh.builder();
         double minZ = .5D * (1 - .995D), maxZ = .5 + (WIDTH - .5) * .995D;
@@ -126,8 +139,18 @@ final class MalisisDoorsDoorModels {
         boxFaces(c, mesh, frameIcon, frameColor, 63, .875, 0, minZ, 1, 1, maxZ);
         // 横框保留上下与南北面，内嵌材料保留上与南北面，沿用源码面集合。
         boxFaces(c, mesh, frameIcon, frameColor, 15, .125, top ? .875 : 0, minZ, .875, top ? 1 : .125, maxZ);
-        if (fillIcon != null) boxFaces(c, mesh, fillIcon, fillColor, 14, .125, top ? 0 : .125, WIDTH * .2,
-            .875, top ? .875 : 1, WIDTH * .8);
+        if (fillIcon != null) boxFaces(
+            c,
+            mesh,
+            fillIcon,
+            fillColor,
+            14,
+            .125,
+            top ? 0 : .125,
+            WIDTH * .2,
+            .875,
+            top ? .875 : 1,
+            WIDTH * .8);
         return mesh.build();
     }
 
@@ -143,8 +166,8 @@ final class MalisisDoorsDoorModels {
 
     /** 复用四边形 backend，显式解释宿主 Face 的整图/插值、NORTH/EAST 翻转和 icon 旋转。 */
     private static void sourceFace(MalisisDoorsModelContext c, AppearanceMesh.Builder out, IIcon icon, int color,
-        int side, boolean interpolate, int rotation,
-        double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
+        int side, boolean interpolate, int rotation, double minX, double minY, double minZ, double maxX, double maxY,
+        double maxZ) {
         double[][] points = new double[4][3], uv = new double[4][2];
         for (int i = 0; i < 4; i++) {
             int[] corner = CORNERS[side][i];
@@ -153,7 +176,8 @@ final class MalisisDoorsDoorModels {
             points[i] = new double[] { px, py, pz };
             double u = interpolate ? (side >= 4 ? pz : px) : STANDARD_UV[i][0];
             double v = interpolate ? (side < 2 ? pz : 1 - py) : STANDARD_UV[i][1];
-            u = Math.max(0, Math.min(1, u)); v = Math.max(0, Math.min(1, v));
+            u = Math.max(0, Math.min(1, u));
+            v = Math.max(0, Math.min(1, v));
             if (side == 2 || side == 5) u = 1 - u;
             uv[(i + rotation) % 4] = new double[] { u, v };
         }
@@ -161,9 +185,16 @@ final class MalisisDoorsDoorModels {
         VanillaGhostGeometry.quad(c.context, face, icon, points, uv, color, false);
         AppearanceMesh mesh = face.build();
         float shade = VanillaGhostGeometry.shade(side);
-        for (int i = 0; i < mesh.getVertexCount(); i++)
-            out.vertex(mesh.get(i, 0), mesh.get(i, 1), mesh.get(i, 2), mesh.get(i, 3), mesh.get(i, 4),
-                mesh.get(i, 5) * shade, mesh.get(i, 6) * shade, mesh.get(i, 7) * shade, mesh.get(i, 8));
+        for (int i = 0; i < mesh.getVertexCount(); i++) out.vertex(
+            mesh.get(i, 0),
+            mesh.get(i, 1),
+            mesh.get(i, 2),
+            mesh.get(i, 3),
+            mesh.get(i, 4),
+            mesh.get(i, 5) * shade,
+            mesh.get(i, 6) * shade,
+            mesh.get(i, 7) * shade,
+            mesh.get(i, 8));
     }
 
     private static AppearanceMesh curtain(AppearanceMesh source, boolean top, boolean reversed) {
@@ -172,8 +203,16 @@ final class MalisisDoorsDoorModels {
             double x = source.get(v, 0), y = source.get(v, 1);
             // 顶半移动下方铰边，底半移动整条铰边；帘顶保持悬挂位置，收拢时沿用原 UV。
             if ((reversed ? x > .5 : x < .5) && (!top || y < .5)) x += reversed ? WIDTH - 1 : 1 - WIDTH;
-            result.vertex((float) x, (float) y, source.get(v, 2), source.get(v, 3), source.get(v, 4),
-                source.get(v, 5), source.get(v, 6), source.get(v, 7), source.get(v, 8));
+            result.vertex(
+                (float) x,
+                (float) y,
+                source.get(v, 2),
+                source.get(v, 3),
+                source.get(v, 4),
+                source.get(v, 5),
+                source.get(v, 6),
+                source.get(v, 7),
+                source.get(v, 8));
         }
         return result.build();
     }
@@ -190,8 +229,9 @@ final class MalisisDoorsDoorModels {
         int dir = c.metadata & 3;
         double[] matrix = rotate(dir == 1 ? 180 : dir == 2 ? 90 : dir == 3 ? 270 : 0, 1, .5, .5, .5);
         if (top) matrix = multiply(matrix, translate(0, 1 - WIDTH, 0));
-        if (open) matrix = multiply(matrix, sliding ? translate(0, 0, 1 - WIDTH)
-            : rotate(top ? -90 : 90, 0, .5, WIDTH / 2, 1 - WIDTH / 2));
+        if (open) matrix = multiply(
+            matrix,
+            sliding ? translate(0, 0, 1 - WIDTH) : rotate(top ? -90 : 90, 0, .5, WIDTH / 2, 1 - WIDTH / 2));
         c.transform(out, mesh.build(), matrix);
         return true;
     }
@@ -209,10 +249,14 @@ final class MalisisDoorsDoorModels {
         if (c.identity.endsWith("camoFenceGate")) {
             Block first = c.access.getBlock(x + dx * (partner == 1 ? 2 : 1), y, z + dz * (partner == 1 ? 2 : 1));
             Block second = c.access.getBlock(x - dx * (partner == -1 ? 2 : 1), y, z - dz * (partner == -1 ? 2 : 1));
-            int firstMeta = c.access.getBlockMetadata(x + dx * (partner == 1 ? 2 : 1), y, z + dz * (partner == 1 ? 2 : 1));
-            int secondMeta = c.access.getBlockMetadata(x - dx * (partner == -1 ? 2 : 1), y, z - dz * (partner == -1 ? 2 : 1));
-            int firstColor = first.colorMultiplier(c.access, x + dx * (partner == 1 ? 2 : 1), y, z + dz * (partner == 1 ? 2 : 1));
-            int secondColor = second.colorMultiplier(c.access, x - dx * (partner == -1 ? 2 : 1), y, z - dz * (partner == -1 ? 2 : 1));
+            int firstMeta = c.access
+                .getBlockMetadata(x + dx * (partner == 1 ? 2 : 1), y, z + dz * (partner == 1 ? 2 : 1));
+            int secondMeta = c.access
+                .getBlockMetadata(x - dx * (partner == -1 ? 2 : 1), y, z - dz * (partner == -1 ? 2 : 1));
+            int firstColor = first
+                .colorMultiplier(c.access, x + dx * (partner == 1 ? 2 : 1), y, z + dz * (partner == 1 ? 2 : 1));
+            int secondColor = second
+                .colorMultiplier(c.access, x - dx * (partner == -1 ? 2 : 1), y, z - dz * (partner == -1 ? 2 : 1));
             if (first != Blocks.air && first == second && firstMeta == secondMeta && firstColor == secondColor) {
                 icon = c.icon(first, 0, 0);
                 gateColor = firstColor;
@@ -234,7 +278,10 @@ final class MalisisDoorsDoorModels {
             c.transform(out, both.build(), multiply(setup, gateMotion(dir, left, open)));
         } else {
             c.transform(out, rightMesh, multiply(setup, gateMotion(dir, false, open)));
-            c.transform(out, rightMesh, multiply(setup, multiply(gateMotion(dir, true, open), rotate(180, 1, .5, .5, .5))));
+            c.transform(
+                out,
+                rightMesh,
+                multiply(setup, multiply(gateMotion(dir, true, open), rotate(180, 1, .5, .5, .5))));
         }
         return true;
     }
@@ -256,17 +303,20 @@ final class MalisisDoorsDoorModels {
 
     private static boolean garage(MalisisDoorsModelContext c, AppearanceMesh.Builder out) {
         int x = x(c), y = y(c), z = z(c), dir = c.metadata & 3;
-        club.heiqi.qz_architect.client.PreviewPart.Garage structure=c.access.part.garages.get(
-            new club.heiqi.qz_architect.client.PreviewPart.Key(x,y,z));
-        if(structure==null||structure.problem!=null)throw new MalisisDoorsModelContext.ModelUnavailable(
-            structure==null?"车库门完整结构关系未知":structure.problem);
-        if(structure.top.x!=x||structure.top.z!=z||structure.bottom.x!=x||structure.bottom.z!=z||structure.top.y<structure.bottom.y)
+        club.heiqi.qz_architect.client.PreviewPart.Garage structure = c.access.part.garages
+            .get(new club.heiqi.qz_architect.client.PreviewPart.Key(x, y, z));
+        if (structure == null || structure.problem != null)
+            throw new MalisisDoorsModelContext.ModelUnavailable(structure == null ? "车库门完整结构关系未知" : structure.problem);
+        if (structure.top.x != x || structure.top.z != z
+            || structure.bottom.x != x
+            || structure.bottom.z != z
+            || structure.top.y < structure.bottom.y)
             throw new MalisisDoorsModelContext.ModelUnavailable("当前宿主无法呈现车库门目标结构轴");
-        int top=Math.toIntExact(structure.top.y),bottom=Math.toIntExact(structure.bottom.y);
-        NBTTagCompound data=MalisisDoorsSnapshot.data(structure.data);
-        int topMetadata=c.access.part.blockContent.encode(structure.topState);
-        if(topMetadata<0)throw new MalisisDoorsModelContext.ModelUnavailable("当前宿主无法呈现车库门主格状态");
-        boolean open = opened(data,topMetadata);
+        int top = Math.toIntExact(structure.top.y), bottom = Math.toIntExact(structure.bottom.y);
+        NBTTagCompound data = MalisisDoorsSnapshot.data(structure.data);
+        int topMetadata = c.access.part.blockContent.encode(structure.topState);
+        if (topMetadata < 0) throw new MalisisDoorsModelContext.ModelUnavailable("当前宿主无法呈现车库门主格状态");
+        boolean open = opened(data, topMetadata);
         AppearanceMesh.Builder mesh = AppearanceMesh.builder();
         for (int side = 0; side < 6; side++) {
             IIcon icon = c.icon(c.block, (c.metadata & 7) | (y == top ? 8 : 0), side);
@@ -277,34 +327,87 @@ final class MalisisDoorsDoorModels {
         }
         double[] setup = multiply(rotate(-90 * dir, 1, .5, .5, .5), translate(.5 - WIDTH / 2, 0, 0));
         if (open) {
-            double[] motion = multiply(translate(0, 1, 0), multiply(rotate(-90, 2, 0, 0, .5), translate(0, y - bottom, 0)));
+            double[] motion = multiply(
+                translate(0, 1, 0),
+                multiply(rotate(-90, 2, 0, 0, .5), translate(0, y - bottom, 0)));
             setup = multiply(translate(0, top - y, 0), multiply(setup, motion));
         }
         c.transform(out, mesh.build(), setup);
         return true;
     }
 
-    private static int x(MalisisDoorsModelContext c) { return Math.toIntExact(c.context.getLocalX()); }
-    private static int y(MalisisDoorsModelContext c) { return Math.toIntExact(c.context.getLocalY()); }
-    private static int z(MalisisDoorsModelContext c) { return Math.toIntExact(c.context.getLocalZ()); }
+    private static int x(MalisisDoorsModelContext c) {
+        return Math.toIntExact(c.context.getLocalX());
+    }
+
+    private static int y(MalisisDoorsModelContext c) {
+        return Math.toIntExact(c.context.getLocalY());
+    }
+
+    private static int z(MalisisDoorsModelContext c) {
+        return Math.toIntExact(c.context.getLocalZ());
+    }
 
     /** 宿主 getIcon 会修改共享 MalisisIcon 的 flip；每面立即冻结 UV，保持纹理独立。 */
     private static final class SnapshotIcon implements IIcon {
+
         private final float minU, maxU, minV, maxV;
         private final int width, height;
         private final String name;
+
         SnapshotIcon(IIcon source) {
-            minU = source.getMinU(); maxU = source.getMaxU(); minV = source.getMinV(); maxV = source.getMaxV();
-            width = source.getIconWidth(); height = source.getIconHeight(); name = source.getIconName();
+            minU = source.getMinU();
+            maxU = source.getMaxU();
+            minV = source.getMinV();
+            maxV = source.getMaxV();
+            width = source.getIconWidth();
+            height = source.getIconHeight();
+            name = source.getIconName();
         }
-        @Override public int getIconWidth() { return width; }
-        @Override public int getIconHeight() { return height; }
-        @Override public float getMinU() { return minU; }
-        @Override public float getMaxU() { return maxU; }
-        @Override public float getMinV() { return minV; }
-        @Override public float getMaxV() { return maxV; }
-        @Override public String getIconName() { return name; }
-        @Override public float getInterpolatedU(double value) { return (float) (minU + (maxU - minU) * value / 16); }
-        @Override public float getInterpolatedV(double value) { return (float) (minV + (maxV - minV) * value / 16); }
+
+        @Override
+        public int getIconWidth() {
+            return width;
+        }
+
+        @Override
+        public int getIconHeight() {
+            return height;
+        }
+
+        @Override
+        public float getMinU() {
+            return minU;
+        }
+
+        @Override
+        public float getMaxU() {
+            return maxU;
+        }
+
+        @Override
+        public float getMinV() {
+            return minV;
+        }
+
+        @Override
+        public float getMaxV() {
+            return maxV;
+        }
+
+        @Override
+        public String getIconName() {
+            return name;
+        }
+
+        @Override
+        public float getInterpolatedU(double value) {
+            return (float) (minU + (maxU - minU) * value / 16);
+        }
+
+        @Override
+        public float getInterpolatedV(double value) {
+            return (float) (minV + (maxV - minV) * value / 16);
+        }
     }
 }

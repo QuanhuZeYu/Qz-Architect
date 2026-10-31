@@ -1,11 +1,12 @@
 package club.heiqi.qz_architect.client.appearance;
 
-import cpw.mods.fml.relauncher.Side;
-import cpw.mods.fml.relauncher.SideOnly;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockStairs;
 import net.minecraft.client.Minecraft;
 import net.minecraft.util.IIcon;
+
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
 
 /** 原版门与楼梯模型，读取公开方块状态并输出自有四边形。 */
 @SideOnly(Side.CLIENT)
@@ -20,30 +21,34 @@ final class VanillaShapedGhostModels {
     private VanillaShapedGhostModels() {}
 
     enum Model {
-        DOOR, STAIRS;
+
+        DOOR,
+        STAIRS;
 
         boolean append(ModelContext context, AppearanceMesh.Builder output, BlockAccess access, Block block) {
             switch (this) {
-                case DOOR: return appendDoor(context, output, access, block);
-                case STAIRS: return appendStairs(context, output, access, (BlockStairs) block);
-                default: throw new IllegalStateException("Unknown shaped ghost model");
+                case DOOR:
+                    return appendDoor(context, output, access, block);
+                case STAIRS:
+                    return appendStairs(context, output, access, (BlockStairs) block);
+                default:
+                    throw new IllegalStateException("Unknown shaped ghost model");
             }
         }
     }
 
     static Model select(Block block) {
         switch (block.getRenderType()) {
-            case 7: return Model.DOOR;
-            case 10: return block instanceof BlockStairs ? Model.STAIRS : null;
-            default: return null;
+            case 7:
+                return Model.DOOR;
+            case 10:
+                return block instanceof BlockStairs ? Model.STAIRS : null;
+            default:
+                return null;
         }
     }
 
-    static boolean appendDoor(
-        ModelContext context,
-        AppearanceMesh.Builder output,
-        BlockAccess access,
-        Block door) {
+    static boolean appendDoor(ModelContext context, AppearanceMesh.Builder output, BlockAccess access, Block door) {
         int x = Math.toIntExact(context.getLocalX());
         int y = Math.toIntExact(context.getLocalY());
         int z = Math.toIntExact(context.getLocalZ());
@@ -65,7 +70,18 @@ final class VanillaShapedGhostModels {
             for (int side = 0; side < 6; side++) {
                 IIcon icon = door.getIcon(access, x, y, z, side);
                 if (icon == null) return false;
-                appendFace(output, icon, side, cellX, cellY, cellZ, bounds, SHADE[side], SHADE[side], SHADE[side], false);
+                appendFace(
+                    output,
+                    icon,
+                    side,
+                    cellX,
+                    cellY,
+                    cellZ,
+                    bounds,
+                    SHADE[side],
+                    SHADE[side],
+                    SHADE[side],
+                    false);
             }
             return true;
         } finally {
@@ -73,10 +89,7 @@ final class VanillaShapedGhostModels {
         }
     }
 
-    static boolean appendStairs(
-        ModelContext context,
-        AppearanceMesh.Builder output,
-        BlockAccess access,
+    static boolean appendStairs(ModelContext context, AppearanceMesh.Builder output, BlockAccess access,
         BlockStairs stairs) {
         int x = Math.toIntExact(context.getLocalX());
         int y = Math.toIntExact(context.getLocalY());
@@ -88,20 +101,15 @@ final class VanillaShapedGhostModels {
 
             boolean outerCornerAllowsThird = stairs.func_150145_f(access, x, y, z);
             if (!appendStandardCuboid(context, output, stairs, access, true)) return false;
-            return !outerCornerAllowsThird
-                || !stairs.func_150144_g(access, x, y, z)
+            return !outerCornerAllowsThird || !stairs.func_150144_g(access, x, y, z)
                 || appendStandardCuboid(context, output, stairs, access, true);
         } finally {
             oldBounds.restore(stairs);
         }
     }
 
-    private static boolean appendStandardCuboid(
-        ModelContext context,
-        AppearanceMesh.Builder output,
-        Block block,
-        BlockAccess access,
-        boolean complementUv) {
+    private static boolean appendStandardCuboid(ModelContext context, AppearanceMesh.Builder output, Block block,
+        BlockAccess access, boolean complementUv) {
         Bounds bounds = Bounds.copyOf(block);
         if (!bounds.isValid()) return false;
         int x = Math.toIntExact(context.getLocalX());
@@ -124,12 +132,7 @@ final class VanillaShapedGhostModels {
         int cellY = 0;
         int cellZ = 0;
         for (int side = 0; side < 6; side++) {
-            if (!access.visible(
-                block,
-                x + OFFSET_X[side],
-                y + OFFSET_Y[side],
-                z + OFFSET_Z[side],
-                side)) {
+            if (!access.visible(block, x + OFFSET_X[side], y + OFFSET_Y[side], z + OFFSET_Z[side], side)) {
                 continue;
             }
             IIcon icon = block.getIcon(access, x, y, z, side);
@@ -151,18 +154,8 @@ final class VanillaShapedGhostModels {
         return true;
     }
 
-    private static void appendFace(
-        AppearanceMesh.Builder output,
-        IIcon icon,
-        int side,
-        int cellX,
-        int cellY,
-        int cellZ,
-        Bounds bounds,
-        float red,
-        float green,
-        float blue,
-        boolean complementU) {
+    private static void appendFace(AppearanceMesh.Builder output, IIcon icon, int side, int cellX, int cellY, int cellZ,
+        Bounds bounds, float red, float green, float blue, boolean complementU) {
         double uMinPosition = side < 2 || side < 4 ? bounds.minX : bounds.minZ;
         double uMaxPosition = side < 2 || side < 4 ? bounds.maxX : bounds.maxZ;
         if (complementU) {
@@ -230,16 +223,8 @@ final class VanillaShapedGhostModels {
         }
     }
 
-    private static void vertex(
-        AppearanceMesh.Builder output,
-        double x,
-        double y,
-        double z,
-        float u,
-        float v,
-        float red,
-        float green,
-        float blue) {
+    private static void vertex(AppearanceMesh.Builder output, double x, double y, double z, float u, float v, float red,
+        float green, float blue) {
         output.vertex((float) x, (float) y, (float) z, u, v, red, green, blue, GHOST_ALPHA);
     }
 
@@ -272,11 +257,20 @@ final class VanillaShapedGhostModels {
         }
 
         private boolean isValid() {
-            return finite(minX) && finite(minY) && finite(minZ)
-                && finite(maxX) && finite(maxY) && finite(maxZ)
-                && minX >= 0.0D && minY >= 0.0D && minZ >= 0.0D
-                && maxX <= 1.0D && maxY <= 1.0D && maxZ <= 1.0D
-                && minX < maxX && minY < maxY && minZ < maxZ;
+            return finite(minX) && finite(minY)
+                && finite(minZ)
+                && finite(maxX)
+                && finite(maxY)
+                && finite(maxZ)
+                && minX >= 0.0D
+                && minY >= 0.0D
+                && minZ >= 0.0D
+                && maxX <= 1.0D
+                && maxY <= 1.0D
+                && maxZ <= 1.0D
+                && minX < maxX
+                && minY < maxY
+                && minZ < maxZ;
         }
 
         private void restore(Block block) {
