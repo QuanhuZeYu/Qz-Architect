@@ -381,6 +381,33 @@ public final class BodyReader implements ContentReader {
         return contract;
     }
 
+    /** 分类在正文准入前执行；冷记录只流式读取身份头，命中后由调用方估算并准入实际正文。 */
+    public boolean recordHasContract(RecordRef ref, String expected) throws IOException {
+        long id = ref.id;
+        if (id < 0 || id >= recordCount) throw new IOException("悬空记录引用：" + id);
+        RecordMetadata verified = memoryEstimates.get(id);
+        if (verified != null && verified.partition != null && verified.contract != null) {
+            if (!ref.partition.equals(verified.partition)) throw new IOException("引用目标身份不匹配");
+            return expected.equals(verified.contract);
+        }
+        DataInputStream index = input(recordIndex + id * BodyWriter.RECORD_INDEX_SIZE, BodyWriter.RECORD_INDEX_SIZE);
+        long offset = index.readLong();
+        BodyFrameHeader header = frameHeader(offset, index.readInt());
+        FrameBytes packed = new FrameBytes(offset + BodyFrameHeader.BYTES, header.storedLength);
+        Inflater inflater = header.encoding == 0 ? null : new Inflater();
+        try {
+            java.io.InputStream decoded = inflater == null ? packed
+                : new java.util.zip.InflaterInputStream(packed, inflater, 8192);
+            DataInputStream data = new DataInputStream(new java.io.BufferedInputStream(
+                new RawBytes(decoded, header.rawLength), 8192));
+            if (!ValueCodec.textEquals(data, ref.partition) || data.readLong() != id)
+                throw new IOException("引用目标身份不匹配");
+            return ValueCodec.textEquals(data, expected);
+        } finally {
+            if (inflater != null) inflater.end();
+        }
+    }
+
     private ContentRecord record(long id) throws IOException {
         if (id < 0 || id >= recordCount) throw new IOException("悬空记录引用：" + id);
         ContentRecord found = cache.get(id);

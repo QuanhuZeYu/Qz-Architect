@@ -15,6 +15,7 @@ final class PreviewSection {
 
     static final int STRIDE = 10 * Float.BYTES;
     private final double ox, oy, oz;
+    private final int edge;
     private FloatBuffer vertices;
     private final IntBuffer indices;
     private OrderedFace[] order, scratch;
@@ -39,11 +40,12 @@ final class PreviewSection {
     double distance;
     float opacity;
 
-    PreviewSection(PreviewPart.Key key, List<PreviewBackend.Face> faces, PreviewFaceOcclusion occlusion) {
+    PreviewSection(PreviewPart.Key key, int edge, List<PreviewBackend.Face> faces, PreviewFaceOcclusion occlusion) {
+        this.edge = edge;
         this.occlusion = occlusion;
-        ox = key.x * PreviewPart.EDGE;
-        oy = key.y * PreviewPart.EDGE;
-        oz = key.z * PreviewPart.EDGE;
+        ox = key.x * edge;
+        oy = key.y * edge;
+        oz = key.z * edge;
         vertices = BufferUtils.createFloatBuffer(Math.multiplyExact(faces.size(), 40));
         indices = BufferUtils.createIntBuffer(Math.multiplyExact(faces.size(), 4));
         this.faces = faces;
@@ -121,7 +123,7 @@ final class PreviewSection {
         ly = local(1, dx, dy, dz) + oy;
         lz = local(2, dx, dy, dz) + oz;
         // 分区之间由中心距离排序；分区内部的透明面顺序保存在索引中。
-        double half = PreviewPart.EDGE * .5;
+        double half = edge * .5;
         distance = squared(
             dx - (basis[0] < 0 ? -half : half),
             dy - (basis[1] < 0 ? -half : half),

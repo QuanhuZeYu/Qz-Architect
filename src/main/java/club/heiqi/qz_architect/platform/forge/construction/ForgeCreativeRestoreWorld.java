@@ -14,6 +14,8 @@ import java.util.UUID;
 import net.minecraft.block.Block;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityList;
+import net.minecraft.inventory.IInventory;
+import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.world.EnumSkyBlock;
@@ -119,7 +121,7 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
                 // 工厂在预检阶段确认来源需求；所需资料缺失时在写入前失败，初始 TE 采用完整来源构造。
                 if (block(identity).createTileEntity(world, metadata) != null) throw new IOException(
                     "原始TE资料缺失：" + identity + " metadata=" + metadata + " @ " + x + "," + y + "," + z);
-            } else preflight(identity, metadata, tag);
+            } else preflight(identity, metadata, tag, x, y, z);
             return;
         }
         acquireUnit(x, y, z);
@@ -136,8 +138,7 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
         Block block = block(identity);
         if (stage == 0) {
             // 初始 TE 与格位一同安装，取消时已完成箱体保有库存；全部方块完成后重装最终 TE。
-            TileEntity initial = tag == null ? null : TileEntity.createAndLoadEntity(tag);
-            if (tag != null && initial == null) throw new IOException("原始TE无法构造：" + tag.getString("id"));
+            TileEntity initial = restoredTile(tag, x, y, z);
             queueUpdate(x, y, z, true);
             modified = true;
             chunk.setChunkModified();
@@ -153,8 +154,7 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
                 initial.markDirty();
             }
         } else if (stage == 1) {
-            TileEntity tile = TileEntity.createAndLoadEntity(tag);
-            if (tile == null) throw new IOException("TE类型不可用：" + tag.getString("id"));
+            TileEntity tile = restoredTile(tag, x, y, z);
             queueUpdate(x, y, z, true);
             modified = true;
             chunk.setChunkModified();
@@ -164,6 +164,36 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
             queueUpdate(x, y, z, false);
             world.notifyBlocksOfNeighborChange(x, y, z, block);
         } else throw new IOException("未知创造恢复阶段");
+    }
+
+    /** 两次 TE 安装共用缺省规则；显式空库存也是蓝图事实，现场仅补未声明的库存。 */
+    private TileEntity restoredTile(NBTTagCompound tag, int x, int y, int z) throws IOException {
+        if (tag == null) return null;
+        TileEntity tile = TileEntity.createAndLoadEntity(tag);
+        if (tile == null) throw new CreativeRestoreJob.CapabilityGap("TE类型无法构造：" + tag.getString("id"));
+        if (!(tile instanceof IInventory) || tag.hasKey("Items") || tag.hasKey("Inventory")) return tile;
+        // 类型预检不加载现场；正式应用已持有目标区块，写入前按最新现场重新校验。
+        if (!world.getChunkProvider().chunkExists(x >> 4, z >> 4)) return tile;
+        TileEntity previous = world.getTileEntity(x, y, z);
+        if (!(previous instanceof IInventory)) return tile;
+        IInventory source = (IInventory) previous, target = (IInventory) tile;
+        String context = " blockEntity=" + tag.getString("id") + " @ " + x + "," + y + "," + z;
+        try {
+            int slots = source.getSizeInventory();
+            if (previous.getClass() != tile.getClass() || slots != target.getSizeInventory())
+                throw new CreativeRestoreJob.CapabilityGap("缺省库存与目标TE类别或槽数不兼容" + context);
+            for (int slot = 0; slot < slots; slot++) {
+                ItemStack stack = source.getStackInSlot(slot);
+                target.setInventorySlotContents(slot, stack == null ? null : stack.copy());
+            }
+            // 宿主 setter 可能截断堆叠；只修改未安装的新 TE，完整回读通过后才允许移除现场。
+            for (int slot = 0; slot < slots; slot++)
+                if (!ItemStack.areItemStacksEqual(source.getStackInSlot(slot), target.getStackInSlot(slot)))
+                    throw new CreativeRestoreJob.CapabilityGap("目标TE无法精确保留缺省库存 slot=" + slot + context);
+        } catch (RuntimeException failure) {
+            throw new CreativeRestoreJob.CapabilityGap("缺省库存无法安全保留" + context, failure);
+        }
+        return tile;
     }
 
     private void spawn(NBTTagCompound tag) throws IOException {
@@ -371,7 +401,7 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
         if (failure != null) throw new ConstructionFailure("创造复原区块资源释放失败", failure);
     }
 
-    private void preflight(String identity, int metadata, NBTTagCompound tag) throws IOException {
+    private void preflight(String identity, int metadata, NBTTagCompound tag, int x, int y, int z) throws IOException {
         String id = tag.getString("id");
         boolean entity = identity.equals("entity");
         Class<?> type;
@@ -406,6 +436,7 @@ final class ForgeCreativeRestoreWorld implements CreativeRestoreJob.WorldAccess 
                             .getName())
                     + " actual="
                     + type.getName());
+            restoredTile(tag, x, y, z);
         }
     }
 

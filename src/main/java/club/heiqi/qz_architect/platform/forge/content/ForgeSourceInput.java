@@ -183,7 +183,8 @@ public final class ForgeSourceInput implements ContentSemantics.InputMapper {
             if (!captured && data.getTagList("Items", 10)
                 .tagCount() > 0 && SemanticFields.get(state, "ordinary_inventory") == null)
                 state = gap(state, "旧库存数字物品身份缺少捕获时命名映射");
-            else if (captured) {
+            // 旧空列表无需数字身份映射，仍是明确空库存；缺省才保留目标现场。
+            else if (captured || ((net.minecraft.nbt.NBTTagList) data.getTag("Items")).tagCount() == 0) {
                 int slots = ordinarySlots(contract);
                 if (slots >= 0) {
                     SemanticValue inventory = InventoryCapture.ordinary(data, "Items", "Slot", slots);
@@ -211,9 +212,11 @@ public final class ForgeSourceInput implements ContentSemantics.InputMapper {
         if (contract.equals("gregtech:basic_machine") && data != null
             && !captured
             && data.hasKey("Inventory", 9)
-            && data.getTagList("Inventory", 10)
-                .tagCount() > 0)
-            state = gap(state, "旧GT库存物品数字身份缺少捕获时命名映射");
+            && SemanticFields.get(state, "inventory") == null) {
+            // 历史清空意图在缺少正式槽数时反馈缺口，保留来源资料与目标现场。
+            state = gap(state, data.getTagList("Inventory", 10).tagCount() == 0
+                ? "旧GT空库存缺少正式槽位定义" : "旧GT库存物品数字身份缺少捕获时命名映射");
+        }
         if (contract.equals("minecraft:piston_extension") && data != null) {
             if (captured && data.hasKey("blockId", 3)) {
                 Block moved = Block.getBlockById(data.getInteger("blockId"));

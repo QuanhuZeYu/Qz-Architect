@@ -6,6 +6,7 @@ import java.util.Collections;
 import java.util.List;
 
 import club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation;
+import club.heiqi.qz_architect.core.construction.ConstructionData.Interpreter;
 import club.heiqi.qz_architect.core.construction.ConstructionData.Material;
 import club.heiqi.qz_architect.core.construction.ConstructionData.Target;
 import club.heiqi.qz_architect.core.construction.ConstructionTargets;
@@ -37,9 +38,15 @@ public final class ForgeBlockMaterialDemand {
             }
 
             @Override
+            public Interpreter interpreter() {
+                return fixed;
+            }
+
+            @Override
             public boolean positionDependent(ContentRecord record) throws IOException {
+                if (fixed.requiresSource(record)) return true;
                 Interpretation content = fixed.interpret(record, SOURCE);
-                return fixed.requiresSource(record) || content != null && content.hasCompanion;
+                return content != null && content.hasCompanion;
             }
 
             @Override

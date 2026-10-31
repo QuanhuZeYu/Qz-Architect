@@ -40,6 +40,22 @@ public final class ValueCodec {
         }
     }
 
+    /** 来源分类只比较声明的 UTF-8 文本，输入正文始终由固定小缓冲消费。 */
+    static boolean textEquals(DataInput in, String expected) throws IOException {
+        int length = length(in.readInt());
+        byte[] wanted = expected.getBytes(StandardCharsets.UTF_8);
+        if (length != wanted.length) return false;
+        byte[] buffer = new byte[Math.min(8192, length)];
+        for (int offset = 0; offset < length;) {
+            int count = Math.min(buffer.length, length - offset);
+            in.readFully(buffer, 0, count);
+            for (int i = 0; i < count; i++)
+                if (buffer[i] != wanted[offset + i]) return false;
+            offset += count;
+        }
+        return true;
+    }
+
     private static int length(int value) throws IOException {
         if (value < 0 || value > MAX_BYTES) throw new IOException("非法值长度：" + value);
         return value;

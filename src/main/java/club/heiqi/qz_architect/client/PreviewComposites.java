@@ -23,6 +23,7 @@ final class PreviewComposites implements AutoCloseable {
     static final long MAX_BYTES = 64L * 1024 * 1024;
     private final SharedContentAccess.Lease lease;
     private final PreviewPart.Key part;
+    private final int edge;
     private final ContentSemantics semantics;
     private final BooleanSupplier active;
     private final Map<PreviewPart.Key, ContentRecord> cells = new LinkedHashMap<>();
@@ -35,10 +36,11 @@ final class PreviewComposites implements AutoCloseable {
     private int index;
     private long selectedBytes, rawBytes, minX, minY, minZ, maxX, maxY, maxZ, nextX, nextY, nextZ;
 
-    PreviewComposites(SharedContentAccess.Lease lease, PreviewPart.Key part, ContentSemantics semantics,
+    PreviewComposites(SharedContentAccess.Lease lease, PreviewPart.Key part, int edge, ContentSemantics semantics,
         BooleanSupplier active) {
         this.lease = lease;
         this.part = part;
+        this.edge = edge;
         this.semantics = semantics;
         this.active = active;
     }
@@ -47,10 +49,10 @@ final class PreviewComposites implements AutoCloseable {
         check();
         return lease.read(reader -> {
             if (!initialized) {
-                long x = part.x * PreviewPart.EDGE, y = part.y * PreviewPart.EDGE, z = part.z * PreviewPart.EDGE;
-                long ex = x + Math.min(PreviewPart.EDGE, reader.sizeX() - x) - 1;
-                long ey = y + Math.min(PreviewPart.EDGE, reader.sizeY() - y) - 1;
-                long ez = z + Math.min(PreviewPart.EDGE, reader.sizeZ() - z) - 1;
+                long x = part.x * edge, y = part.y * edge, z = part.z * edge;
+                long ex = x + Math.min(edge, reader.sizeX() - x) - 1;
+                long ey = y + Math.min(edge, reader.sizeY() - y) - 1;
+                long ez = z + Math.min(edge, reader.sizeZ() - z) - 1;
                 minX = Math.max(0, x - 2);
                 minY = Math.max(0, y - 2);
                 minZ = Math.max(0, z - 2);

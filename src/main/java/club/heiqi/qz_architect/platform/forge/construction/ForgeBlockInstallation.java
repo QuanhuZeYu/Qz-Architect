@@ -13,6 +13,7 @@ import net.minecraftforge.common.util.ForgeDirection;
 import club.heiqi.qz_architect.content.vanilla.VanillaBlockState;
 import club.heiqi.qz_architect.core.construction.ConstructionData;
 import club.heiqi.qz_architect.core.content.SemanticValue;
+import club.heiqi.qz_architect.platform.forge.content.ForgeDoorConfiguration;
 
 /** 只把共同解释声明的有限安装字段写入新实体；完整来源、库存和密码不属于生存安装。 */
 final class ForgeBlockInstallation {
@@ -120,21 +121,7 @@ final class ForgeBlockInstallation {
             } catch (NoSuchMethodException | IllegalAccessException | InvocationTargetException error) {
                 throw new IOException("模组门默认描述符不能初始化", error);
             }
-            SemanticValue centered = state.propertyValues()
-                .get("door_centered");
-            if (centered != null) fresh.setBoolean("centered", centered.bits() != 0);
-            String movement = text(state, "door_movement");
-            if (movement != null) fresh.setString("movement", movement);
-            if (state.propertyValues().containsKey("door_opening_time"))
-                fresh.setInteger("openingTime", number(state, "door_opening_time", 6));
-            String sound = text(state, "door_sound");
-            if (sound != null) fresh.setString("sound", sound);
-            SemanticValue redstone = state.propertyValues().get("door_redstone"),
-                doubleDoor = state.propertyValues().get("door_double_door");
-            if (redstone != null) fresh.setBoolean("redstone", redstone.bits() != 0);
-            if (doubleDoor != null) fresh.setBoolean("doubleDoor", doubleDoor.bits() != 0);
-            if (state.propertyValues().containsKey("door_auto_close_time"))
-                fresh.setInteger("autoCloseTime", number(state, "door_auto_close_time", 0));
+            ForgeDoorConfiguration.write(fresh, state);
             // 普通开合归稳定终态；动画时钟和来源供电信号由目标世界继续维护。
             fresh.setInteger("state", (metadata & 4) != 0 ? 2 : 0);
             changed = true;

@@ -99,6 +99,7 @@ final class PreviewOrientation {
         }
         target = new PreviewPart(
             source.key,
+            source.edge,
             new ArrayList<>(),
             neighbors,
             entities,

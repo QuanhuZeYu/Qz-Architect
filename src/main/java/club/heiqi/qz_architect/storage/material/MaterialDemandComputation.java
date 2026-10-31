@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
 
+import club.heiqi.qz_architect.core.construction.ConstructionData;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.RecordRef;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
@@ -15,14 +16,17 @@ import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.qz_architect.core.material.MaterialDemandResolver;
 import club.heiqi.qz_architect.core.material.MaterialDemandResolver.Resolution;
 import club.heiqi.qz_architect.core.material.MaterialDemandResolver.Unit;
+import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.storage.binary.BodyWriter;
+import club.heiqi.qz_architect.storage.construction.ConstructionPreparation;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
 
 /** 实际格位、核心组成叶、附加项和外部归并各保留续进位置；每个实际格位只承担一次材料需求。 */
 final class MaterialDemandComputation implements AutoCloseable {
 
     private static final long MAX_GROUP_BYTES = 64L * 1024 * 1024;
+    private static final SpatialTransform SOURCE = SpatialTransform.identity(1, 1, 1);
     private final BodyReader body;
     private final Path directory;
     private MaterialDemandMarks marks;
@@ -32,6 +36,9 @@ final class MaterialDemandComputation implements AutoCloseable {
     private final MaterialDemandResolver.Snapshot resolver;
     private final MaterialDemandResolver.Selection selection;
     private MaterialDemandResolver.Unit selecting;
+    private final ConstructionPreparation preparation = new ConstructionPreparation(false);
+    private ConstructionData.Target preparing;
+    private ConstructionData.Interpreter preparingInterpreter;
     private Resolution selectingFull;
     private long selectingX, selectingY, selectingZ;
     private final MaterialDemandRows rows;
@@ -134,6 +141,10 @@ final class MaterialDemandComputation implements AutoCloseable {
                     accept(selected);
                     continue;
                 }
+                if (preparing != null) {
+                    if (!work.take() || !advancePreparation(work.deadline())) break;
+                    continue;
+                }
                 if (leaves != null) {
                     if (!work.take()) break;
                     boolean done = leaves.advance(work.deadline(), 1, MAX_GROUP_BYTES, member -> {
@@ -232,6 +243,7 @@ final class MaterialDemandComputation implements AutoCloseable {
     }
 
     private void closeBody() throws IOException {
+        clearPreparation();
         IOException failure = null;
         if (leaves != null) {
             leaves.close();
@@ -308,7 +320,13 @@ final class MaterialDemandComputation implements AutoCloseable {
         Resolution resolution = entries.get(record.ref);
         if (resolution == null) {
             if (resolver.positionDependent(record)) {
-                acceptAt(x, y, z, record, resolver.resolveAt(body, x, y, z, new Unit(record, Collections.emptyList())));
+                ConstructionData.Interpreter interpreter = resolver.interpreter(record);
+                if (interpreter == null)
+                    acceptAt(x, y, z, record, resolver.resolveAt(body, x, y, z, new Unit(record, Collections.emptyList())));
+                else {
+                    preparing = new ConstructionData.Target(x, y, z, record.ref);
+                    preparingInterpreter = interpreter;
+                }
                 return;
             }
             resolution = resolver.resolve(new Unit(record, Collections.emptyList()));
@@ -324,6 +342,29 @@ final class MaterialDemandComputation implements AutoCloseable {
             }
         }
         acceptAt(x, y, z, record, resolution);
+    }
+
+    /** 与施工复用来源准入和软期限；总需不形成邻域安装组，超出既有工作集的单元保留未解算。 */
+    private boolean advancePreparation(long deadline) throws IOException {
+        ConstructionData.Prepared next = preparation.prepare(body, preparing, MAX_GROUP_BYTES,
+            ConstructionPreparation.TARGET_BYTES, preparingInterpreter, SOURCE, deadline);
+        if (next.minimum > MAX_GROUP_BYTES) {
+            clearPreparation();
+            accept(Resolution.unresolved());
+            return true;
+        }
+        if (next.targets.isEmpty()) return false;
+        ConstructionData.Target target = next.targets.get(0);
+        clearPreparation();
+        accept(resolver.resolveAt(body, target.x, target.y, target.z,
+            new Unit(target.content, Collections.emptyList(), target)));
+        return true;
+    }
+
+    private void clearPreparation() {
+        preparation.clear();
+        preparing = null;
+        preparingInterpreter = null;
     }
 
     private void acceptAt(long x, long y, long z, ContentRecord record, Resolution full) {

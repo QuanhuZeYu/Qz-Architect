@@ -19,6 +19,7 @@ final class PlacementAssist {
     private final Executor worker;
     private Intent pending, inFlight;
     private int cooldown;
+    private int acceptedKeyboard = Integer.MIN_VALUE;
 
     PlacementAssist(ClientRuntime runtime, Executor worker) {
         this.runtime = runtime;
@@ -27,16 +28,37 @@ final class PlacementAssist {
 
     void mouseInput() {
         int button = org.lwjgl.input.Mouse.getEventButton();
-        if (button < 0 || !org.lwjgl.input.Mouse.getEventButtonState()) return;
-        Minecraft mc = Minecraft.getMinecraft();
-        int code = button - 100;
-        net.minecraft.client.settings.KeyBinding use = mc.gameSettings.keyBindUseItem;
-        if (use.getKeyCode() != code || !use.getIsKeyPressed()) return;
-        if (press()) {
-            // 只消费本次已接纳的按下计数，并释放按住态，普通右键不会再执行或持续重播。
-            use.isPressed();
-            net.minecraft.client.settings.KeyBinding.setKeyBindState(code, false);
+        if (button >= 0 && org.lwjgl.input.Mouse.getEventButtonState()) acceptInput(button - 100);
+    }
+
+    void keyInput() {
+        int code = org.lwjgl.input.Keyboard.getEventKey();
+        if (!org.lwjgl.input.Keyboard.getEventKeyState()) {
+            if (acceptedKeyboard == code) acceptedKeyboard = Integer.MIN_VALUE;
+            return;
         }
+        if (code != Minecraft.getMinecraft().gameSettings.keyBindUseItem.getKeyCode()) return;
+        if (org.lwjgl.input.Keyboard.isRepeatEvent()) {
+            // 已接纳的物理按压只启动一次；系统连发仍消费原版计数，直到释放。
+            if (acceptedKeyboard == code) consumeInput(code);
+            return;
+        }
+        acceptedKeyboard = acceptInput(code) ? code : Integer.MIN_VALUE;
+    }
+
+    private boolean acceptInput(int code) {
+        net.minecraft.client.settings.KeyBinding use = Minecraft.getMinecraft().gameSettings.keyBindUseItem;
+        if (use.getKeyCode() != code || !use.getIsKeyPressed() || !press()) return false;
+        consumeInput(code);
+        return true;
+    }
+
+    private void consumeInput(int code) {
+        net.minecraft.client.settings.KeyBinding use = Minecraft.getMinecraft().gameSettings.keyBindUseItem;
+        if (use.getKeyCode() != code) return;
+        // 只消费本次已接纳的按下计数，并释放按住态，普通使用不会再执行或持续重播。
+        use.isPressed();
+        net.minecraft.client.settings.KeyBinding.setKeyBindState(code, false);
     }
 
     private boolean press() {

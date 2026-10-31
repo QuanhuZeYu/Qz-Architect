@@ -22,7 +22,10 @@ final class ConstructionNeighborhood {
     private final SpatialTransform transform;
     private final long targetBytes;
     private final List<ConstructionData.Target> neighbors = new ArrayList<>();
-    private long held, minimum;
+    private long held, minimum, pendingBase;
+    private ContentRecord pendingRecord;
+    private ConstructionData.Target pendingPosition;
+    private ConstructionSource source;
     private int index;
 
     ConstructionNeighborhood(BodyReader reader, ConstructionData.Target origin, ConstructionData.Neighborhood rule,
@@ -38,7 +41,7 @@ final class ConstructionNeighborhood {
     }
 
     boolean advance(long deadline, long available) throws IOException {
-        ConstructionPreparation.admit(held, available);
+        ConstructionPreparation.admit(retainedBytes(), available);
         while (index < rule.size() && System.nanoTime() < deadline) {
             long x = Math.addExact(origin.x, rule.offset(index, 0)),
                 y = Math.addExact(origin.y, rule.offset(index, 1)),
@@ -47,32 +50,40 @@ final class ConstructionNeighborhood {
                 index++;
                 continue;
             }
-            RecordRef ref = reader.cellReference(x, y, z);
-            if (ContentRecord.COMPOSITE.equals(ref.partition)) {
-                index++;
-                continue;
+            if (source == null) {
+                RecordRef ref = reader.cellReference(x, y, z);
+                if (ContentRecord.COMPOSITE.equals(ref.partition)) {
+                    index++;
+                    continue;
+                }
+                pendingBase = Math.addExact(held, Math.addExact(reader.recordMemoryBytes(ref), targetBytes));
+                ConstructionPreparation.admit(pendingBase, available);
+                pendingRecord = reader.record(ref);
+                pendingPosition = new ConstructionData.Target(x, y, z, ref);
+                source = new ConstructionSource(reader, pendingPosition, pendingRecord, interpreter);
             }
-            long base = Math.addExact(held, Math.addExact(reader.recordMemoryBytes(ref), targetBytes));
-            ConstructionPreparation.admit(base, available);
-            ContentRecord record = reader.record(ref);
-            ConstructionData.Target position = new ConstructionData.Target(x, y, z, ref);
-            ConstructionPreparation.Allowance allowance = ConstructionPreparation.allowance(reader, position, record,
-                interpreter, base, available);
-            long reserved = Math.addExact(base, allowance.bytes());
-            ConstructionData.Interpretation interpretation = ConstructionTargets.interpret(reader, x, y, z, record,
-                interpreter, transform);
-            if (interpretation.memoryBytes() > allowance.interpretation)
+            if (!source.advance(deadline, pendingBase, available)) {
+                minimum = retainedBytes();
+                return false;
+            }
+            ConstructionData.Interpretation interpretation = ConstructionTargets.interpret(pendingRecord,
+                source.content(), interpreter, transform);
+            if (interpretation.memoryBytes() > source.interpretationBytes())
                 throw new IllegalStateException("邻域内容解释超过声明的内存上界");
-            neighbors.add(new ConstructionData.Target(x, y, z, ref, record, Collections.emptyList(), 0, interpretation));
-            held = reserved;
+            neighbors.add(new ConstructionData.Target(x, y, z, pendingPosition.ref, pendingRecord,
+                Collections.emptyList(), 0, interpretation));
+            held = Math.addExact(pendingBase, source.retainedBytes());
             minimum = held;
+            source = null;
+            pendingRecord = null;
+            pendingPosition = null;
             index++;
         }
         return index == rule.size();
     }
 
     long retainedBytes() {
-        return held;
+        return source == null ? held : Math.addExact(pendingBase, source.retainedBytes());
     }
 
     long minimumBytes() {

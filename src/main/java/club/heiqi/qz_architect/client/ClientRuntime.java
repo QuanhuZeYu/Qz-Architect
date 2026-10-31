@@ -225,6 +225,12 @@ public final class ClientRuntime {
         uiDomain.execute(placementAssist::mouseInput);
     }
 
+    @SubscribeEvent(priority = cpw.mods.fml.common.eventhandler.EventPriority.LOWEST)
+    public void assistKey(cpw.mods.fml.common.gameevent.InputEvent.KeyInputEvent event) {
+        // 与鼠标共用已被原版 KeyBinding 接纳的 use 意图和单次放置生命周期。
+        uiDomain.execute(placementAssist::keyInput);
+    }
+
     @SubscribeEvent
     public void moveScreen(net.minecraftforge.client.event.GuiOpenEvent event) {
         if (event.gui != null) uiDomain.execute(() -> {
@@ -636,7 +642,7 @@ public final class ClientRuntime {
                 eye.rotationPitch,
                 Math.min(distance, mc.gameSettings.renderDistanceChunks * 16.0),
                 slots,
-                RESIDENT_FACES / active,
+                RESIDENT_FACES / Math.min(active, RESIDENT_SECTIONS),
                 deadline);
             if (slots > 0) visiblePreviews.add(s);
             else if (s.lease != null) {

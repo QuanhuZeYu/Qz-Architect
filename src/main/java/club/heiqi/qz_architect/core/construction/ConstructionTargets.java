@@ -163,24 +163,30 @@ public final class ConstructionTargets {
 
         public ConstructionData.Target result(ConstructionData.Target position,
             ConstructionData.Interpreter interpreter, SpatialTransform transform) throws IOException {
+            return result(position, interpreter, transform, null);
+        }
+
+        /** 预算准备方可交付按 members 顺序解析的来源；核心只消费正式内容，不再查询附件。 */
+        public ConstructionData.Target result(ConstructionData.Target position,
+            ConstructionData.Interpreter interpreter, SpatialTransform transform, List<ContentRecord> sources)
+            throws IOException {
             if (!complete) throw new IllegalStateException("组成组选择尚未完成");
+            if (sources != null && sources.size() != members().size())
+                throw new IllegalArgumentException("组成来源数量与实际成员不符");
             List<ConstructionData.Target> explained = new ArrayList<>();
             ConstructionData.Target selected = null;
-            if (!limited) for (ConstructionData.Target member : members) {
-                ConstructionData.Target target = target(
-                    reader,
-                    member.x,
-                    member.y,
-                    member.z,
-                    member.content,
-                    interpreter,
-                    transform,
-                    Collections.emptyList());
+            if (!limited) for (int i = 0; i < members.size(); i++) {
+                ConstructionData.Target member = members.get(i);
+                ConstructionData.Target target = sources == null
+                    ? target(reader, member.x, member.y, member.z, member.content, interpreter, transform,
+                        Collections.emptyList())
+                    : target(member.x, member.y, member.z, member.content, sources.get(i), interpreter, transform);
                 explained.add(target);
                 if (member == current) selected = target;
             }
-            if (selected == null)
-                selected = target(reader, x, y, z, current.content, interpreter, transform, Collections.emptyList());
+            if (selected == null) selected = sources == null
+                ? target(reader, x, y, z, current.content, interpreter, transform, Collections.emptyList())
+                : target(x, y, z, current.content, sources.get(0), interpreter, transform);
             ConstructionData.Interpretation content = selected.interpretation;
             if (limited && content != null) content = new ConstructionData.Interpretation(
                 content.identity,
@@ -243,35 +249,29 @@ public final class ConstructionTargets {
         ConstructionData.Interpretation content = interpretedRoot;
         if (content == null && interpreter != null)
             content = interpret(reader, position.x, position.y, position.z, record, interpreter, transform);
-        ConstructionData.Target current = new ConstructionData.Target(
-            position.x,
-            position.y,
-            position.z,
-            record.ref,
-            record,
-            Collections.emptyList(),
-            0,
-            content);
-        if (content == null || !content.hasCompanion) return current;
+        if (content == null || !content.hasCompanion) return resolve(position, record, content, null);
         long x = Math.addExact(position.x, content.companionX), y = Math.addExact(position.y, content.companionY),
             z = Math.addExact(position.z, content.companionZ);
         if (x < 0 || y < 0 || z < 0 || x >= reader.sizeX() || y >= reader.sizeY() || z >= reader.sizeZ())
-            return current;
+            return resolve(position, record, content, null);
         final ContentRecord[] adjacent = { null };
         reader.readCells(x, y, z, x, y, z, (cx, cy, cz, value) -> adjacent[0] = value);
-        if (adjacent[0] == null || ContentRecord.COMPOSITE.equals(adjacent[0].ref.partition)) return current;
+        if (adjacent[0] == null || ContentRecord.COMPOSITE.equals(adjacent[0].ref.partition))
+            return resolve(position, record, content, null);
+        return resolve(position, record, content,
+            target(reader, x, y, z, adjacent[0], interpreter, transform, Collections.emptyList()));
+    }
+
+    /** 记录、来源与解释已由准备方准入；这里只组装实际捕获成员。 */
+    public static ConstructionData.Target resolve(ConstructionData.Target position, ContentRecord record,
+        ConstructionData.Interpretation content, ConstructionData.Target companion) {
+        ConstructionData.Target current = new ConstructionData.Target(position.x, position.y, position.z,
+            record.ref, record, Collections.emptyList(), 0, content);
+        if (companion == null) return current;
         List<ConstructionData.Target> members = new ArrayList<>();
         members.add(current);
-        members.add(target(reader, x, y, z, adjacent[0], interpreter, transform, Collections.emptyList()));
-        return new ConstructionData.Target(
-            position.x,
-            position.y,
-            position.z,
-            position.ref,
-            record,
-            members,
-            0,
-            content);
+        members.add(companion);
+        return new ConstructionData.Target(position.x, position.y, position.z, position.ref, record, members, 0, content);
     }
 
     private static ConstructionData.Target target(ContentReader reader, long x, long y, long z, ContentRecord record,
@@ -286,6 +286,19 @@ public final class ConstructionTargets {
             members,
             0,
             interpreter == null ? null : interpret(reader, x, y, z, record, interpreter, transform));
+    }
+
+    private static ConstructionData.Target target(long x, long y, long z, ContentRecord record, ContentRecord source,
+        ConstructionData.Interpreter interpreter, SpatialTransform transform) throws IOException {
+        return new ConstructionData.Target(x, y, z, record.ref, record, Collections.emptyList(), 0,
+            interpreter == null ? null : interpret(record, source, interpreter, transform));
+    }
+
+    /** 已解析来源沿原解释器消费；没有来源依赖时保持独立正式语义入口。 */
+    public static ConstructionData.Interpretation interpret(ContentRecord record, ContentRecord source,
+        ConstructionData.Interpreter interpreter, SpatialTransform transform) throws IOException {
+        return interpreter.sourceContract(record) == null ? interpreter.interpret(record, transform)
+            : interpreter.interpret(record, source, transform);
     }
 
     /** 只有内容声明需要来源时才查询附件；平台包装与白名单仍由解释提供者裁决。 */

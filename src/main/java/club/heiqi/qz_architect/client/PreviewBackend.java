@@ -61,6 +61,9 @@ public final class PreviewBackend {
         private java.util.Iterator<Map.Entry<PreviewPart.Key, club.heiqi.qz_architect.core.content.ContentRecord>> halo;
         private final Map<String, Problem> reasons = new LinkedHashMap<>();
         private int cursor, entityCursor, pruneCursor, retainedFaces;
+        private int countCells, countEntities, remainingCells, visibleEntities, entityCapacity, emittedEntities;
+        private int cellLimit, pendingPlaceholderFaces;
+        private boolean budgeted, limited;
         private final int faceLimit;
         private boolean pruned;
         private PreviewSection section;
@@ -76,6 +79,7 @@ public final class PreviewBackend {
 
         public boolean advance(long deadlineNanos) {
             if (ready) return true;
+            if (!prepareBudget(deadlineNanos)) return false;
             while (cursor < part.cells.size()) {
                 if (System.nanoTime() >= deadlineNanos) return false;
                 cell(part.cells.get(cursor++));
@@ -85,7 +89,10 @@ public final class PreviewBackend {
                 PreviewPart.EntityMark source = part.entities.get(entityCursor);
                 PreviewPart.EntityMark target = orientation.target.entities.get(entityCursor++);
                 // 实体按共同 point 变换后的连续锚点世界层归属，不套用方块 cell 的负轴偏移。
-                if (session.visibleEntity(source.x, source.y, source.z)) entity(target);
+                if (session.visibleEntity(source.x, source.y, source.z) && emittedEntities < entityCapacity) {
+                    entity(target);
+                    emittedEntities++;
+                }
             }
             // 邻域也经过实际外观解释；未知内容成为占位后，跨分区边界同样提供遮挡。
             if (halo == null) halo = part.neighbors.entrySet()
@@ -95,7 +102,7 @@ public final class PreviewBackend {
                 Map.Entry<PreviewPart.Key, club.heiqi.qz_architect.core.content.ContentRecord> entry = halo.next();
                 PreviewPart.Key key = entry.getKey();
                 if (session.visibleCell(key.x, key.y, key.z) && !opaque.containsKey(key) && adjacent(key))
-                    model(new PreviewPart.Cell(key.x, key.y, key.z, entry.getValue()));
+                    model(new PreviewPart.Cell(key.x, key.y, key.z, entry.getValue()), Integer.MAX_VALUE);
             }
             if (placeholders != null) {
                 if (!placeholders.advance(faces, occlusion, deadlineNanos)) return false;
@@ -116,7 +123,7 @@ public final class PreviewBackend {
             }
             if (section == null) {
                 if (System.nanoTime() >= deadlineNanos) return false;
-                section = new PreviewSection(part.key, faces, occlusion);
+                section = new PreviewSection(part.key, part.edge, faces, occlusion);
             }
             ready = section.build(deadlineNanos);
             return ready;
@@ -127,14 +134,42 @@ public final class PreviewBackend {
             if (part.entityReason != null) reasons.put(
                 Problem.key("entity-limit", "entity", part.entityReason),
                 new Problem("entity-limit", "entity", part.entityReason, "part=" + part.key));
-            return new Mesh(faces, reasons, section, cells);
+            return new Mesh(faces, reasons, section, cells, limited || part.entityReason != null);
+        }
+
+        /** 先按实际可见主体保留六面占位，再将剩余额度用于实际实体，整分区始终可接纳。 */
+        private boolean prepareBudget(long deadline) {
+            if (budgeted) return true;
+            while (countCells < part.cells.size()) {
+                if (System.nanoTime() >= deadline) return false;
+                PreviewPart.Cell cell = part.cells.get(countCells++);
+                if (session.visibleCell(cell.x, cell.y, cell.z)) remainingCells++;
+            }
+            while (countEntities < part.entities.size()) {
+                if (System.nanoTime() >= deadline) return false;
+                PreviewPart.EntityMark entity = part.entities.get(countEntities++);
+                if (session.visibleEntity(entity.x, entity.y, entity.z)) visibleEntities++;
+            }
+            int minimum = Math.multiplyExact(remainingCells, PreviewPart.CELL_FACES);
+            if (minimum > faceLimit) throw new IllegalStateException("渲染请求超过最小主体额度 part=" + part.key);
+            entityCapacity = Math.min(visibleEntities, (faceLimit - minimum) / PreviewPart.ENTITY_FACES);
+            cellLimit = faceLimit - entityCapacity * PreviewPart.ENTITY_FACES;
+            if (entityCapacity < visibleEntities) {
+                limited = true;
+                String reason = "当前图形工作集仅容纳部分实体标记，主体继续可用";
+                reasons.put(Problem.key("entity-limit", "entity", reason),
+                    new Problem("entity-limit", "entity", reason, "part=" + part.key + " visible=" + visibleEntities
+                        + " admitted=" + entityCapacity));
+            }
+            budgeted = true;
+            return true;
         }
 
         /** 遮挡解释限于与分区共面的第一层邻格；更外层资料供模型查询。 */
         private boolean adjacent(PreviewPart.Key key) {
-            long x = key.x - part.key.x * PreviewPart.EDGE, y = key.y - part.key.y * PreviewPart.EDGE,
-                z = key.z - part.key.z * PreviewPart.EDGE;
-            int edge = PreviewPart.EDGE;
+            int edge = part.edge;
+            long x = key.x - part.key.x * edge, y = key.y - part.key.y * edge,
+                z = key.z - part.key.z * edge;
             if (x < -1 || x > edge || y < -1 || y > edge || z < -1 || z > edge) return false;
             return (x < 0 || x >= edge ? 1 : 0) + (y < 0 || y >= edge ? 1 : 0) + (z < 0 || z >= edge ? 1 : 0) == 1;
         }
@@ -147,14 +182,14 @@ public final class PreviewBackend {
                 Problem.key(key, "entity", reason),
                 new Problem(key, "entity", reason, "entity=" + entity.id));
             // 实体以带缺能力原因的小盒和方向条呈现。
-            for (int side = 0; side < 12; side++) {
+            for (int side = 0; side < PreviewPart.ENTITY_FACES; side++) {
                 double[] vertices = club.heiqi.qz_architect.client.appearance.EntityAppearance.face(entity, side);
                 orientation.sourceEntityVertex(vertices);
                 faces.add(new Face(vertices, null, true, null, entity.id));
             }
         }
 
-        private club.heiqi.qz_architect.client.appearance.AppearanceMesh model(PreviewPart.Cell cell) {
+        private club.heiqi.qz_architect.client.appearance.AppearanceMesh model(PreviewPart.Cell cell, int maximum) {
             PreviewPart.Key key = new PreviewPart.Key(cell.x, cell.y, cell.z);
             PreviewPart.Cell target = orientation.cell(cell);
             String problem = orientation.target.appearanceProblems
@@ -162,11 +197,15 @@ public final class PreviewBackend {
             String stage = part.appearanceProblems.containsKey(key) ? "source"
                 : problem == null ? "model" : "transform";
             club.heiqi.qz_architect.client.appearance.AppearanceMesh model = null;
-            if (problem == null && faces.size() >= faceLimit) problem = "当前图形工作集容量不足，局部以占位显示";
+            if (problem == null && faces.size() >= maximum) {
+                limited = true;
+                problem = "当前图形工作集容量不足，局部以占位显示";
+            }
             if (problem == null) try {
                 // 分层时先保留模型内部面，再按可见主体及 halo 统一裁剪剖面。
                 model = appearance.compile(orientation.target, target, terrain && (session.view == null || !session.view.layered));
-                if (model != null && model.getQuadCount() > faceLimit - faces.size()) {
+                if (model != null && model.getQuadCount() > maximum - faces.size()) {
+                    limited = true;
                     model = null;
                     problem = "单格外观超过当前图形工作集容量，保留语义并显示占位";
                 }
@@ -206,12 +245,15 @@ public final class PreviewBackend {
         private void cell(PreviewPart.Cell cell) {
             if (!session.visibleCell(cell.x, cell.y, cell.z)) return;
             PreviewPart.Key key = new PreviewPart.Key(cell.x, cell.y, cell.z);
-            club.heiqi.qz_architect.client.appearance.AppearanceMesh model = model(cell);
+            remainingCells--;
+            int maximum = cellLimit - remainingCells * PreviewPart.CELL_FACES - pendingPlaceholderFaces;
+            club.heiqi.qz_architect.client.appearance.AppearanceMesh model = model(cell, maximum);
             if (model == null) {
                 cells.add(key);
                 if (terrain) {
-                    if (placeholders == null) placeholders = new PreviewPlaceholderMesh(part.key, VERTICES);
+                    if (placeholders == null) placeholders = new PreviewPlaceholderMesh(part.key, part.edge, VERTICES);
                     placeholders.add(key);
+                    pendingPlaceholderFaces += PreviewPart.CELL_FACES;
                     return;
                 }
                 // BLOCKS 保留逐格六面，完成过滤后才能正确显露相邻格的洞壁。
@@ -283,14 +325,14 @@ public final class PreviewBackend {
         frustum.ready = false;
     }
 
-    boolean partVisible(club.heiqi.qz_architect.core.space.SpatialTransform transform, PreviewPart.Key key, long sx,
+    boolean partVisible(club.heiqi.qz_architect.core.space.SpatialTransform transform, PreviewPart.Key key, int edge, long sx,
         long sy, long sz, double margin) {
         if (!frustum.ready) return true;
-        double[] a = transform.point(key.x * PreviewPart.EDGE, key.y * PreviewPart.EDGE, key.z * PreviewPart.EDGE);
+        double[] a = transform.point(key.x * edge, key.y * edge, key.z * edge);
         double[] b = transform.point(
-            Math.min(sx, (key.x + 1) * PreviewPart.EDGE),
-            Math.min(sy, (key.y + 1) * PreviewPart.EDGE),
-            Math.min(sz, (key.z + 1) * PreviewPart.EDGE));
+            Math.min(sx, (key.x + 1) * edge),
+            Math.min(sy, (key.y + 1) * edge),
+            Math.min(sz, (key.z + 1) * edge));
         return frustum.intersects(
             Math.min(a[0], b[0]) - cameraX - margin,
             Math.min(a[1], b[1]) - cameraY - margin,
@@ -535,9 +577,11 @@ public final class PreviewBackend {
         final Map<String, Problem> reasons;
         final java.util.Set<PreviewPart.Key> cells;
         final PreviewSection section;
+        final boolean limited;
 
         Mesh(List<Face> faces, Map<String, Problem> reasons, PreviewSection section,
-            java.util.Set<PreviewPart.Key> cells) {
+            java.util.Set<PreviewPart.Key> cells, boolean limited) {
+            this.limited = limited;
             this.faces = faces;
             this.reasons = Collections.unmodifiableMap(reasons);
             this.section = section;

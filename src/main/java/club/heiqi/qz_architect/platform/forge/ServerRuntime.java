@@ -1051,7 +1051,9 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
                 try {
                     requireReady();
                     InstanceFacts current = instance(id);
-                    authorize(current);
+                    EntityPlayerMP player = authorize(current);
+                    if (player.capabilities.isCreativeMode)
+                        throw new IllegalArgumentException("玩家模式已切换为创造，请重新补充材料");
                     if (current.revision != fixed.revision || !current.content.equals(fixed.content)
                         || !current.contentAvailable()) throw new IllegalArgumentException("实例已变化，请刷新后补充材料");
                     if (selection.invalid() || outcome.value.unverified != 0 || outcome.value.unloaded != 0)
@@ -1060,7 +1062,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
                         Outcome.ok(
                             materialSupply.replenish(
                                 current,
-                                owner(),
+                                player,
                                 revision,
                                 changing || constructionBusy(id),
                                 outcome.value,

@@ -384,12 +384,7 @@ public final class ForgeBlockContent {
         }
         if (value.identity.equals("minecraft:noteblock"))
             tag.setByte("note", (byte) SemanticFields.integer(state, "note", 0));
-        if (SemanticFields.get(state, "door_centered") != null)
-            tag.setBoolean("centered", SemanticFields.flag(state, "door_centered"));
-        String movement = SemanticFields.text(state, "door_movement");
-        if (movement != null) tag.setString("movement", movement);
-        if (SemanticFields.get(state, "door_opening_time") != null)
-            tag.setInteger("openingTime", SemanticFields.integer(state, "door_opening_time", 6));
+        ForgeDoorConfiguration.write(tag, state);
         for (String[] pair : new String[][] { { "frame", "frameMetadata" }, { "topMaterial", "topMaterialMetadata" },
             { "bottomMaterial", "bottomMaterialMetadata" }, { "block1", "metadata1" }, { "block2", "metadata2" },
             { "BlockID", "BlockMetadata" }, { "block", "metadata" } }) {

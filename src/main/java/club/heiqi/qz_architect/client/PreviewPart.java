@@ -11,6 +11,9 @@ import club.heiqi.qz_architect.core.content.ContentRecord;
 public final class PreviewPart {
 
     public static final int EDGE = 16;
+    static final int CELL_FACES = 6, ENTITY_FACES = 12;
+    /** 当前渲染请求的边长；坐标 Key 继续只表达三维坐标，存储分区独立划分。 */
+    public final int edge;
     public final Key key;
     public final List<Cell> cells;
     public final Map<Key, ContentRecord> neighbors;
@@ -90,6 +93,16 @@ public final class PreviewPart {
         club.heiqi.qz_architect.core.content.ContentSemantics semantics,
         Map<Key, club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation> contentStates,
         Map<Key, Garage> garages) {
+        this(key, EDGE, cells, neighbors, entities, reason, appearanceData, appearanceProblems, blockContent, semantics,
+            contentStates, garages);
+    }
+
+    PreviewPart(Key key, int edge, List<Cell> cells, Map<Key, ContentRecord> neighbors, List<EntityMark> entities, String reason,
+        Map<Key, club.heiqi.qz_architect.core.content.SemanticValue> appearanceData, Map<Key, String> appearanceProblems,
+        club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent blockContent,
+        club.heiqi.qz_architect.core.content.ContentSemantics semantics,
+        Map<Key, club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation> contentStates, Map<Key, Garage> garages) {
+        this.edge = edge;
         this.blockContent = blockContent;
         this.semantics = semantics;
         this.contentStates = Collections.unmodifiableMap(contentStates);
@@ -106,6 +119,7 @@ public final class PreviewPart {
     PreviewPart withGarages(Map<Key, Garage> garages) {
         return new PreviewPart(
             key,
+            edge,
             cells,
             neighbors,
             entities,

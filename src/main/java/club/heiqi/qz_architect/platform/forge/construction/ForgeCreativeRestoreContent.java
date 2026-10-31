@@ -94,6 +94,7 @@ final class ForgeCreativeRestoreContent {
         // 每个位置保留完整来源、剩余来源和库存三类引用，附件工作集大小固定。
         private final SemanticValue[] annex = new SemanticValue[3];
         private String unknown;
+        private long unknownCount;
 
         void accept(ContentRecord record) throws IOException {
             int slot;
@@ -101,11 +102,17 @@ final class ForgeCreativeRestoreContent {
             else if (record.contract.equals("forge:block_source")) slot = 1;
             else if (record.contract.equals(VanillaContracts.INVENTORY)) slot = 2;
             else {
-                unknown = record.contract;
+                if (unknown == null) unknown = record.contract;
+                unknownCount = Math.incrementExact(unknownCount);
                 return;
             }
             if (annex[slot] != null) throw new IOException("重复来源或库存附加资料");
             annex[slot] = field(record.value, "data");
+        }
+
+        String problem() {
+            return unknown == null ? null
+                : "附加内容尚无恢复能力 contract=" + unknown + "，记录数=" + unknownCount + "；主体继续恢复";
         }
     }
 

@@ -24,16 +24,25 @@ public final class ContentAssembler {
         return pageReferenceBytes;
     }
 
-    private final Map<Key, RecordRef> entries = new LinkedHashMap<Key, RecordRef>(256, 0.75f, true) {
-
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<Key, RecordRef> entry) {
-            return size() > 256;
-        }
-    };
+    // 磁盘索引负责精确去重；缓存同时限制条数与字节，大语义值在快照归还后不继续驻留。
+    private static final long CACHE_BYTES = 2L * 1024 * 1024;
+    private final Map<Key, RecordRef> entries = new LinkedHashMap<Key, RecordRef>(256, 0.75f, true);
+    private long cachedBytes;
 
     public ContentAssembler(ContentWriteSession writer) {
         this.writer = writer;
+    }
+
+    private void remember(Key key, RecordRef ref) {
+        long bytes = key.bytes();
+        if (bytes > CACHE_BYTES) return;
+        while (!entries.isEmpty() && (entries.size() >= 256 || bytes > CACHE_BYTES - cachedBytes)) {
+            java.util.Iterator<Key> oldest = entries.keySet().iterator();
+            cachedBytes -= oldest.next().bytes();
+            oldest.remove();
+        }
+        entries.put(key, ref);
+        cachedBytes += bytes;
     }
 
     public RecordRef content(String identity, SemanticValue properties) throws IOException {
@@ -42,13 +51,13 @@ public final class ContentAssembler {
         if (existing != null) return existing;
         existing = writer.findEntry(identity, properties);
         if (existing != null) {
-            entries.put(key, existing);
+            remember(key, existing);
             return existing;
         }
         RecordRef ref = new RecordRef(ContentRecord.ENTRY, nextId);
         nextId = Math.incrementExact(nextId);
         writer.append(new ContentRecord(ref, identity, properties));
-        entries.put(key, ref);
+        remember(key, ref);
         return ref;
     }
 
@@ -158,10 +167,12 @@ public final class ContentAssembler {
     public void finish() {
         if (page != null) throw new IllegalStateException("尚有未完成空间页");
         entries.clear();
+        cachedBytes = 0;
     }
 
     public void discard() {
         entries.clear();
+        cachedBytes = 0;
         page = null;
         pageReferenceBytes = 0;
     }
@@ -174,6 +185,10 @@ public final class ContentAssembler {
         Key(String identity, SemanticValue properties) {
             this.identity = identity;
             this.properties = properties;
+        }
+
+        long bytes() {
+            return Math.addExact(192L + identity.length() * 2L, properties.memoryBytes());
         }
 
         @Override

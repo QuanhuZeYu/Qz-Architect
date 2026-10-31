@@ -32,13 +32,41 @@ final class PreviewWorkset {
     private long nx, ny, nz;
     private final long[] lower = new long[3], upper = new long[3];
     private InstanceView view;
-    private boolean exploring;
+    private boolean exploring, geometryLimited;
+    private int edge = PreviewPart.EDGE;
+
+    int edge() {
+        return edge;
+    }
+
+    private static int partitionEdge(int faces) {
+        int edge = PreviewPart.EDGE;
+        while (edge > 1 && minimumFaces(edge) > faces) edge /= 2;
+        return edge;
+    }
+
+    private static int minimumFaces(int edge) {
+        return edge * edge * edge * PreviewPart.CELL_FACES;
+    }
 
     void update(PreviewSession session, PreviewBackend backend, double x, double y, double z, float lookYaw,
         float lookPitch, double distance, int limit, int faces, long deadline) {
+        int nextEdge = partitionEdge(faces);
+        boolean budgetChanged = faceBudget != faces;
+        if (edge != nextEdge) {
+            // 新请求网格改变分区坐标的含义；旧 GL 网格与在途结果共同失效。
+            session.invalidate();
+            edge = nextEdge;
+        } else if (budgetChanged) {
+            // 旧额度下的在途构建失效；超新额或扩额后仍受限的旧网格按当前额度重新准备。
+            session.generation++;
+            requeueBudgetMeshes(session, faces);
+        }
+        // 只约束单份完整请求；常驻数量仍按实际面数裁决，保留地形合面后的可见范围。
+        int nextCapacity = faces >= minimumFaces(edge) ? limit : 0;
         long[] local = session.transform.inverseCell((long) Math.floor(x), (long) Math.floor(y), (long) Math.floor(z));
-        long px = Math.floorDiv(local[0], PreviewPart.EDGE), py = Math.floorDiv(local[1], PreviewPart.EDGE),
-            pz = Math.floorDiv(local[2], PreviewPart.EDGE);
+        long px = Math.floorDiv(local[0], edge), py = Math.floorDiv(local[1], edge),
+            pz = Math.floorDiv(local[2], edge);
         int nextYaw = Math.floorMod((int) Math.floor(lookYaw / 10), 36), nextPitch = (int) Math.floor(lookPitch / 10);
         faceBudget = faces;
         long nextView = backend.viewRevision();
@@ -49,7 +77,8 @@ final class PreviewWorkset {
             || yaw != nextYaw
             || pitch != nextPitch
             || range != distance
-            || capacity != limit) {
+            || capacity != nextCapacity
+            || budgetChanged) {
             viewRevision = nextView;
             view = session.view;
             transform = session.transform;
@@ -59,7 +88,7 @@ final class PreviewWorkset {
             yaw = nextYaw;
             pitch = nextPitch;
             range = distance;
-            capacity = limit;
+            capacity = nextCapacity;
             eyeX = x;
             eyeY = y;
             eyeZ = z;
@@ -70,7 +99,7 @@ final class PreviewWorkset {
             visited.clear();
             preparing.clear();
             explored = 0;
-            exploring = limit > 0 && range(session);
+            exploring = capacity > 0 && range(session);
             if (exploring) add(
                 Math.max(lower[0], Math.min(upper[0], px)),
                 Math.max(lower[1], Math.min(upper[1], py)),
@@ -88,7 +117,7 @@ final class PreviewWorkset {
                 break;
             }
             PreviewPart.Key key = next.key;
-            if (backend.partVisible(transform, key, session.sx, session.sy, session.sz, PreviewPart.EDGE))
+            if (backend.partVisible(transform, key, edge, session.sx, session.sy, session.sz, edge))
                 preparing.put(key, next.distance);
             if (key.x > 0) add(key.x - 1, key.y, key.z);
             if (key.x + 1 < nx) add(key.x + 1, key.y, key.z);
@@ -100,8 +129,25 @@ final class PreviewWorkset {
         trim(session);
     }
 
-    private static long count(long size) {
-        return (size - 1) / PreviewPart.EDGE + 1;
+    private void requeueBudgetMeshes(PreviewSession session, int faces) {
+        boolean expanded = faces > faceBudget;
+        Iterator<Map.Entry<PreviewPart.Key, PreviewBackend.Mesh>> iterator = session.meshes.entrySet().iterator();
+        while (iterator.hasNext()) {
+            PreviewBackend.Mesh mesh = iterator.next().getValue();
+            if (mesh.faces.size() > faces || expanded && mesh.limited) {
+                mesh.close();
+                iterator.remove();
+            }
+        }
+        // 预算切换是新一轮准入，不沿用旧额度的跳过事实；frontier 在 update 的变更分支重新播种。
+        skipped.clear();
+        requests.clear();
+        requests.addAll(wanted.keySet());
+        cursor = 0;
+    }
+
+    private long count(long size) {
+        return (size - 1) / edge + 1;
     }
 
     /** 世界 Y 是带符号轴置换中的单一来源轴，直接从可见层播种，避免扫描隐藏层。 */
@@ -126,8 +172,8 @@ final class PreviewWorkset {
         long sourceMinimum = Math.max(0, Math.min(a, b));
         long sourceMaximum = Math.min(sizes[axis] - 1, Math.addExact(Math.max(a, b), basis < 0 ? 1 : 0));
         if (sourceMinimum > sourceMaximum) return false;
-        lower[axis] = Math.floorDiv(sourceMinimum, PreviewPart.EDGE);
-        upper[axis] = Math.floorDiv(sourceMaximum, PreviewPart.EDGE);
+        lower[axis] = Math.floorDiv(sourceMinimum, edge);
+        upper[axis] = Math.floorDiv(sourceMaximum, edge);
         return true;
     }
 
@@ -135,9 +181,9 @@ final class PreviewWorkset {
         if (x < lower[0] || x > upper[0] || y < lower[1] || y > upper[1] || z < lower[2] || z > upper[2]) return;
         PreviewPart.Key key = new PreviewPart.Key(x, y, z);
         if (!visited.add(key)) return;
-        double[] a = transform.point(x * PreviewPart.EDGE, y * PreviewPart.EDGE, z * PreviewPart.EDGE);
+        double[] a = transform.point(x * edge, y * edge, z * edge);
         double[] b = transform
-            .point((x + 1) * PreviewPart.EDGE, (y + 1) * PreviewPart.EDGE, (z + 1) * PreviewPart.EDGE);
+            .point((x + 1) * edge, (y + 1) * edge, (z + 1) * edge);
         double dx = outside(eyeX, a[0], b[0]), dy = outside(eyeY, a[1], b[1]), dz = outside(eyeZ, a[2], b[2]);
         frontier.add(new Candidate(key, dx * dx + dy * dy + dz * dz));
     }
@@ -162,6 +208,7 @@ final class PreviewWorkset {
 
     private void trim(PreviewSession session) {
         int faces = 0, sections = 0;
+        geometryLimited = false;
         // wanted 按距离有序；先保留最近的有用结果，再释放被淘汰的 CPU/GL 几何。
         for (PreviewPart.Key key : wanted.keySet()) {
             PreviewBackend.Mesh mesh = session.meshes.get(key);
@@ -173,6 +220,7 @@ final class PreviewWorkset {
             } else {
                 faces += mesh.faces.size();
                 sections++;
+                geometryLimited |= mesh.limited;
             }
         }
         Iterator<Map.Entry<PreviewPart.Key, PreviewBackend.Mesh>> iterator = session.meshes.entrySet()
@@ -212,7 +260,7 @@ final class PreviewWorkset {
     }
 
     boolean limited() {
-        return capacity == 0 && transform != null || !skipped.isEmpty();
+        return capacity == 0 && transform != null || !skipped.isEmpty() || geometryLimited;
     }
 
     boolean wants(PreviewPart.Key key) {
@@ -244,6 +292,7 @@ final class PreviewWorkset {
         visited.clear();
         cursor = 0;
         exploring = false;
+        geometryLimited = false;
     }
 
     private static final class Candidate {

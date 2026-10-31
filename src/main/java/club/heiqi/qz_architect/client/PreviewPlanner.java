@@ -20,22 +20,28 @@ public final class PreviewPlanner {
     private final PreviewStructures structures = new PreviewStructures();
 
     Read begin(SharedContentAccess.Lease lease, PreviewPart.Key key, java.util.function.BooleanSupplier active) {
-        return new Read(lease, key, active);
+        return begin(lease, key, PreviewPart.EDGE, active);
+    }
+
+    Read begin(SharedContentAccess.Lease lease, PreviewPart.Key key, int edge, java.util.function.BooleanSupplier active) {
+        return new Read(lease, key, edge, active);
     }
 
     final class Read implements AutoCloseable {
 
         private final SharedContentAccess.Lease lease;
         private final PreviewPart.Key key;
+        private final int edge;
         private final java.util.function.BooleanSupplier active;
         private final club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent host = club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent
             .snapshot();
         private PreviewComposites composites;
         private PreviewStructures.Read relations;
 
-        Read(SharedContentAccess.Lease lease, PreviewPart.Key key, java.util.function.BooleanSupplier active) {
+        Read(SharedContentAccess.Lease lease, PreviewPart.Key key, int edge, java.util.function.BooleanSupplier active) {
             this.lease = lease;
             this.key = key;
+            this.edge = edge;
             this.active = active;
         }
 
@@ -45,15 +51,16 @@ public final class PreviewPlanner {
                 CacheKey ck = new CacheKey(
                     lease.cacheVersion(),
                     key,
+                    edge,
                     Math.addExact(
                         AppearanceSnapshots.revision(),
                         host.semantics()
                             .revision()));
                 PreviewPart source = cache.get(ck);
                 if (source == null) {
-                    if (composites == null) composites = new PreviewComposites(lease, key, host.semantics(), active);
+                    if (composites == null) composites = new PreviewComposites(lease, key, edge, host.semantics(), active);
                     if (!composites.advance(deadline) || System.nanoTime() >= deadline) return false;
-                    source = prepare(lease, key, active, host, composites);
+                    source = prepare(lease, key, edge, active, host, composites);
                     composites.close();
                     composites = null;
                 }
@@ -91,7 +98,7 @@ public final class PreviewPlanner {
         }
     }
 
-    private PreviewPart prepare(SharedContentAccess.Lease lease, PreviewPart.Key key,
+    private PreviewPart prepare(SharedContentAccess.Lease lease, PreviewPart.Key key, int edge,
         java.util.function.BooleanSupplier active,
         club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent host, PreviewComposites composites)
         throws IOException {
@@ -99,15 +106,16 @@ public final class PreviewPlanner {
         CacheKey ck = new CacheKey(
             lease.cacheVersion(),
             key,
+            edge,
             Math.addExact(AppearanceSnapshots.revision(), content.revision()));
         PreviewPart found = cache.get(ck);
         if (found != null && lease.valid()) return found;
         ContentRegistry<AppearanceSnapshots.Capability> snapshots = AppearanceSnapshots.snapshot();
         PreviewPart result = lease.read(reader -> {
-            long x = key.x * PreviewPart.EDGE, y = key.y * PreviewPart.EDGE, z = key.z * PreviewPart.EDGE;
-            long ex = x + Math.min(PreviewPart.EDGE, reader.sizeX() - x) - 1;
-            long ey = y + Math.min(PreviewPart.EDGE, reader.sizeY() - y) - 1;
-            long ez = z + Math.min(PreviewPart.EDGE, reader.sizeZ() - z) - 1;
+            long x = key.x * edge, y = key.y * edge, z = key.z * edge;
+            long ex = x + Math.min(edge, reader.sizeX() - x) - 1;
+            long ey = y + Math.min(edge, reader.sizeY() - y) - 1;
+            long ez = z + Math.min(edge, reader.sizeZ() - z) - 1;
             List<PreviewPart.Cell> cells = new ArrayList<>();
             Map<PreviewPart.Key, ContentRecord> halo = new HashMap<>();
             Map<PreviewPart.Key, SemanticValue> appearanceData = new HashMap<>();
@@ -176,6 +184,7 @@ public final class PreviewPlanner {
                         });
             return new PreviewPart(
                 key,
+                edge,
                 cells,
                 halo,
                 entities,
@@ -184,7 +193,8 @@ public final class PreviewPlanner {
                 appearanceProblems,
                 host,
                 content,
-                contentStates);
+                contentStates,
+                java.util.Collections.emptyMap());
         });
         cache.put(ck, result);
         return result;
@@ -267,11 +277,13 @@ public final class PreviewPlanner {
 
         final Object version;
         final PreviewPart.Key key;
+        final int edge;
         final long appearanceRevision;
 
-        CacheKey(Object version, PreviewPart.Key key, long appearanceRevision) {
+        CacheKey(Object version, PreviewPart.Key key, int edge, long appearanceRevision) {
             this.version = version;
             this.key = key;
+            this.edge = edge;
             this.appearanceRevision = appearanceRevision;
         }
 
@@ -279,12 +291,12 @@ public final class PreviewPlanner {
         public boolean equals(Object o) {
             if (!(o instanceof CacheKey)) return false;
             CacheKey k = (CacheKey) o;
-            return version == k.version && appearanceRevision == k.appearanceRevision && key.equals(k.key);
+            return version == k.version && edge == k.edge && appearanceRevision == k.appearanceRevision && key.equals(k.key);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(version, key, appearanceRevision);
+            return Objects.hash(version, key, edge, appearanceRevision);
         }
     }
 }

@@ -6,6 +6,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
+import club.heiqi.qz_architect.core.construction.ConstructionData.Interpreter;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.ContentRegistry;
 import club.heiqi.qz_architect.core.content.ContentSemantics;
@@ -42,6 +43,11 @@ public final class MaterialDemandResolver {
     public interface Capability {
 
         Resolution resolve(Unit unit) throws IOException;
+
+        /** 可选的当轮语义快照；声明后由有界准备方提供 Unit.target，能力直接消费解释结果。 */
+        default Interpreter interpreter() {
+            return null;
+        }
 
         /** 组成或来源附件依赖实际捕获位置，此类结果不能只按记录引用复用。 */
         default boolean positionDependent(ContentRecord record) throws IOException {
@@ -215,6 +221,11 @@ public final class MaterialDemandResolver {
         public boolean positionDependent(ContentRecord record) throws IOException {
             Capability capability = registry.find(record.ref.partition + "/" + record.contract);
             return capability != null && capability.positionDependent(record);
+        }
+
+        public Interpreter interpreter(ContentRecord record) {
+            Capability capability = registry.find(record.ref.partition + "/" + record.contract);
+            return capability == null ? null : capability.interpreter();
         }
 
         public Resolution resolveAt(ContentReader reader, long x, long y, long z, Unit unit) throws IOException {

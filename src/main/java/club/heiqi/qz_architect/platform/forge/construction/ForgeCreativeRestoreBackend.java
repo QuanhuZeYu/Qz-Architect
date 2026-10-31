@@ -135,7 +135,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
             return;
         }
         // 前瞻时后台 stage 可能领先宿主；动作错误自身已携带真实 phase 与坐标。
-        if (errors <= 32) ServerRuntime.LOG.error("创造复原跳过错误 instance=" + facts.id + " errors=" + errors, error);
+        if (errors <= 32) ServerRuntime.LOG.error("创造复原项目缺口或异常 instance=" + facts.id + " errors=" + errors, error);
     }
 
     @Override
@@ -394,6 +394,11 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
             cell.tag.setInteger("y", p[1]);
             cell.tag.setInteger("z", p[2]);
         }
+        // 附件能力与主体独立反馈，首条契约及计数有界保留，不能把未恢复的扩展当作完整成功。
+        String attachmentProblem = result.parts.problem();
+        if (attachmentProblem != null) problem(new CreativeRestoreJob.CapabilityGap(
+            attachmentProblem + " 蓝图格位=" + local[0] + "," + local[1] + "," + local[2]
+                + " 世界格位=" + p[0] + "," + p[1] + "," + p[2]));
         return new Work(0, p[0], p[1], p[2], cell.identity, cell.metadata, cell.tag, cell.tag != null);
     }
 

@@ -91,7 +91,7 @@ final class PreviewPreparation {
         }
         long start = System.nanoTime();
         try {
-            if (ticket.read == null) ticket.read = planner.begin(ticket.lease, ticket.key, () -> !ticket.cancelled);
+            if (ticket.read == null) ticket.read = planner.begin(ticket.lease, ticket.key, ticket.edge, () -> !ticket.cancelled);
             if (!ticket.read.advance(System.nanoTime() + 5_000_000L)) {
                 ticket.decodeNanos += System.nanoTime() - start;
                 post.accept(() -> {
@@ -214,6 +214,7 @@ final class PreviewPreparation {
 
         final PreviewSession session;
         final PreviewPart.Key key;
+        final int edge;
         final long generation;
         final club.heiqi.qz_architect.core.space.SpatialTransform transform;
         final SharedContentAccess.Lease lease;
@@ -226,6 +227,7 @@ final class PreviewPreparation {
             session.syncOrientation();
             this.session = session;
             this.key = key;
+            this.edge = session.workset.edge();
             this.generation = session.generation;
             this.lease = session.lease;
             this.transform = session.transform;

@@ -9,17 +9,18 @@ final class PreviewPicking {
 
     static double[] cell(PreviewSession session, Vec3 eye, Vec3 look) {
         if (session.transform == null) return null;
+        int edge = session.workset.edge();
         long[] hit = null, closest = null;
         double nearestHit = Double.POSITIVE_INFINITY, nearestCell = Double.POSITIVE_INFINITY;
         for (java.util.Map.Entry<PreviewPart.Key, PreviewBackend.Mesh> part : session.meshes.entrySet()) {
             if (part.getValue().cells.isEmpty()) continue;
             PreviewPart.Key partKey = part.getKey();
             long[] first = session.transform
-                .cell(partKey.x * PreviewPart.EDGE, partKey.y * PreviewPart.EDGE, partKey.z * PreviewPart.EDGE);
+                .cell(partKey.x * edge, partKey.y * edge, partKey.z * edge);
             long[] last = session.transform.cell(
-                Math.min(session.sx, (partKey.x + 1) * PreviewPart.EDGE) - 1,
-                Math.min(session.sy, (partKey.y + 1) * PreviewPart.EDGE) - 1,
-                Math.min(session.sz, (partKey.z + 1) * PreviewPart.EDGE) - 1);
+                Math.min(session.sx, (partKey.x + 1) * edge) - 1,
+                Math.min(session.sy, (partKey.y + 1) * edge) - 1,
+                Math.min(session.sz, (partKey.z + 1) * edge) - 1);
             double squared = 0;
             for (int axis = 0; axis < 3; axis++) {
                 long min = Math.min(first[axis], last[axis]), max = Math.max(first[axis], last[axis]) + 1;
@@ -79,6 +80,7 @@ final class PreviewPicking {
     static Hit strict(PreviewSession session, Vec3 eye, Vec3 look, double reach) {
         if (session == null || session.transform == null || !session.active || session.failed
             || !Double.isFinite(reach) || reach <= 0 || reach > 512) return null;
+        int edge = session.workset.edge();
         double norm = look.lengthVector();
         if (!Double.isFinite(norm) || norm == 0) return null;
         double[] origin = { eye.xCoord, eye.yCoord, eye.zCoord };
@@ -100,7 +102,7 @@ final class PreviewPicking {
                 && source[2] >= 0 && source[2] < session.sz && session.visibleCell(source[0], source[1], source[2])) {
                 PreviewPart.Key key = new PreviewPart.Key(source[0], source[1], source[2]);
                 PreviewBackend.Mesh mesh = session.meshes.get(new PreviewPart.Key(
-                    source[0] / PreviewPart.EDGE, source[1] / PreviewPart.EDGE, source[2] / PreviewPart.EDGE));
+                    source[0] / edge, source[1] / edge, source[2] / edge));
                 if (mesh != null && mesh.cells.contains(key)
                     && (session.mode != PreviewSession.Mode.BLOCKS || !session.completed.contains(key))) {
                     return new Hit(key, cell, side, distance, Vec3.createVectorHelper(

@@ -1,7 +1,9 @@
 package club.heiqi.qz_architect.client.ui;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
 import java.util.function.Consumer;
 
@@ -45,6 +47,7 @@ final class DesktopInstanceExample implements InstancePort, SingleplayerSession.
     private final club.heiqi.qz_architect.client.ClientInstanceWorkspace workspace;
     private InstanceFacts facts;
     private final DesktopMaterialExample materials = new DesktopMaterialExample(id);
+    private final List<PreparationQuery> preparationQueries = new ArrayList<>();
 
     DesktopInstanceExample(ScenePageContext page, Path directory, Scenario scenario, PanelText text,
         club.heiqi.uilib.ui.scene.image.ImageService images) {
@@ -147,12 +150,62 @@ final class DesktopInstanceExample implements InstancePort, SingleplayerSession.
             reply.accept(SingleplayerSession.Outcome.failed(facts.contentProblem));
             return SingleplayerSession.Query.NONE;
         }
-        MaterialPreparation.Page source = materials.preparation(query, filter, cursor, materialLocked());
-        reply.accept(SingleplayerSession.Outcome.ok(new MaterialPreparation.Page(source.rows, source.containerRevision,
-            source.unresolved, source.locked, source.nextCursor, source.complete, source.revision, source.processedCells,
-            source.totalCells, source.processedExtras, source.totalExtras, source.processedMergeRows,
-            facts.construction.tracking, true, 0, 0, 0, 0)));
-        return SingleplayerSession.Query.NONE;
+        PreparationQuery subscription = new PreparationQuery(query, filter, cursor, reply);
+        preparationQueries.add(subscription);
+        subscription.publish();
+        return subscription;
+    }
+
+    /** 与游戏后端保持同一订阅合同；库存、背包和实例事实改变后重发当前有界页。 */
+    private final class PreparationQuery implements SingleplayerSession.Query {
+
+        private final String query;
+        private final MaterialPreparation.Filter filter;
+        private final Consumer<SingleplayerSession.Outcome<MaterialPreparation.Page>> reply;
+        private String cursor;
+        private long revision;
+        private boolean closed, resetPage;
+
+        PreparationQuery(String query, MaterialPreparation.Filter filter, String cursor,
+            Consumer<SingleplayerSession.Outcome<MaterialPreparation.Page>> reply) {
+            this.query = query;
+            this.filter = filter;
+            this.cursor = cursor;
+            this.reply = reply;
+        }
+
+        void publish() {
+            if (closed) return;
+            if (facts == null || !facts.contentAvailable()) {
+                close();
+                reply.accept(SingleplayerSession.Outcome.failed(facts == null
+                    ? "桌面样例实例已移除" : facts.contentProblem));
+                return;
+            }
+            MaterialPreparation.Page source = materials.preparation(query, filter, cursor, materialLocked());
+            if (source.rows.isEmpty() && cursor != null) {
+                cursor = null;
+                resetPage = true;
+                source = materials.preparation(query, filter, null, materialLocked());
+            }
+            // 发布序号归订阅，分页重置与仅事实变化同样递增；库存版本继续表达库存事实。
+            revision = Math.incrementExact(revision);
+            reply.accept(SingleplayerSession.Outcome.ok(new MaterialPreparation.Page(source.rows, source.containerRevision,
+                source.unresolved, source.locked, source.nextCursor, source.complete, revision, source.processedCells,
+                source.totalCells, source.processedExtras, source.totalExtras, source.processedMergeRows,
+                facts.construction.tracking, true, 0, 0, 0, 0, false, resetPage)));
+        }
+
+        @Override
+        public void close() {
+            if (closed) return;
+            closed = true;
+            preparationQueries.remove(this);
+        }
+    }
+
+    private void refreshPreparations() {
+        for (PreparationQuery query : new ArrayList<>(preparationQueries)) query.publish();
     }
 
     private boolean materialLocked() {
@@ -169,7 +222,9 @@ final class DesktopInstanceExample implements InstancePort, SingleplayerSession.
         Consumer<SingleplayerSession.Outcome<Materials.Result>> reply) {
         require(instance);
         if (materialLocked()) throw new IllegalArgumentException("请先停止实例建造并等待收尾再存取材料");
-        reply.accept(SingleplayerSession.Outcome.ok(action.get()));
+        Materials.Result result = action.get();
+        refreshPreparations();
+        reply.accept(SingleplayerSession.Outcome.ok(result));
     }
 
     @Override
@@ -238,6 +293,7 @@ final class DesktopInstanceExample implements InstancePort, SingleplayerSession.
                 : InstanceSnapshot.empty()
                     .append(facts));
         if (workspace != null) workspace.update(session, this, this, 0);
+        refreshPreparations();
     }
 
     private void require(UUID instance) {
@@ -297,6 +353,7 @@ final class DesktopInstanceExample implements InstancePort, SingleplayerSession.
                 total,
                 ConstructionStatus.Statistics.EMPTY,
                 Collections.emptyList()));
+        refreshPreparations();
         reply.accept(SingleplayerSession.Outcome.ok(id));
     }
 
@@ -317,17 +374,21 @@ final class DesktopInstanceExample implements InstancePort, SingleplayerSession.
                 status.statistics,
                 status.diagnostics));
         // 保留一个宿主交接机会，让正式面板观察收尾占用后再接纳终态。
+        refreshPreparations();
         post(
-            () -> session.publishConstruction(
-                new ConstructionStatus(
-                    id,
-                    status.mode,
-                    ConstructionStatus.State.CANCELLED,
-                    ConstructionStatus.Stage.FINISHED,
-                    status.completed,
-                    status.total,
-                    status.statistics,
-                    status.diagnostics)));
+            () -> {
+                session.publishConstruction(
+                    new ConstructionStatus(
+                        id,
+                        status.mode,
+                        ConstructionStatus.State.CANCELLED,
+                        ConstructionStatus.Stage.FINISHED,
+                        status.completed,
+                        status.total,
+                        status.statistics,
+                        status.diagnostics));
+                refreshPreparations();
+            });
         reply.accept(SingleplayerSession.Outcome.ok(id));
     }
 
@@ -367,6 +428,7 @@ final class DesktopInstanceExample implements InstancePort, SingleplayerSession.
 
     @Override
     public void close() {
+        for (PreparationQuery query : new ArrayList<>(preparationQueries)) query.close();
         session.close();
     }
 }
