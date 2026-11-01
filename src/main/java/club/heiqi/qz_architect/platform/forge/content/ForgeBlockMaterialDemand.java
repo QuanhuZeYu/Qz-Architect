@@ -78,6 +78,8 @@ public final class ForgeBlockMaterialDemand {
             registerDefault(resolver, ContentRecord.ENTRY, identity, capability);
             registerDefault(resolver, ContentRecord.COMPOSITE, identity, capability);
         }
+        // 历史替换件 ENTRY 经同一解释器读取来源凭据，不为原始宿主身份另立材料语义。
+        registerDefault(resolver, ContentRecord.ENTRY, ForgeBeaconReplacement.HOST, capability);
         registerDefault(resolver, ContentRecord.SOURCE, "forge:block_source", capability);
         revision = fixed.revision();
     }

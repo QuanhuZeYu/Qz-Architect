@@ -24,7 +24,8 @@ public final class ForgeSourceInput implements ContentSemantics.InputMapper {
 
     @Override
     public boolean accepts(ContentRecord record) {
-        return ContentRecord.SOURCE.equals(record.ref.partition) && "forge:block_source".equals(record.contract)
+        return ForgeBeaconReplacement.legacy(record)
+            || ContentRecord.SOURCE.equals(record.ref.partition) && "forge:block_source".equals(record.contract)
             || ContentRecord.ENTRY.equals(record.ref.partition) && !SemanticFields.flag(record.value, COMPLETE)
                 && (club.heiqi.qz_architect.content.vanilla.VanillaSpatialContracts.kind(record.contract) != null
                     || MalisisDoorsContracts.contract(record.contract) != null
@@ -42,7 +43,7 @@ public final class ForgeSourceInput implements ContentSemantics.InputMapper {
         return identity.equals("minecraft:flower_pot") || identity.equals("minecraft:skull")
             || identity.equals("minecraft:noteblock") || identity.equals("minecraft:beacon")
             || identity.equals("gregtech:basic_machine")
-            || definition != null ? "forge:creative_block_source" : null;
+            || ForgeBeaconReplacement.legacy(record) || definition != null ? "forge:creative_block_source" : null;
     }
 
     @Override
@@ -62,6 +63,8 @@ public final class ForgeSourceInput implements ContentSemantics.InputMapper {
     @Override
     public ContentRecord project(ContentRecord record, ContentRecord sourceContext) throws IOException {
         if (ContentRecord.ENTRY.equals(record.ref.partition)) {
+            if (ForgeBeaconReplacement.legacy(record)) return ForgeBeaconReplacement.project(
+                record, sourceContext == null ? null : source(sourceContext), sourceContext == null ? null : tag(source(sourceContext)));
             if (SemanticFields.flag(record.value, COMPLETE)) return record.contract.equals("minecraft:beacon")
                 ? new ContentRecord(record.ref, record.contract, ForgeBeaconEffects.normalize(record.value)) : record;
             NBTTagCompound data = sourceContext == null ? null : tag(source(sourceContext));
@@ -79,8 +82,9 @@ public final class ForgeSourceInput implements ContentSemantics.InputMapper {
         if (identity == null || metadata < 0) throw new IOException("来源缺少方块身份或状态：" + record.ref);
         Definition definition = identity.startsWith("malisisdoors:") ? MalisisDoorsContracts.source(identity) : null;
         String contract = definition == null ? identity : definition.contract;
-        SemanticValue state = decode(identity, metadata, definition != null);
         NBTTagCompound data = tag(source);
+        if (ForgeBeaconReplacement.source(source, metadata, data)) contract = ForgeBeaconReplacement.CONTRACT;
+        SemanticValue state = decode(contract.equals(ForgeBeaconReplacement.CONTRACT) ? contract : identity, metadata, definition != null);
         state = extras(contract, state, data, false, 0, 0, 0);
         if (ContentRecord.SOURCE.equals(record.ref.partition) && data != null && data.hasKey("id", 8)) {
             VanillaSpatialContracts.Kind kind = VanillaSpatialContracts.kind(contract);
@@ -107,8 +111,8 @@ public final class ForgeSourceInput implements ContentSemantics.InputMapper {
         Definition definition = MalisisDoorsContracts.source(cell.identity);
         boolean malisis = definition != null && cell.implementation != null
             && cell.implementation.startsWith("net.malisis.doors.");
-        String contract = malisis ? definition.contract : cell.identity;
-        SemanticValue state = decode(cell.identity, cell.metadata, malisis);
+        String contract = malisis ? definition.contract : ForgeBeaconReplacement.contract(cell);
+        SemanticValue state = decode(contract.equals(ForgeBeaconReplacement.CONTRACT) ? contract : cell.identity, cell.metadata, malisis);
         state = extras(
             contract,
             state,
@@ -137,11 +141,11 @@ public final class ForgeSourceInput implements ContentSemantics.InputMapper {
         return SemanticFields.with(state, COMPLETE, SemanticValue.bool(true));
     }
 
-    public static String contract(ForgeCaptureSource.Cell cell) {
+    public static String contract(ForgeCaptureSource.Cell cell) throws IOException {
         Definition definition = MalisisDoorsContracts.source(cell.identity);
         return definition != null && cell.implementation != null && cell.implementation.startsWith("net.malisis.doors.")
             ? definition.contract
-            : cell.identity;
+            : ForgeBeaconReplacement.contract(cell);
     }
 
     private static SemanticValue decode(String identity, int metadata, boolean malisis) {

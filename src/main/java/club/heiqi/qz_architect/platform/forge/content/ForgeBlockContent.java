@@ -167,6 +167,7 @@ public final class ForgeBlockContent {
 
     public String semanticIdentity(String hostIdentity) {
         Block block = registered(hostIdentity);
+        if (ForgeBeaconReplacement.host(hostIdentity, block)) return ForgeBeaconReplacement.CONTRACT;
         Definition definition = MalisisDoorsContracts.source(hostIdentity);
         return definition != null && block != null
             && block.getClass()
@@ -222,7 +223,9 @@ public final class ForgeBlockContent {
 
     public String configurationProblem(String identity, SemanticValue state) {
         if (club.heiqi.qz_architect.content.vanilla.VanillaSignText.sign(identity)) return ForgeSignText.problem(state);
-        return identity.equals("minecraft:beacon") ? ForgeBeaconEffects.problem(state) : "";
+        if (!identity.equals("minecraft:beacon")) return "";
+        String replacement = ForgeBeaconReplacement.installationProblem(registered(ForgeBeaconReplacement.HOST));
+        return replacement.isEmpty() ? ForgeBeaconEffects.problem(state) : replacement;
     }
 
     /** 宿主内部实体是实现载体；内容配置、安装工厂与实际成员角色在同一适配器裁决。 */
@@ -272,7 +275,7 @@ public final class ForgeBlockContent {
         NBTTagCompound data = null;
         String identity = vanillaProjection ? target.identity : semanticIdentity(hostIdentity);
         if (tile != null && (hostIdentity.equals("minecraft:flower_pot") || hostIdentity.equals("minecraft:skull")
-            || hostIdentity.equals("minecraft:noteblock") || hostIdentity.equals("minecraft:beacon")
+            || hostIdentity.equals("minecraft:noteblock") || identity.equals("minecraft:beacon")
             || club.heiqi.qz_architect.content.vanilla.VanillaSignText.sign(hostIdentity))) {
             data = new NBTTagCompound();
             tile.writeToNBT(data);
@@ -305,6 +308,9 @@ public final class ForgeBlockContent {
         }
         SemanticValue state = vanillaProjection ? adapter.observe(metadata, data)
             : ForgeSourceInput.observe(identity, metadata, data);
+        if (ForgeBeaconReplacement.HOST.equals(hostIdentity) && ForgeBeaconReplacement.CONTRACT.equals(identity)
+            && !ForgeBeaconReplacement.observed(metadata, tile, data))
+            state = SemanticFields.with(state, "semantic_gap", SemanticValue.text("替换信标的实体或配置尚未声明兼容映射"));
         boolean semanticTile = tile != null;
         if (vanillaProjection) {
             HostCodec projected = (HostCodec) adapter;
