@@ -211,7 +211,8 @@ public final class CompletionPages implements AutoCloseable {
             if (!club.heiqi.qz_architect.core.content.ContentRecord.ENTITY.equals(target.ref.partition)
                 || target.ref.id < 0 || target.ref.id >= entityRecords) throw new IOException("实体完成身份超出来源记录范围");
             // 每记录四位：安装完成/待核对、内容完成/待核对；同格多实体仍独立。
-            positions.add(Math.multiplyExact(target.ref.id, 4L));
+            long phase = target.content != null && club.heiqi.qz_architect.content.vanilla.InventoryConstruction.CONTRACT.equals(target.content.contract) ? 2 : 0;
+            positions.add(Math.addExact(Math.multiplyExact(target.ref.id, 4L), phase));
         } else {
             positions.add(ordinal(target.x, target.y, target.z));
             for (ConstructionData.Target member : target.members) positions.add(ordinal(member.x, member.y, member.z));

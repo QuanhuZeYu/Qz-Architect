@@ -75,6 +75,7 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         return new int[] { Math.toIntExact(p[0]), Math.toIntExact(p[1]), Math.toIntExact(p[2]) };
     }
 
+    private final ForgeVehicleConstruction.Binding vehicle = new ForgeVehicleConstruction.Binding();
     private Target preparing;
     private boolean preparingWindow;
     private String preparationProblem = "";
@@ -88,6 +89,7 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
     @Override
     public boolean prepare(Target target, long deadline) throws IOException {
         requireHost();
+        vehicle.retain(target);
         if (world.captureBlockSnapshots) throw new IOException("世界正在捕获其他动作快照，不能发起建造");
         if (club.heiqi.qz_architect.core.content.ContentRecord.ENTITY.equals(target.ref.partition)) {
             preparationProblem = "";
@@ -182,7 +184,8 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         if (club.heiqi.qz_architect.core.content.ContentRecord.ENTITY.equals(target.ref.partition)) {
             if (!preparationProblem.isEmpty()) return new Actual(target, "qz:unknown_entity",
                 club.heiqi.qz_architect.core.content.SemanticValue.properties(), 0, false, false, Collections.emptyList(), false, preparationProblem);
-            return ForgeEntityConstruction.observe(world, target, chunks, false);
+            return ForgeVehicleConstruction.accepts(target) ? ForgeVehicleConstruction.observe(world, target, chunks, false, vehicle)
+                : ForgeEntityConstruction.observe(world, target, chunks, false);
         }
         if (preparing == target && !preparationProblem.isEmpty())
             return new Actual(target, "", null, 0, false, false, Collections.emptyList(), false, preparationProblem);
@@ -208,7 +211,8 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
     public Actual observeLoaded(Target target) throws IOException {
         requireHost();
         if (club.heiqi.qz_architect.core.content.ContentRecord.ENTITY.equals(target.ref.partition))
-            return ForgeEntityConstruction.observe(world, target, chunks, true);
+            return ForgeVehicleConstruction.accepts(target) ? ForgeVehicleConstruction.observe(world, target, chunks, true, vehicle)
+                : ForgeEntityConstruction.observe(world, target, chunks, true);
         List<Target> members = new ArrayList<>();
         members.add(target);
         members.addAll(target.members);
@@ -254,7 +258,11 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         requireHost();
         if (world.captureBlockSnapshots) return unchanged("世界正在捕获其他动作，未发起写入");
         if (action.operation == ConstructionCapability.Operation.ENTITY)
-            return ForgeEntityConstruction.execute(world, action, chunks, () -> !closed);
+            return ForgeVehicleConstruction.accepts(action.target) ? ForgeVehicleConstruction.execute(world, action, chunks, () -> !closed, vehicle)
+                : ForgeEntityConstruction.execute(world, action, chunks, () -> !closed);
+        if (action.operation == ConstructionCapability.Operation.INVENTORY
+            && club.heiqi.qz_architect.core.content.ContentRecord.ENTITY.equals(action.target.ref.partition))
+            return ForgeVehicleConstruction.execute(world, action, chunks, () -> !closed, vehicle);
         if (action.operation == ConstructionCapability.Operation.INVENTORY) {
             int[] p = position(action.target);
             if (!chunks.holds(p[0], p[2])) throw new IOException("库存动作必需区块未持有占用");
@@ -390,6 +398,7 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
 
     @Override
     public void close() {
+        vehicle.clear();
         preparingWindow = false;
         try {
             release();

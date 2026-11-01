@@ -360,6 +360,9 @@ public final class ConstructionBackend implements BuildJob.Backend {
         if (required > available) return new BuildJob.Segment(Collections.emptyList(), 0, required, false, rows, skipped, references);
         ConstructionData.Target target = EntityTargetPreparation.prepare(body, record, interpreter, facts.transform);
         required = Math.max(required, Math.addExact(target.semanticBytes, cellBytes + 512L));
+        ContentRecord inventory = InventoryConstruction.inline(target);
+        long contentBytes = inventory == null ? 0 : InventoryConstruction.workBytes(inventory);
+        required = Math.addExact(required, contentBytes);
         if (required > available) return new BuildJob.Segment(Collections.emptyList(), 0, required, false, rows, skipped, references);
         if (completionPath != null && entityCompletions == null)
             entityCompletions = CompletionPages.entities(CompletionPages.entitiesFile(completionPath), facts, body.recordCount(), true,
@@ -368,13 +371,24 @@ public final class ConstructionBackend implements BuildJob.Backend {
         BuildJob.Completion completion = entityCompletions == null ? null : entityCompletions.pin(target);
         if (entityCompletions != null && completion == null)
             return new BuildJob.Segment(Collections.emptyList(), 0, required, false, rows, skipped, references);
+        BuildJob.Completion contents = entityCompletions == null || inventory == null ? null
+            : entityCompletions.pin(InventoryConstruction.target(target, inventory));
+        if (entityCompletions != null && inventory != null && contents == null) {
+            if (completion != null) completion.close();
+            return new BuildJob.Segment(Collections.emptyList(), 0, required, false, rows, skipped, references);
+        }
         completionBlocked = false;
         ConstructionData.Capability capability = registry.find(target.interpretation.identity);
-        BuildJob.Work work = new BuildJob.Work(ordinal++, target, record,
-            capability instanceof ConstructionCapability ? (ConstructionCapability) capability : null, required, completion);
+        List<BuildJob.Work> work = new ArrayList<>();
+        work.add(new BuildJob.Work(ordinal++, target, record,
+            capability instanceof ConstructionCapability ? (ConstructionCapability) capability : null, required - contentBytes, completion));
+        if (inventory != null) {
+            work.add(new BuildJob.Work(ordinal++, InventoryConstruction.target(target, inventory), inventory, inventoryCapability(), contentBytes, contents));
+            rows = Math.incrementExact(rows);
+        }
         entityCursor++;
         unchanged();
-        return new BuildJob.Segment(Collections.singletonList(work), required, required, false, rows, skipped, references);
+        return new BuildJob.Segment(work, required, required, false, rows, skipped, references);
     }
 
     @Override

@@ -133,7 +133,7 @@ public final class ForgeInventoryConstruction implements ConstructionCapability 
     private static final class Access {
         final IInventory inventory;
         final TileEntityJukebox jukebox;
-        Access(TileEntity tile) {
+        Access(Object tile) {
             inventory = tile instanceof IInventory ? (IInventory) tile : null;
             jukebox = tile instanceof TileEntityJukebox ? (TileEntityJukebox) tile : null;
         }
@@ -165,6 +165,14 @@ public final class ForgeInventoryConstruction implements ConstructionCapability 
             problem = "宿主机器构造与目标不符，保留库存";
         if (!problem.isEmpty()) return new Actual(target, observed.identity, SemanticValue.properties(),
             world.getBlockMetadata(p[0], p[1], p[2]), tile != null, true, Collections.emptyList(), false, problem);
+        return inspect(target, observed.identity, world.getBlockMetadata(p[0], p[1], p[2]), tile != null, access, problem);
+    }
+
+    static Actual readInventory(Target target, String identity, int token, IInventory inventory, String problem) throws IOException {
+        return inspect(target, identity, token, false, new Access(inventory), problem);
+    }
+
+    private static Actual inspect(Target target, String identity, int token, boolean tileEntity, Access access, String problem) throws IOException {
         SemanticValue state = SemanticValue.properties();
         SemanticValue wanted = requested(target.content);
         if (access.size() < 0) problem = "宿主缺少目标库存访问能力";
@@ -187,9 +195,9 @@ public final class ForgeInventoryConstruction implements ConstructionCapability 
                 ItemStack stack = access.get(slot);
                 if (stack != null && stack.stackSize > 0) {
                     // 直接比较宿主已有标签，只保留目标规范资料和现场数量，避免复制无关大 NBT。
-                    if (!matches(desired, stack)) return new Actual(target, observed.identity,
+                    if (!matches(desired, stack)) return new Actual(target, identity,
                         SemanticValue.properties(SemanticValue.property("inventory_conflict", SemanticValue.bool(true))),
-                        world.getBlockMetadata(p[0], p[1], p[2]), tile != null, true, Collections.emptyList(), false, "");
+                        token, tileEntity, true, Collections.emptyList(), false, "");
                     SemanticValue item = SemanticFields.with(desiredItem, "count", SemanticValue.intValue(stack.stackSize));
                     items.add(SemanticValue.properties(SemanticValue.property("slot", SemanticValue.intValue(slot)),
                         SemanticValue.property("item", item)));
@@ -202,16 +210,37 @@ public final class ForgeInventoryConstruction implements ConstructionCapability 
                 SemanticValue.property("slots", SemanticValue.intValue(access.size())),
                 SemanticValue.property("items", SemanticValue.list(items)))));
         }
-        return new Actual(target, observed.identity, state, world.getBlockMetadata(p[0], p[1], p[2]),
-            tile != null, true, Collections.emptyList(), false, problem);
+        return new Actual(target, identity, state, token,
+            tileEntity, true, Collections.emptyList(), false, problem);
+    }
+
+    @FunctionalInterface interface Observation { Actual read() throws IOException; }
+
+    static Outcome executeInventory(Action action, IInventory inventory, Observation observation, java.util.function.BooleanSupplier live) throws IOException {
+        return fill(action, () -> new Access(inventory), observation, live, changed -> inventory.markDirty());
     }
 
     static Outcome execute(WorldServer world, int[] p, Action action, ForgeBlockContent content) throws IOException {
-        Actual before = read(world, p, action.target, content);
+        return fill(action, () -> new Access(world.getTileEntity(p[0], p[1], p[2])), () -> read(world, p, action.target, content), () -> true, changed -> {
+            TileEntity tile = world.getTileEntity(p[0], p[1], p[2]);
+            if (tile != null) tile.markDirty();
+            world.markBlockForUpdate(p[0], p[1], p[2]);
+            if (tile instanceof TileEntityJukebox && changed) world.setBlockMetadataWithNotify(p[0], p[1], p[2], 1, 2);
+        });
+    }
+
+    private static Outcome lost() {
+        return new Outcome(Disposition.UNKNOWN, false, Collections.emptyList(), Collections.emptyList(), "库存通知期间载体或宿主占用已失效，保留预扣待核对");
+    }
+
+    private static Outcome fill(Action action, java.util.function.Supplier<Access> accessSource, Observation observation, java.util.function.BooleanSupplier live,
+        java.util.function.Consumer<Boolean> changed) throws IOException {
+        Actual before = observation.read();
         if (!before.problem.isEmpty() || !before.identity.equals(action.expected.identity)
-            || !Objects.equals(before.state, action.expected.state))
+            || before.sourceToken != action.expected.sourceToken || !Objects.equals(before.state, action.expected.state))
             return new Outcome(Disposition.UNCHANGED, false, Collections.emptyList(), Collections.emptyList(), "容器现场已变化，保留内容");
-        Access access = new Access(world.getTileEntity(p[0], p[1], p[2]));
+        if (!live.getAsBoolean()) return lost();
+        Access access = accessSource.get();
         List<Material> used = new ArrayList<>();
         boolean completed = true;
         Throwable problem = null;
@@ -226,6 +255,7 @@ public final class ForgeInventoryConstruction implements ConstructionCapability 
                 return new Outcome(Disposition.UNKNOWN, false, Collections.emptyList(), Collections.emptyList(), "宿主槽在填充过程中已变化，内容需动态核对");
             try { access.set(slot, next); }
             catch (RuntimeException error) { problem = error; }
+            if (!live.getAsBoolean()) return lost();
             ItemStack after = access.get(slot);
             // IInventory setter 没有接收量回执；非完整目标可能被同步转移，不能猜测退款。
             if (!matches(next, after) || after.stackSize != desired.count)
@@ -235,15 +265,13 @@ public final class ForgeInventoryConstruction implements ConstructionCapability 
             if (after == null || after.stackSize < desired.count) completed = false;
             if (problem != null) { completed = false; break; }
         }
-        Actual verified = read(world, p, action.target, content);
+        if (!live.getAsBoolean()) return lost();
+        Actual verified = observation.read();
         if (new ForgeInventoryConstruction().plan(action.target.content, verified, Mode.SURVIVAL, false).result.status != Status.SATISFIED)
             return new Outcome(Disposition.UNKNOWN, false, Collections.emptyList(), Collections.emptyList(), "宿主槽在填充后已变化，内容需动态核对", problem);
-        TileEntity tile = world.getTileEntity(p[0], p[1], p[2]);
-        try {
-            if (tile != null) tile.markDirty();
-            world.markBlockForUpdate(p[0], p[1], p[2]);
-            if (access.jukebox != null && !used.isEmpty()) world.setBlockMetadataWithNotify(p[0], p[1], p[2], 1, 2);
-        } catch (RuntimeException error) { if (problem == null) problem = error; else problem.addSuppressed(error); }
+        try { changed.accept(!used.isEmpty()); }
+        catch (RuntimeException error) { if (problem == null) problem = error; else problem.addSuppressed(error); }
+        if (!live.getAsBoolean()) return lost();
         return new Outcome(Disposition.APPLIED, completed, used, Collections.emptyList(),
             completed ? "容器内容填充完成" : "宿主仅接受部分内容，保留已插入部分", problem);
     }

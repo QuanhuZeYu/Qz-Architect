@@ -29,7 +29,8 @@ public final class InventoryConstruction {
             SemanticValue.property("owner", SemanticValue.text(target.interpretation.identity)));
         if (inventory != null) value = SemanticFields.with(value, "inventory", inventory);
         if (record != null) value = SemanticFields.with(value, "record_item", record);
-        return new ContentRecord(new RecordRef(ContentRecord.ANNEX, target.ref.id), CONTRACT, value);
+        return new ContentRecord(ContentRecord.ENTITY.equals(target.ref.partition) ? target.ref
+            : new RecordRef(ContentRecord.ANNEX, target.ref.id), CONTRACT, value);
     }
 
     public static Target target(Target owner, ContentRecord record) {

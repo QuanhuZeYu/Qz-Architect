@@ -49,14 +49,22 @@ final class StaticInstanceDemandSelection extends InstanceDemandSelection {
             BuildJob.Completion own = entities.pin(target);
             if (own == null) throw new IOException("实体完成页工作集不足");
             try {
-                if (own.done()) return Resolution.empty();
-                if (own.uncertainState()) { needsDynamicCheck = true; return full.uncertain(); }
+                club.heiqi.qz_architect.core.content.ContentRecord inventory = club.heiqi.qz_architect.content.vanilla.InventoryConstruction.inline(target);
+                int contentsState = 0;
+                if (inventory != null) {
+                    BuildJob.Completion content = entities.pin(club.heiqi.qz_architect.content.vanilla.InventoryConstruction.target(target, inventory));
+                    if (content == null) throw new IOException("实体内容完成页工作集不足");
+                    try { contentsState = content.done() ? 2 : content.uncertainState() ? 1 : 0; } finally { content.close(); }
+                }
+                Resolution remaining = InventoryDemand.remaining(full, own.done(), contentsState == 2);
+                if (own.done() && (inventory == null || contentsState == 2)) return remaining;
+                if (own.uncertainState() || contentsState == 1) { needsDynamicCheck = true; return remaining.uncertain(); }
                 if (!full.resolved || target.interpretation == null || !target.interpretation.semanticComplete
                     || target.interpretation.problem != null && !target.interpretation.problem.isEmpty()) {
                     unsupported++;
-                    return full.uncertain();
+                    return remaining.uncertain();
                 }
-                return full;
+                return remaining;
             } finally { own.close(); }
         }
         if (progress == null) progress = new CompletionPages(progressPath, facts, false);

@@ -29,8 +29,11 @@ public final class ForgePlaceableEntityInput implements ContentSemantics.InputMa
         "platform", "game_version", "identity", "entity_class", "data"));
 
     @Override public boolean accepts(ContentRecord record) {
-        return ContentRecord.ENTITY.equals(record.ref.partition)
-            && (record.contract.equals("qz:entity") || record.contract.equals("forge:entity_source"));
+        if (!ContentRecord.ENTITY.equals(record.ref.partition)
+            || !(record.contract.equals("qz:entity") || record.contract.equals("forge:entity_source"))) return false;
+        SemanticValue data = SemanticFields.get(record.value, "data");
+        SemanticValue source = record.contract.equals("forge:entity_source") ? data : SemanticFields.get(data, "source");
+        return contract(SemanticFields.text(source, "identity"), SemanticFields.text(source, "entity_class")) != null;
     }
     @Override public ContentRecord project(ContentRecord record, ContentRecord context) throws IOException {
         SemanticValue old = SemanticFields.get(record.value, "data"), source = SemanticFields.get(old, "source");

@@ -51,7 +51,8 @@ public final class ForgeEntityConstruction implements ConstructionCapability {
             return new Plan(Result.of(Status.CONFLICT, "实体目标占用、支撑或已有内容冲突，保留现场"), null);
         try {
             Action action = new Action(Operation.ENTITY, Collections.singletonList(new Placement(actual.target,
-                value.identity, value.state, false, actual)), false, ForgePlaceableEntityInput.materials(value), Collections.emptyList());
+                value.identity, value.state, false, actual)), false, ForgeVehicleConstruction.accepts(actual.target)
+                    ? club.heiqi.qz_architect.platform.forge.content.ForgeVehicleInput.materials(value) : ForgePlaceableEntityInput.materials(value), Collections.emptyList());
             return new Plan(Result.of(Status.NEEDED, "安装可生存实体"), action);
         } catch (IOException gap) {
             return new Plan(Result.of(Status.UNSUPPORTED, gap.getMessage()), null);
@@ -102,7 +103,7 @@ public final class ForgeEntityConstruction implements ConstructionCapability {
         return entity;
     }
 
-    static int[] region(EntityHanging entity) {
+    static int[] region(Entity entity) {
         AxisAlignedBB box = entity.boundingBox;
         // 查询直接遍历已持有Chunk中的分段列表；覆盖MAX_ENTITY_RADIUS，避免漏掉跨chunk大实体。
         double radius = Math.max(1, net.minecraft.world.World.MAX_ENTITY_RADIUS);
@@ -111,6 +112,7 @@ public final class ForgeEntityConstruction implements ConstructionCapability {
     }
 
     static boolean prepare(WorldServer world, Target target, ForgeConstructionChunks chunks, long deadline) throws IOException {
+        if (ForgeVehicleConstruction.accepts(target)) return ForgeVehicleConstruction.prepare(world, target, chunks, deadline);
         if (target.interpretation == null || !target.interpretation.semanticComplete) return true;
         return chunks.retainRegions(Collections.singletonList(region(create(world, target))), deadline);
     }
@@ -133,7 +135,7 @@ public final class ForgeEntityConstruction implements ConstructionCapability {
         catch (IllegalAccessException failure) { throw new IOException("实体只读行为字段访问失败", failure); }
     }
 
-    private static boolean normalBehavior(EntityHanging entity) throws IOException {
+    static boolean normalBehavior(Entity entity) throws IOException {
         if (entity.isEntityInvulnerable()) return false;
         Object data = read(CUSTOM_DATA, entity), extensions = read(EXTENSIONS, entity);
         if (data != null && !((NBTTagCompound) data).hasNoTags() || !((java.util.Map<?, ?>) extensions).isEmpty()) return false;
@@ -172,6 +174,7 @@ public final class ForgeEntityConstruction implements ConstructionCapability {
 
     /** 观察只消费已存在区块；数量超过限额保持未知，不创建整世界实体列表。 */
     static Actual observe(WorldServer world, Target target, ForgeConstructionChunks chunks, boolean loadedOnly) throws IOException {
+        if (ForgeVehicleConstruction.accepts(target)) return ForgeVehicleConstruction.observe(world, target, chunks, loadedOnly);
         if (target.interpretation == null || !target.interpretation.semanticComplete) return new Actual(target, "qz:unknown_entity",
             SemanticValue.properties(), 0, false, false, Collections.emptyList(), false,
             target.interpretation == null ? "实体缺少正式解释" : target.interpretation.problem);
@@ -237,7 +240,7 @@ public final class ForgeEntityConstruction implements ConstructionCapability {
             snapshot, 0, false, supported, Collections.emptyList(), intersecting == 0 && !collision);
     }
 
-    private static boolean usable(EntityHanging entity, ForgeConstructionChunks chunks, java.util.function.BooleanSupplier live) throws IOException {
+    static boolean usable(Entity entity, ForgeConstructionChunks chunks, java.util.function.BooleanSupplier live) {
         if (!live.getAsBoolean()) return false;
         int[] area = region(entity);
         for (int x = area[0]; x <= area[2]; x++) for (int z = area[1]; z <= area[3]; z++)
@@ -252,6 +255,7 @@ public final class ForgeEntityConstruction implements ConstructionCapability {
 
     static Outcome execute(WorldServer world, Action action, ForgeConstructionChunks chunks,
         java.util.function.BooleanSupplier live) throws IOException {
+        if (ForgeVehicleConstruction.accepts(action.target)) return ForgeVehicleConstruction.execute(world, action, chunks, live);
         Actual current = observe(world, action.target, chunks, false);
         if (!current.problem.isEmpty() || !current.replaceable || !current.solidSupport
             || !Objects.equals(current.state, action.expected.state))

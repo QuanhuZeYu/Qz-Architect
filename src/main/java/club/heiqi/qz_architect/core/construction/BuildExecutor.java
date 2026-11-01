@@ -94,7 +94,10 @@ final class BuildExecutor {
                 placedActions = Math.incrementExact(placedActions);
             } else listener.blocked(ConstructionData.Status.CONFLICT, item, outcome.reason);
             if (outcome.problem != null) listener.problem(item, outcome.problem);
-        } finally { measurement.operation(started, 0, complete, plan.action.placements.size(), item.target); }
+        } finally {
+            measurement.operation(started, plan.action.operation == ConstructionCapability.Operation.ENTITY ? 2 : 0,
+                complete, plan.action.placements.size(), item.target);
+        }
         return true;
     }
 

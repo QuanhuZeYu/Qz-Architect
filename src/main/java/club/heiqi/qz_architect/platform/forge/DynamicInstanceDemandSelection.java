@@ -224,6 +224,8 @@ public final class DynamicInstanceDemandSelection extends InstanceDemandSelectio
 
     private Resolution inspectContents(ConstructionData.Target target, Resolution full, ConstructionData.Actual actual) throws IOException {
         // 按需求等价事实归一并沿稳定坐标顺序生成指纹；不同异物的相同冲突无需重复发布。
+        club.heiqi.qz_architect.storage.binary.ValueCodec.writeText(inventoryFacts, target.ref.partition);
+        inventoryFacts.writeLong(target.ref.id);
         inventoryFacts.writeLong(target.x); inventoryFacts.writeLong(target.y); inventoryFacts.writeLong(target.z);
         club.heiqi.qz_architect.storage.binary.ValueCodec.writeText(inventoryFacts, actual.identity);
         club.heiqi.qz_architect.storage.binary.ValueCodec.writeText(inventoryFacts, actual.problem);
