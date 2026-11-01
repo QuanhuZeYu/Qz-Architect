@@ -28,7 +28,8 @@ import club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent;
 
 /** 已安装精确替换件的宿主合同；来源owner/train保真保存，装配身份由当前玩家和原模组正常生命周期建立。 */
 public final class ForgeRailcraftCarts {
-    private static final String RC = "Railcraft", RC_VERSION = "9.17.31", BOTANIA = "Botania", BOTANIA_VERSION = "1.13.37";
+    // 精确版本取FML ModContainer.getVersion()；mcmod.info的数值版不能替代宿主实际的GTNH完整版本。
+    private static final String RC = "Railcraft", RC_VERSION = "9.17.31", BOTANIA = "Botania", BOTANIA_VERSION = "1.13.37-GTNH";
     private static final String[] SOURCES = { "Boat", "MinecartRideable", "MinecartChest", "MinecartFurnace", "MinecartTNT", "MinecartHopper" };
     private static final Class<?>[] VANILLA = { EntityBoat.class, EntityMinecartEmpty.class, EntityMinecartChest.class,
         EntityMinecartFurnace.class, EntityMinecartTNT.class, EntityMinecartHopper.class };
