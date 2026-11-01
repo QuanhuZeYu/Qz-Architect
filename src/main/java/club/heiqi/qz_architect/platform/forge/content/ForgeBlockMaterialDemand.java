@@ -154,15 +154,11 @@ public final class ForgeBlockMaterialDemand {
         if (content == null) return Resolution.unresolved();
         List<MaterialDemand.Row> rows = new ArrayList<>();
         for (Material material : content.materials)
-            rows.add(new MaterialDemand.Row(material.identity, material.damage, material.count));
+            rows.add(new MaterialDemand.Row(material.identity, material.damage, material.count, material.data()));
         List<MaterialDemand.Row> additional = new ArrayList<>();
         boolean inventoryResolved = true;
-        for (String field : new String[] { "ordinary_inventory", "inventory" }) {
-            if (field.equals("ordinary_inventory")
-                && club.heiqi.qz_architect.core.content.SemanticFields.flag(content.state, "inventory_external"))
-                continue;
-            club.heiqi.qz_architect.core.content.SemanticValue inventory = club.heiqi.qz_architect.core.content.SemanticFields
-                .get(content.state, field);
+        {
+            club.heiqi.qz_architect.core.content.SemanticValue inventory = club.heiqi.qz_architect.content.vanilla.InventoryConstruction.inventory(content.state);
             if (inventory != null) {
                 Resolution result = club.heiqi.qz_architect.content.vanilla.InventoryMaterialDemand
                     .resolveInventory(inventory, ForgeInventoryMaterialItems::resolve);

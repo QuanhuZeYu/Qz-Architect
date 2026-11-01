@@ -38,6 +38,8 @@ final class MaterialTrackingView {
     }
 
     private static String verification(PanelText text, MaterialPreparation.Page page) {
-        return text.text("materials_verification", page.unverified, page.unloaded, page.conflicts, page.unsupported);
+        String result = text.text("materials_verification", page.unverified, page.unloaded, page.conflicts, page.unsupported);
+        return page.tracking == Tracking.STATIC && page.complete && page.unverified > 0
+            ? result + " · " + text.text("materials_static_verify_hint") : result;
     }
 }

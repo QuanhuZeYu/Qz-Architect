@@ -30,13 +30,13 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
     private final WorldServer world;
     private final BooleanSupplier locked;
     private final String target;
-    private MaterialDemandService.Subscription reading;
+    private MaterialDemandService.Subscription reading, inventoryCheck;
     private InstanceDemandSelection selection;
     private MaterialDemandService.PreparedPage latest;
     private Consumer<Outcome<MaterialPreparation.Page>> reply;
     private String query;
     private MaterialPreparation.Filter filter;
-    private long containerRevision = -1, nextOverlay;
+    private long containerRevision = -1, nextOverlay, nextInventoryCheck;
     private boolean finished, observing, inFlight, stalePublished, resetting, resetPage;
     private QueryProbe probe;
 
@@ -164,6 +164,20 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
                 || !latest.current() && !stalePublished)) {
                 publish(page());
             }
+            if (inventoryCheck == null && !inFlight && latest != null && latest.current()
+                && selection instanceof DynamicInstanceDemandSelection
+                && ((DynamicInstanceDemandSelection) selection).inventories() && now >= nextInventoryCheck) {
+                DynamicInstanceDemandSelection baseline = (DynamicInstanceDemandSelection) selection;
+                nextInventoryCheck = now + OVERLAY_NANOS;
+                boolean[] completed = { false };
+                MaterialDemandService.Subscription checking = demands.recheckInventory(card, fixed, world, progressRoot, baseline, outcome -> {
+                    completed[0] = true;
+                    inventoryCheck = null;
+                    nextInventoryCheck = System.nanoTime() + OVERLAY_NANOS;
+                    if (!finished && selection == baseline && (!outcome.success() || outcome.value)) baseline.invalidateHost();
+                });
+                inventoryCheck = completed[0] ? null : checking;
+            }
             if (!inFlight && latest != null && !latest.current() && selection != null && selection.progressReady()) {
                 selection.invalidateHost();
                 selection = null;
@@ -246,6 +260,8 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
         finished = true;
         if (reading != null) reading.close();
         reading = null;
+        if (inventoryCheck != null) inventoryCheck.close();
+        inventoryCheck = null;
         if (selection != null) selection.retireHost();
         if (probe != null && ArchitectDiagnostics.debugEnabled()) probe.finish();
         latest = null;

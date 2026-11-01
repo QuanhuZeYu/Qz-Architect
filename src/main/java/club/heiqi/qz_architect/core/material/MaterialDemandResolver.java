@@ -26,6 +26,9 @@ public final class MaterialDemandResolver {
         default String basis() { return key(); }
         Resolution select(ContentReader reader, long x, long y, long z, Unit unit, Resolution full) throws IOException;
         default Resolution extra(Resolution full) { return full.rows.isEmpty() ? full : full.uncertain(); }
+        default Resolution extra(ContentReader reader, ContentRecord record, Resolution full) throws IOException {
+            return extra(full);
+        }
         default boolean waiting() { return false; }
         default Resolution poll() { return null; }
         default boolean pending() { return false; }
@@ -33,6 +36,8 @@ public final class MaterialDemandResolver {
         default void finished() {}
         default boolean invalid() { return false; }
         club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking tracking();
+        /** 单元已有异常执行事实，尚需所属观察系统确认真实剩余量。 */
+        default long unverified() { return 0; }
         default long unloaded() { return 0; }
         default long conflicts() { return 0; }
         default long unsupported() { return 0; }

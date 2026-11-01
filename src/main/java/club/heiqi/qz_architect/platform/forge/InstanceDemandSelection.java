@@ -88,11 +88,45 @@ abstract class InstanceDemandSelection implements MaterialDemandResolver.Selecti
                     target.semanticBytes, target.interpretation) : target;
         Resolution contextual = resolver.resolveAt(reader, x, y, z,
             new Unit(unit.content, Collections.emptyList(), materialTarget));
-        if (!contextual.additional.isEmpty()) contextual = contextual.uncertain();
         return select(target, contextual);
     }
 
     protected abstract Resolution select(ConstructionData.Target target, Resolution full) throws IOException;
+
+    @Override
+    public final Resolution extra(ContentReader reader, club.heiqi.qz_architect.core.content.ContentRecord record,
+        Resolution full) throws IOException {
+        if (!club.heiqi.qz_architect.content.vanilla.VanillaContracts.INVENTORY.equals(record.contract)) return extra(full);
+        if (!accepts()) return null;
+        long x = club.heiqi.qz_architect.core.content.SemanticFields.get(record.value, "x").bits();
+        long y = club.heiqi.qz_architect.core.content.SemanticFields.get(record.value, "y").bits();
+        long z = club.heiqi.qz_architect.core.content.SemanticFields.get(record.value, "z").bits();
+        ConstructionData.Prepared prepared = preparation.prepare(reader,
+            new ConstructionData.Target(x, y, z, reader.cellReference(x, y, z)), MAX_BYTES,
+            ConstructionPreparation.TARGET_BYTES, content.semantics(), facts.transform, System.nanoTime() + 2_000_000L);
+        readingPreparation = prepared.targets.isEmpty();
+        if (readingPreparation) {
+            if (prepared.minimum > MAX_BYTES) throw new IOException("单个库存解释超过有界工作集");
+            return null;
+        }
+        ConstructionData.Target owner = prepared.targets.get(0);
+        if (owner.x != x || owner.y != y || owner.z != z) {
+            ConstructionData.Target found = null;
+            for (ConstructionData.Target member : owner.members)
+                if (member.x == x && member.y == y && member.z == z) found = member;
+            if (found == null) throw new IllegalStateException("库存材料解释丢失来源格位");
+            owner = found;
+        }
+        String identity = owner.interpretation == null ? owner.content.contract : owner.interpretation.identity;
+        club.heiqi.qz_architect.core.content.ContentRecord inventory = new club.heiqi.qz_architect.core.content.ContentRecord(
+            record.ref, club.heiqi.qz_architect.content.vanilla.InventoryConstruction.CONTRACT,
+            club.heiqi.qz_architect.core.content.SemanticValue.properties(
+                club.heiqi.qz_architect.core.content.SemanticValue.property("owner", club.heiqi.qz_architect.core.content.SemanticValue.text(identity)),
+                club.heiqi.qz_architect.core.content.SemanticValue.property("inventory", club.heiqi.qz_architect.core.content.SemanticFields.get(record.value, "data"))));
+        return selectContents(club.heiqi.qz_architect.content.vanilla.InventoryConstruction.target(owner, inventory), full);
+    }
+
+    protected abstract Resolution selectContents(ConstructionData.Target target, Resolution full) throws IOException;
 
     @Override
     public final Resolution extra(Resolution full) {
@@ -102,7 +136,9 @@ abstract class InstanceDemandSelection implements MaterialDemandResolver.Selecti
     }
 
     @Override
-    public final void finished() { finished = true; }
+    public final void finished() { observationsFinished(); finished = true; }
+
+    protected void observationsFinished() {}
 
     void pump(long deadline) { if (closed) closeHost(); }
 

@@ -74,9 +74,13 @@ final class BuildExecutor {
             try { outcome = source.execute(plan.action); }
             catch (ConstructionFailure failure) { throw failure; }
             catch (IOException | RuntimeException error) {
+                if (item.completion != null) item.completion.uncertain();
                 listener.problem(item, new IOException("安装动作异常，保留预扣并继续后续项目", error));
                 return true;
             }
+            if (item.completion != null && (outcome.disposition == ConstructionCapability.Disposition.UNKNOWN
+                || outcome.disposition == ConstructionCapability.Disposition.APPLIED && !outcome.completed))
+                item.completion.uncertain();
             if (outcome.disposition == ConstructionCapability.Disposition.UNKNOWN) {
                 listener.problem(item, new IOException("安装动作回执不完整，保留预扣并继续后续项目：" + outcome.reason));
                 return true;

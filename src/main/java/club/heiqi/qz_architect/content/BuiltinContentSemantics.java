@@ -135,6 +135,10 @@ public final class BuiltinContentSemantics {
         if ((upright || (identity.equals("minecraft:dirt") && SemanticFields.integer(state, "variant", 0) == 2))
             && SemanticFields.get(state, "up") == null)
             state = SemanticFields.with(state, "up", SemanticValue.text("up"));
+        if (identity.equals("minecraft:beacon"))
+            state = club.heiqi.qz_architect.content.vanilla.VanillaBeaconEffects.defaults(state);
+        if (club.heiqi.qz_architect.content.vanilla.VanillaSignText.sign(identity))
+            state = club.heiqi.qz_architect.content.vanilla.VanillaSignText.normalize(state);
         if (SemanticFields.get(state, "block_entity") == null)
             state = SemanticFields.with(state, "block_entity", SemanticValue.bool(VanillaSpatialContracts.blockEntity(identity)));
         return state;

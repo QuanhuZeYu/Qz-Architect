@@ -195,7 +195,9 @@ final class MaterialDemandComputation implements AutoCloseable {
                     ContentRecord record = processedExtras < body.attachmentCount() ? body.attachment(processedExtras)
                         : body.entity(processedExtras - body.attachmentCount());
                     Resolution full = resolver.resolve(new Unit(record, Collections.emptyList()));
-                    accept(selection == null ? full : selection.extra(full));
+                    Resolution selected = selection == null ? full : selection.extra(body, record, full);
+                    if (selected == null) break;
+                    accept(selected);
                     processedExtras++;
                     continue;
                 }

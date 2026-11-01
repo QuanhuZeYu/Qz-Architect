@@ -33,10 +33,10 @@ final class PreviewSection {
     private PreviewSession session;
     private int[] basis;
     private double wx, wy, wz;
-    private long cameraX = Long.MIN_VALUE, cameraY, cameraZ, completionRevision = -1;
+    private long completionRevision = -1;
     private PreviewSession.Mode mode;
     private int vertexBuffer, indexBuffer, indexCount;
-    private boolean indicesDirty, reversed;
+    private boolean indicesDirty, reversed, orderChanged;
     double distance;
     float opacity;
 
@@ -167,24 +167,41 @@ final class PreviewSection {
     void advanceOrder(long deadline) {
         if (indicesDirty) return;
         if (phase == 0) {
-            long x = (long) Math.floor(lx), y = (long) Math.floor(ly), z = (long) Math.floor(lz);
-            if (x == cameraX && y == cameraY && z == cameraZ && mode == session.mode) {
+            // 面距离依赖真实局部坐标，格内移动也能换序；在途工作冻结起点，结束后再吸收新位置。
+            if (lx == sortX && ly == sortY && lz == sortZ && mode == session.mode) {
                 if (mode != PreviewSession.Mode.BLOCKS || completionRevision == session.completionRevision) return;
                 beginFilter();
             } else {
-                cameraX = x;
-                cameraY = y;
-                cameraZ = z;
-                mode = session.mode;
                 sortX = lx;
                 sortY = ly;
                 sortZ = lz;
                 cursor = 0;
-                activeFaces = 0;
-                phase = 1;
+                if (mode == session.mode) {
+                    orderChanged = false;
+                    phase = 4;
+                } else {
+                    mode = session.mode;
+                    activeFaces = 0;
+                    phase = 1;
+                }
             }
         }
         while (System.nanoTime() < deadline) {
+            if (phase == 4) {
+                if (cursor < activeFaces) {
+                    OrderedFace face = order[cursor];
+                    face.distance = squared(face.x - sortX, face.y - sortY, face.z - sortZ);
+                    if (cursor > 0 && order[cursor - 1].distance < face.distance) orderChanged = true;
+                    cursor++;
+                    continue;
+                }
+                // 相邻距离仍远到近就复用原索引；细微移动不必触发归并与 GPU 上传。
+                if (!orderChanged) {
+                    phase = 0;
+                    if (mode != PreviewSession.Mode.BLOCKS || completionRevision == session.completionRevision) return;
+                    beginFilter();
+                } else beginSort();
+            }
             if (phase == 1) {
                 if (cursor < candidates.length) {
                     OrderedFace face = candidates[cursor++];
@@ -194,10 +211,7 @@ final class PreviewSection {
                     order[activeFaces++] = face;
                     continue;
                 }
-                width = 1;
-                left = 0;
-                k = -1;
-                phase = 2;
+                beginSort();
             }
             if (phase == 2) {
                 if (width >= activeFaces) {
@@ -243,6 +257,13 @@ final class PreviewSection {
                 return;
             }
         }
+    }
+
+    private void beginSort() {
+        width = 1;
+        left = 0;
+        k = -1;
+        phase = 2;
     }
 
     private void beginFilter() {

@@ -438,6 +438,7 @@ qz_architect.tools.materials_perspective=Material demand view
 qz_architect.tools.materials_return_current=Return to current demand
 qz_architect.tools.materials_demand_hint=Current demand follows the selected construction and material mode, minus stored materials.
 qz_architect.tools.materials_filter=Material filter
+qz_architect.tools.materials_static_verify_hint=静态需求仍有未确定项；切换动态模式核对容器实际缺口后再补料。
 qz_architect.tools.materials_initial=Material demand will appear here after loading.
 qz_architect.tools.materials_reset_filter=Clear filter
 qz_architect.tools.materials_retry=Reload materials

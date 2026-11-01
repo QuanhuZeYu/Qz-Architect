@@ -68,6 +68,9 @@ public final class VanillaMaterialSemantics {
             case "redstone_wire":
                 item = "minecraft:redstone";
                 break;
+            case "tripwire":
+                item = "minecraft:string";
+                break;
             case "unpowered_repeater":
             case "powered_repeater":
                 item = "minecraft:repeater";
@@ -139,8 +142,11 @@ public final class VanillaMaterialSemantics {
             case "wooden_slab":
                 damage = variant & 7;
                 break;
-            case "planks":
             case "sapling":
+                // 生长检查位属于方块状态，背包树苗只携带树种。
+                damage = variant & 7;
+                break;
+            case "planks":
             case "sand":
             case "wool":
             case "stained_glass":
@@ -166,6 +172,10 @@ public final class VanillaMaterialSemantics {
             if (plant != null && !plant.isEmpty())
                 materials.add(new Material(plant, SemanticFields.integer(state, "pot_damage", 0), 1));
         }
+        String primary = SemanticFields.text(state, "beacon_primary"), secondary = SemanticFields.text(state, "beacon_secondary");
+        if (name.equals("beacon") && (primary != null && !primary.isEmpty() || secondary != null && !secondary.isEmpty()))
+            // 捕获不保存已消费的支付物；配置使用一种明确、可取得的原版支付材料。
+            materials.add(new Material("minecraft:iron_ingot", 0, 1));
         if (name.equals("cauldron") && variant > 0) {
             materials.add(new Material("minecraft:water_bucket", 0, 1));
             returned.add(new Material("minecraft:bucket", 0, 1));

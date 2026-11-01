@@ -993,7 +993,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
 
     private void createMaterials(UUID id, InstanceFacts fixed, String key, long amount, long revision,
         Consumer<Outcome<club.heiqi.qz_architect.core.instance.Materials.Result>> reply) {
-        InstanceDemandSelection selection = materialDemands.selection(fixed,
+        InstanceDemandSelection selection = materialDemands.selectionForSupply(fixed,
             server.worldServerForDimension(fixed.dimension), progressRoot);
         try {
             new CreativeMaterialSupply(materialDemands, materialData, scheduler, () -> {
@@ -1040,7 +1040,7 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         }
         try {
             java.util.List<MaterialDemand.Row> candidates = materialSupply.candidates(owner());
-            InstanceDemandSelection selection = materialDemands.selection(fixed,
+            InstanceDemandSelection selection = materialDemands.selectionForSupply(fixed,
                 server.worldServerForDimension(fixed.dimension), progressRoot);
             materialDemands.matching(library.file(fixed.content.id), fixed.content, selection, candidates, outcome -> {
                 if (!outcome.success()) {

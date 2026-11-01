@@ -32,15 +32,18 @@ public final class ForgeConstructionFactory {
         ConstructionMaterials stock = new ConstructionMaterials(
             container,
             material -> new MaterialContainer.Key(
-                ForgeMaterialItems.key(material.identity, material.damage, null),
+                ForgeMaterialItems.key(material.identity, material.damage, material.data()),
                 material.identity,
                 material.damage,
-                null));
+                material.data()));
         ForgeConstructionWorld source = new ForgeConstructionWorld(
             facts,
             world,
             club.heiqi.qz_architect.core.construction.ConstructionStatus.Mode.SURVIVAL,
             content);
+        club.heiqi.qz_architect.core.content.ContentRegistry<club.heiqi.qz_architect.core.construction.ConstructionData.Capability> capabilities = content.construction(facts.transform);
+        capabilities.register(club.heiqi.qz_architect.content.vanilla.InventoryConstruction.CONTRACT,
+            "qz:inventory", null, new ForgeInventoryConstruction());
         String context = "instance=" + facts.id
             + " round="
             + progress.snapshot().round
@@ -60,9 +63,9 @@ public final class ForgeConstructionFactory {
             new ConstructionBackend(
                 facts,
                 library,
-                content.construction(facts.transform),
+                capabilities,
                 source.maximumCellBytes(),
-                java.util.Collections.singleton("forge:creative_block_source"),
+                new java.util.HashSet<>(java.util.Arrays.asList("forge:creative_block_source", "forge:block_source")),
                 content.semantics(),
                 message -> ServerRuntime.LOG.info("[construction-content] " + message))
                     .completionPath(facts.construction.tracking == club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking.STATIC

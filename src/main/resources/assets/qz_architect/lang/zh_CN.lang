@@ -438,6 +438,7 @@ qz_architect.tools.materials_perspective=材料需求视角
 qz_architect.tools.materials_return_current=返回当前需求
 qz_architect.tools.materials_demand_hint=按所选施工与材料模式计算当前需求，并扣除实例库存。
 qz_architect.tools.materials_filter=材料筛选
+qz_architect.tools.materials_static_verify_hint=静态需求仍有未确定项；切换动态模式核对容器实际缺口后再补料。
 qz_architect.tools.materials_initial=读取材料后将在此显示需求。
 qz_architect.tools.materials_reset_filter=清除筛选
 qz_architect.tools.materials_retry=重新读取材料

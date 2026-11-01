@@ -343,7 +343,7 @@ public final class PreviewBackend {
     }
 
     private final List<Mesh> previousCandidates = new ArrayList<>();
-    private long sortedX = Long.MIN_VALUE, sortedY, sortedZ;
+    private double sortedX = Double.NaN, sortedY, sortedZ;
     private long viewRevision;
     private int viewWidth, viewHeight;
     private float viewFov;
@@ -392,16 +392,19 @@ public final class PreviewBackend {
                 }
             }
             preparationDeadline = deadline;
-            long x = (long) Math.floor(cx), y = (long) Math.floor(cy), z = (long) Math.floor(cz);
-            if (moved || x != sortedX || y != sortedY || z != sortedZ || !commands.equals(previousCandidates)) {
+            boolean candidatesChanged = !commands.equals(previousCandidates);
+            if (candidatesChanged) {
                 drawCommands.clear();
                 drawCommands.addAll(commands);
-                sortCommands();
                 previousCandidates.clear();
                 previousCandidates.addAll(commands);
-                sortedX = x;
-                sortedY = y;
-                sortedZ = z;
+            }
+            // 分区距离也随格内位移变化；实例变换由 prepare 的返回值单独触发失效。
+            if (candidatesChanged || moved || cx != sortedX || cy != sortedY || cz != sortedZ) {
+                sortCommands();
+                sortedX = cx;
+                sortedY = cy;
+                sortedZ = cz;
             }
             state.run(sceneDraw);
         } finally {
@@ -412,9 +415,12 @@ public final class PreviewBackend {
         }
     }
 
-    /** 原地最小堆输出远到近顺序，复用列表存储。 */
+    /** 相邻距离没有逆序时复用原顺序；否则原地最小堆输出远到近顺序，复用列表存储。 */
     private void sortCommands() {
-        int size = drawCommands.size();
+        int size = drawCommands.size(), ordered = 1;
+        while (ordered < size
+            && drawCommands.get(ordered - 1).section.distance >= drawCommands.get(ordered).section.distance) ordered++;
+        if (ordered >= size) return;
         for (int i = size / 2 - 1; i >= 0; i--) siftCommands(i, size);
         for (int end = size - 1; end > 0; end--) {
             Mesh first = drawCommands.get(0);

@@ -78,6 +78,12 @@ public final class CompletionPages implements AutoCloseable {
     }
 
     public static Revision observe(Path root, InstanceFacts facts) { return observe(file(root, facts)); }
+    public static Revision observeContents(Path root, InstanceFacts facts) { return observe(contentsFile(file(root, facts))); }
+
+    /** 内容完成与主体完成沿相同位图合同独立保存，既有主体文件保持原样。 */
+    public static Path contentsFile(Path placement) {
+        return placement.resolveSibling(placement.getFileName().toString() + ".contents");
+    }
 
     private final Path path;
     private Owner owner;
@@ -85,6 +91,7 @@ public final class CompletionPages implements AutoCloseable {
     private volatile boolean closed;
     private IOException closeFailure;
     private final long cells, sy, sz;
+    private final boolean contentStates;
     private final boolean writable;
     private final FileChannel file;
     private final Map<Long, Page> pages = new LinkedHashMap<>(32, .75f, true);
@@ -116,10 +123,20 @@ public final class CompletionPages implements AutoCloseable {
     }
 
     public CompletionPages(Path path, InstanceFacts facts, boolean writable, Runnable released) throws IOException {
+        this(path, facts, writable, released, false);
+    }
+
+    /** 新内容页每格用两个既有完成位表达完成与待核对；主体页布局保持原样。 */
+    public static CompletionPages contents(Path path, InstanceFacts facts, boolean writable, Runnable released) throws IOException {
+        return new CompletionPages(path, facts, writable, released, true);
+    }
+
+    private CompletionPages(Path path, InstanceFacts facts, boolean writable, Runnable released, boolean contentStates) throws IOException {
+        this.contentStates = contentStates;
         this.released = released;
         this.writable = writable;
         this.path = path.toAbsolutePath().normalize();
-        cells = Math.multiplyExact(Math.multiplyExact(facts.sizeX, facts.sizeY), facts.sizeZ);
+        cells = Math.multiplyExact(Math.multiplyExact(Math.multiplyExact(facts.sizeX, facts.sizeY), facts.sizeZ), contentStates ? 2L : 1L);
         sy = facts.sizeY;
         sz = facts.sizeZ;
         if (!writable && !Files.exists(path)) {
@@ -165,6 +182,7 @@ public final class CompletionPages implements AutoCloseable {
 
     private long ordinal(long x, long y, long z) {
         long value = Math.addExact(Math.multiplyExact(Math.addExact(Math.multiplyExact(x, sy), y), sz), z);
+        value = Math.multiplyExact(value, contentStates ? 2L : 1L);
         if (x < 0 || y < 0 || z < 0 || y >= sy || z >= sz || value >= cells)
             throw new IllegalArgumentException("完成格位越界");
         return value;
@@ -217,14 +235,28 @@ public final class CompletionPages implements AutoCloseable {
                     return true;
                 }
             }
-            @Override
-            public void complete() {
+            @Override public boolean uncertainState() {
+                if (!contentStates) return false;
+                synchronized (held) {
+                    for (int n = 0; n < held.size(); n++) {
+                        int bit = bits.get(n) + 1;
+                        Page page = held.get(n);
+                        synchronized (page) {
+                            if ((page.bytes[bit / 8] & (1 << (bit % 8))) != 0) return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+            @Override public void uncertain() { if (contentStates) mark(1); }
+            @Override public void complete() { mark(0); }
+            private void mark(int offset) {
                 synchronized (held) {
                     if (!writable || released) throw new IllegalStateException("完成页未持有写入资格");
                     if (owner.failed || closed) throw new IllegalStateException("完成页保存状态已失效");
                     boolean changed = false;
                     for (int n = 0; n < held.size(); n++) {
-                        int bit = bits.get(n);
+                        int bit = bits.get(n) + offset;
                         Page page = held.get(n);
                         synchronized (page) {
                             if ((page.bytes[bit / 8] & (1 << (bit % 8))) != 0) continue;

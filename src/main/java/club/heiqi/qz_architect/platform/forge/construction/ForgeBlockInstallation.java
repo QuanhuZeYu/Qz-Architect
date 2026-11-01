@@ -86,7 +86,13 @@ final class ForgeBlockInstallation {
         NBTTagCompound fresh = new NBTTagCompound();
         tile.writeToNBT(fresh);
         boolean changed = false;
-        if (identity.equals("minecraft:flower_pot")) {
+        if (club.heiqi.qz_architect.content.vanilla.VanillaSignText.sign(identity)) {
+            club.heiqi.qz_architect.platform.forge.content.ForgeSignText.write(fresh, state);
+            changed = true;
+        } else if (identity.equals("minecraft:beacon")) {
+            club.heiqi.qz_architect.platform.forge.content.ForgeBeaconEffects.write(fresh, state);
+            changed = true;
+        } else if (identity.equals("minecraft:flower_pot")) {
             String item = text(state, "pot_item");
             Object value = item == null || item.isEmpty() ? null : Item.itemRegistry.getObject(item);
             if (item != null && !item.isEmpty()

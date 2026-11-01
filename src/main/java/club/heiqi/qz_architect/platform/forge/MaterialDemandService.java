@@ -48,13 +48,24 @@ final class MaterialDemandService implements AutoCloseable {
 
     InstanceDemandSelection selection(club.heiqi.qz_architect.core.instance.InstanceFacts facts,
         net.minecraft.world.WorldServer world, Path progressRoot) {
+        return selection(facts, world, progressRoot, false);
+    }
+
+    InstanceDemandSelection selectionForSupply(club.heiqi.qz_architect.core.instance.InstanceFacts facts,
+        net.minecraft.world.WorldServer world, Path progressRoot) {
+        return selection(facts, world, progressRoot, facts.construction.tracking
+            == club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking.DYNAMIC);
+    }
+
+    private InstanceDemandSelection selection(club.heiqi.qz_architect.core.instance.InstanceFacts facts,
+        net.minecraft.world.WorldServer world, Path progressRoot, boolean fresh) {
         selections.removeIf(value -> {
             if (!value.closed()) return false;
             value.closeHost();
             return true;
         });
         // 已完成快照归有界缓存拥有；搜索、分页、补料与重新打开页面复用同一事实依据。
-        for (InstanceDemandSelection value : selections) if (value.reusable(facts, progressRoot)) return value;
+        if (!fresh) for (InstanceDemandSelection value : selections) if (value.reusable(facts, progressRoot)) return value;
         // 已完成轮次只保留有界缓存的失效监听，扫描用途额度只计算在途流。
         int scanning = 0;
         for (InstanceDemandSelection value : selections) if (value.scanning()) scanning++;
@@ -100,13 +111,11 @@ final class MaterialDemandService implements AutoCloseable {
         blocks.refresh(resolver);
         InventoryMaterialDemand
             .register(resolver, club.heiqi.qz_architect.platform.forge.content.ForgeInventoryMaterialItems::resolve);
-        // 创造复原来源附件承载主体凭据，材料需求由主体解释。
-        resolver.register(
-            club.heiqi.qz_architect.core.content.ContentRecord.ANNEX,
-            "forge:creative_block_source",
-            "qz:forge",
-            null,
-            unit -> MaterialDemandResolver.Resolution.empty());
+        // 两种 ANNEX 来源都是主体凭据；SOURCE 同名记录仍由主体材料能力解释。
+        for (String contract : new String[] { "forge:creative_block_source", "forge:block_source" })
+            resolver.register(
+                club.heiqi.qz_architect.core.content.ContentRecord.ANNEX, contract, "qz:forge", null,
+                unit -> MaterialDemandResolver.Resolution.empty());
         cache = newCache();
     }
 
@@ -192,6 +201,20 @@ final class MaterialDemandService implements AutoCloseable {
             if (selection instanceof InstanceDemandSelection) ((InstanceDemandSelection) selection).retireHost();
             throw failure;
         }
+    }
+
+    /** 只由活动页面持有一个临时复核；复核结果不挤占展示缓存，不变化就不触发失效。 */
+    Subscription recheckInventory(Path card, club.heiqi.qz_architect.core.instance.InstanceFacts facts,
+        net.minecraft.world.WorldServer world, Path progressRoot, DynamicInstanceDemandSelection baseline,
+        Consumer<Outcome<Boolean>> reply) {
+        DynamicInstanceDemandSelection checking = (DynamicInstanceDemandSelection) selection(facts, world, progressRoot, true);
+        Subscription reading = read(facts.content, fixed -> cache.recheck(card, facts.content, fixed, checking), false,
+            (page, keys) -> !java.util.Arrays.equals(baseline.inventoryFingerprint(), checking.inventoryFingerprint()),
+            outcome -> {
+                checking.invalidateHost();
+                reply.accept(outcome);
+            }, checking);
+        return () -> { reading.close(); checking.invalidateHost(); };
     }
 
     private static void validateQuery(String query, String cursor) {

@@ -100,6 +100,15 @@ public final class MaterialDemandCache implements AutoCloseable {
         return result;
     }
 
+    /** 活动库存复核复用同一流水线，完整结果只供比较，关闭即释放并保留展示缓存。 */
+    public Query recheck(Path card, BlueprintIdentity identity, MaterialDemandResolver.Snapshot resolver,
+        MaterialDemandResolver.Selection selection) throws IOException {
+        Entry entry = entry(card, identity, resolver, false, selection, false);
+        Query result = new Query(entry, "", 0, true, java.util.Collections.emptySet());
+        entry.users.add(result);
+        return result;
+    }
+
     /** 同内容至多推进一次计算；多个读页共享本片的时间与工作量额度。调用顺序由调度方轮换。 */
     public void advance(List<Query> queries, long deadline, int maximumWork) throws IOException {
         if (queries.isEmpty()) return;
@@ -133,10 +142,15 @@ public final class MaterialDemandCache implements AutoCloseable {
 
     private Entry entry(Path card, BlueprintIdentity identity, MaterialDemandResolver.Snapshot resolver,
         boolean requireExisting, MaterialDemandResolver.Selection selection) throws IOException {
+        return entry(card, identity, resolver, requireExisting, selection, true);
+    }
+
+    private Entry entry(Path card, BlueprintIdentity identity, MaterialDemandResolver.Snapshot resolver,
+        boolean requireExisting, MaterialDemandResolver.Selection selection, boolean retained) throws IOException {
         check(resolver.revision);
         Stamp stamp = Stamp.read(card);
         String key = identity + ":" + (selection == null ? "total" : selection.key());
-        Entry entry = entries.get(key);
+        Entry entry = retained ? entries.get(key) : null;
         if (entry != null && (!entry.stamp.equals(stamp) || entry.resolverRevision != resolver.revision)) {
             entries.remove(key);
             entry.dispose();
@@ -144,7 +158,7 @@ public final class MaterialDemandCache implements AutoCloseable {
         }
         if (entry == null) {
             if (requireExisting) throw stale();
-            while (entries.size() >= MAX_CONTENTS) {
+            while (retained && entries.size() >= MAX_CONTENTS) {
                 Entry removed = null;
                 for (Entry candidate : entries.values()) if (candidate.users.isEmpty()) {
                     removed = candidate;
@@ -162,7 +176,8 @@ public final class MaterialDemandCache implements AutoCloseable {
                 resolver,
                 () -> active.getAsBoolean() && revision.getAsLong() == resolver.revision, selection);
             entry = new Entry(card, identity, computation, resolver.revision, stamp, key, selection);
-            entries.put(key, entry);
+            entry.retained = retained;
+            if (retained) entries.put(key, entry);
         }
         return entry;
     }
@@ -262,8 +277,8 @@ public final class MaterialDemandCache implements AutoCloseable {
                 entry.selection == null ? club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking.STATIC
                     : entry.selection.tracking(),
                 entry.selection != null,
-                entry.selection == null ? 0 : Math.max(entry.selection.invalid() ? 1 : 0,
-                    computation.totalCells - computation.processedCells),
+                entry.selection == null ? 0 : Math.max(entry.selection.unverified(),
+                    Math.max(entry.selection.invalid() ? 1 : 0, computation.totalCells - computation.processedCells)),
                 entry.selection == null ? 0 : entry.selection.unloaded(),
                 entry.selection == null ? 0 : entry.selection.conflicts(),
                 entry.selection == null ? 0 : entry.selection.unsupported());
@@ -296,7 +311,7 @@ public final class MaterialDemandCache implements AutoCloseable {
             }
             entry.users.remove(this);
             // 最后一位订阅者取消未完成的内容时，reader、run 和部分材料窗口一起释放。
-            if (entry.users.isEmpty() && !entry.done) {
+            if (entry.users.isEmpty() && (!entry.done || !entry.retained)) {
                 entries.remove(entry.key);
                 try {
                     entry.dispose();
@@ -321,7 +336,7 @@ public final class MaterialDemandCache implements AutoCloseable {
         final Stamp stamp;
         final Set<Query> users = new LinkedHashSet<>();
         Path rows;
-        boolean done, invalid;
+        boolean done, invalid, retained = true;
 
         Entry(Path card, BlueprintIdentity identity, MaterialDemandComputation computation, long resolverRevision,
             Stamp stamp, String key, MaterialDemandResolver.Selection selection) {

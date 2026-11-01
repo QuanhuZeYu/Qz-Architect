@@ -27,13 +27,22 @@ public final class ConstructionData {
         public final String identity;
         public final int damage;
         public final long count;
+        private final byte[] data;
 
         public Material(String identity, int damage, long count) {
+            this(identity, damage, count, null);
+        }
+
+        /** 与材料页、实例库存共用平台规范化的完整物品根资料。 */
+        public Material(String identity, int damage, long count, byte[] data) {
+            this.data = data == null ? null : data.clone();
             this.identity = Objects.requireNonNull(identity);
             this.damage = damage;
             this.count = count;
             if (count <= 0) throw new IllegalArgumentException("非法材料数量");
         }
+
+        public byte[] data() { return data == null ? null : data.clone(); }
     }
 
     public static final class Result {

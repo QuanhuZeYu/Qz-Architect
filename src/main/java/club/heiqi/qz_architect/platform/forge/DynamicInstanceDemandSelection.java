@@ -34,6 +34,25 @@ final class DynamicInstanceDemandSelection extends InstanceDemandSelection imple
     private volatile long unloaded, conflicts, observed;
     private volatile boolean blocked;
     private boolean hostClosed;
+    private volatile boolean inventories;
+    private volatile byte[] inventoryFingerprint;
+    private final java.security.MessageDigest inventoryHash = newInventoryHash();
+    private final java.io.DataOutputStream inventoryFacts = new java.io.DataOutputStream(new java.io.OutputStream() {
+        @Override public void write(int value) { inventoryHash.update((byte) value); }
+        @Override public void write(byte[] value, int offset, int length) { inventoryHash.update(value, offset, length); }
+    });
+
+    private static java.security.MessageDigest newInventoryHash() {
+        try { return java.security.MessageDigest.getInstance("SHA-256"); }
+        catch (java.security.NoSuchAlgorithmException error) { throw new IllegalStateException(error); }
+    }
+
+    boolean inventories() { return inventories; }
+    byte[] inventoryFingerprint() {
+        if (!finished) throw new IllegalStateException("库存观察尚未完成");
+        return inventoryFingerprint.clone();
+    }
+    @Override protected void observationsFinished() { inventoryFingerprint = inventoryHash.digest(); }
 
     private static final class Pending {
         final ConstructionData.Target target;
@@ -53,6 +72,8 @@ final class DynamicInstanceDemandSelection extends InstanceDemandSelection imple
         super(facts, progressRoot, resolver, currentResolverRevision, currentContentRevision, wake);
         this.world = world;
         capabilities = content.construction(facts.transform);
+        capabilities.register(club.heiqi.qz_architect.content.vanilla.InventoryConstruction.CONTRACT, "qz:inventory", null,
+            new club.heiqi.qz_architect.platform.forge.construction.ForgeInventoryConstruction());
         source = new ForgeConstructionWorld(facts, world, ConstructionStatus.Mode.SURVIVAL, content);
         long[] a = facts.transform.cell(0, 0, 0), b = facts.transform.cell(facts.sizeX - 1, facts.sizeY - 1, facts.sizeZ - 1);
         for (int axis = 0; axis < 3; axis++) {
@@ -88,6 +109,8 @@ final class DynamicInstanceDemandSelection extends InstanceDemandSelection imple
 
     @Override
     protected Resolution select(ConstructionData.Target target, Resolution full) {
+        if (club.heiqi.qz_architect.content.vanilla.InventoryConstruction.CONTRACT.equals(target.content.contract)
+            || club.heiqi.qz_architect.content.vanilla.InventoryConstruction.inline(target) != null) inventories = true;
         long held = targetBytes(target);
         for (MaterialDemand.Row row : full.rows) held = Math.addExact(held, row.memoryBytes());
         if (held > MAX_BYTES) { unsupported++; return full.uncertain(); }
@@ -100,8 +123,16 @@ final class DynamicInstanceDemandSelection extends InstanceDemandSelection imple
         return Resolution.empty();
     }
 
+    @Override
+    protected Resolution selectContents(ConstructionData.Target target, Resolution full) { return select(target, full); }
+
     private static long targetBytes(ConstructionData.Target target) {
         long held = 256L + target.content.value.memoryBytes();
+        club.heiqi.qz_architect.core.content.ContentRecord inventory =
+            club.heiqi.qz_architect.content.vanilla.InventoryConstruction.CONTRACT.equals(target.content.contract)
+                ? target.content : club.heiqi.qz_architect.content.vanilla.InventoryConstruction.inline(target);
+        if (inventory != null) held = Math.addExact(held,
+            club.heiqi.qz_architect.content.vanilla.InventoryConstruction.workBytes(inventory));
         if (target.interpretation != null) held = Math.addExact(held, target.interpretation.memoryBytes());
         for (ConstructionData.Target member : target.members) {
             held = Math.addExact(held, 256L + member.content.value.memoryBytes());
@@ -144,15 +175,7 @@ final class DynamicInstanceDemandSelection extends InstanceDemandSelection imple
                 ConstructionData.Actual actual = source.observeLoaded(value.target);
                 if (actual == null) { unloaded++; value.result = value.full.uncertain(); }
                 else {
-                    ConstructionData.Capability capability = capabilities.find(value.target.interpretation == null
-                        ? value.target.content.contract : value.target.interpretation.identity);
-                    ConstructionData.Result result = capability == null
-                        ? ConstructionData.Result.of(ConstructionData.Status.UNSUPPORTED, "内容尚无现场检查能力")
-                        : capability.compare(value.target.content, actual, ConstructionStatus.Mode.SURVIVAL);
-                    value.result = result.status == ConstructionData.Status.SATISFIED
-                        ? value.full.afterPlacement() : value.full;
-                    if (result.status == ConstructionData.Status.CONFLICT) conflicts++;
-                    if (result.status == ConstructionData.Status.UNSUPPORTED) value.result = value.full.uncertain();
+                    value.result = inspect(value.target, value.full, actual);
                     if (!value.result.resolved) unsupported++;
                 }
             } catch (IOException | IllegalArgumentException failure) {
@@ -165,6 +188,46 @@ final class DynamicInstanceDemandSelection extends InstanceDemandSelection imple
             published = true;
         }
         if (published) wake.run();
+    }
+
+    private Resolution inspect(ConstructionData.Target target, Resolution full, ConstructionData.Actual actual) throws IOException {
+        if (club.heiqi.qz_architect.content.vanilla.InventoryConstruction.CONTRACT.equals(target.content.contract))
+            return inspectContents(target, full, actual);
+        ConstructionData.Capability capability = capabilities.find(target.interpretation == null
+            ? target.content.contract : target.interpretation.identity);
+        ConstructionData.Result result = capability == null
+            ? ConstructionData.Result.of(ConstructionData.Status.UNSUPPORTED, "内容尚无现场检查能力")
+            : capability.compare(target.content, actual, ConstructionStatus.Mode.SURVIVAL);
+        if (result.status == ConstructionData.Status.CONFLICT) conflicts++;
+        if (result.status == ConstructionData.Status.UNSUPPORTED) return full.uncertain();
+        Resolution remaining = InventoryDemand.remaining(full, result.status == ConstructionData.Status.SATISFIED, true);
+        club.heiqi.qz_architect.core.content.ContentRecord inventory = club.heiqi.qz_architect.content.vanilla.InventoryConstruction.inline(target);
+        Resolution contents = new Resolution(full.additional, full.resolved);
+        if (inventory != null) {
+            ConstructionData.Target contentTarget = club.heiqi.qz_architect.content.vanilla.InventoryConstruction.target(target, inventory);
+            ConstructionData.Actual observed = source.observeLoaded(contentTarget);
+            if (observed == null) { unloaded++; contents = contents.uncertain(); }
+            else contents = inspectContents(contentTarget, contents, observed);
+        }
+        java.util.List<MaterialDemand.Row> rows = new java.util.ArrayList<>(remaining.rows);
+        rows.addAll(contents.rows);
+        return new Resolution(rows, remaining.resolved && contents.resolved, contents.rows);
+    }
+
+    private Resolution inspectContents(ConstructionData.Target target, Resolution full, ConstructionData.Actual actual) throws IOException {
+        // 按需求等价事实归一并沿稳定坐标顺序生成指纹；不同异物的相同冲突无需重复发布。
+        inventoryFacts.writeLong(target.x); inventoryFacts.writeLong(target.y); inventoryFacts.writeLong(target.z);
+        club.heiqi.qz_architect.storage.binary.ValueCodec.writeText(inventoryFacts, actual.identity);
+        club.heiqi.qz_architect.storage.binary.ValueCodec.writeText(inventoryFacts, actual.problem);
+        inventoryFacts.writeLong(actual.sourceToken);
+        club.heiqi.qz_architect.storage.binary.ValueCodec.write(inventoryFacts, actual.state);
+        club.heiqi.qz_architect.core.construction.ConstructionCapability.Plan plan =
+            new club.heiqi.qz_architect.platform.forge.construction.ForgeInventoryConstruction()
+                .plan(target.content, actual, ConstructionStatus.Mode.SURVIVAL, false);
+        if (plan.result.status == ConstructionData.Status.SATISFIED) return Resolution.empty();
+        if (plan.action != null) return new Resolution(InventoryDemand.rows(plan.action.materials), full.resolved);
+        if (plan.result.status == ConstructionData.Status.CONFLICT) conflicts++;
+        return full.uncertain();
     }
 
     @Override

@@ -28,7 +28,10 @@ public final class ForgeSourceInput implements ContentSemantics.InputMapper {
             || ContentRecord.ENTRY.equals(record.ref.partition) && !SemanticFields.flag(record.value, COMPLETE)
                 && (club.heiqi.qz_architect.content.vanilla.VanillaSpatialContracts.kind(record.contract) != null
                     || MalisisDoorsContracts.contract(record.contract) != null
-                    || record.contract.equals("gregtech:basic_machine"));
+                    || record.contract.equals("gregtech:basic_machine"))
+            || ContentRecord.ENTRY.equals(record.ref.partition) && record.contract.equals("minecraft:beacon")
+                && (SemanticFields.get(record.value, "beacon_primary") == null
+                    || SemanticFields.get(record.value, "beacon_secondary") == null);
     }
 
     @Override
@@ -37,7 +40,7 @@ public final class ForgeSourceInput implements ContentSemantics.InputMapper {
         String identity = record.contract;
         Definition definition = MalisisDoorsContracts.contract(identity);
         return identity.equals("minecraft:flower_pot") || identity.equals("minecraft:skull")
-            || identity.equals("minecraft:noteblock")
+            || identity.equals("minecraft:noteblock") || identity.equals("minecraft:beacon")
             || identity.equals("gregtech:basic_machine")
             || definition != null ? "forge:creative_block_source" : null;
     }
@@ -59,7 +62,8 @@ public final class ForgeSourceInput implements ContentSemantics.InputMapper {
     @Override
     public ContentRecord project(ContentRecord record, ContentRecord sourceContext) throws IOException {
         if (ContentRecord.ENTRY.equals(record.ref.partition)) {
-            if (SemanticFields.flag(record.value, COMPLETE)) return record;
+            if (SemanticFields.flag(record.value, COMPLETE)) return record.contract.equals("minecraft:beacon")
+                ? new ContentRecord(record.ref, record.contract, ForgeBeaconEffects.normalize(record.value)) : record;
             NBTTagCompound data = sourceContext == null ? null : tag(source(sourceContext));
             SemanticValue state = extras(record.contract, record.value, data, false, 0, 0, 0);
             if (sourceContract(record) != null && sourceContext == null) state = gap(state, "旧正式记录缺少完整来源配置");
@@ -158,6 +162,9 @@ public final class ForgeSourceInput implements ContentSemantics.InputMapper {
             state,
             "block_entity",
             SemanticValue.bool(club.heiqi.qz_architect.content.vanilla.VanillaSpatialContracts.blockEntity(contract)));
+        if (contract.equals("minecraft:beacon")) state = ForgeBeaconEffects.normalize(state);
+        if (club.heiqi.qz_architect.content.vanilla.VanillaSignText.sign(contract))
+            state = club.heiqi.qz_architect.content.vanilla.VanillaSignText.normalize(state);
         if (contract.equals("minecraft:flower_pot")) {
             String item = data == null ? "" : data.hasKey("Item", 8) ? data.getString("Item") : null;
             if (item == null && data.getInteger("Item") == 0) item = "";

@@ -116,6 +116,8 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
     }
 
     private Actual at(Target target, int[] p) throws IOException {
+        if (target.content != null && club.heiqi.qz_architect.content.vanilla.InventoryConstruction.CONTRACT.equals(target.content.contract))
+            return ForgeInventoryConstruction.read(world, p, target, content);
         Block block = world.getBlock(p[0], p[1], p[2]);
         String name = (String) Block.blockRegistry.getNameForObject(block);
         if (name == null) throw new IOException("现场方块缺少注册身份");
@@ -132,7 +134,10 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             int encoded = content.encode(target.interpretation);
             if (!(available instanceof Block) || !installation.equals(Block.blockRegistry.getNameForObject(available)))
                 problem = "当前宿主缺少目标方块安装能力";
-            else if (encoded < 0) problem = "当前宿主不能编码目标语义姿态";
+            else if (encoded < 0) {
+                problem = content.configurationProblem(target.interpretation.identity, target.interpretation.state);
+                if (problem.isEmpty()) problem = "当前宿主不能编码目标语义姿态";
+            }
             else {
                 String installationProblem = content
                     .installationProblem(target.interpretation, encoded, ((Block) available).hasTileEntity(encoded));
@@ -229,6 +234,11 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
     public Outcome execute(Action action) throws IOException {
         requireHost();
         if (world.captureBlockSnapshots) return unchanged("世界正在捕获其他动作，未发起写入");
+        if (action.operation == ConstructionCapability.Operation.INVENTORY) {
+            int[] p = position(action.target);
+            if (!chunks.holds(p[0], p[2])) throw new IOException("库存动作必需区块未持有占用");
+            return ForgeInventoryConstruction.execute(world, p, action, content);
+        }
         if (action.force && mode != Mode.CREATIVE) throw new IOException("生存实例不得执行强制覆盖");
         boolean survival = mode == Mode.SURVIVAL, allAir = true;
         List<int[]> positions = new ArrayList<>();

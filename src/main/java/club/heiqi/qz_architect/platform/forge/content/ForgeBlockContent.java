@@ -191,7 +191,7 @@ public final class ForgeBlockContent {
     }
 
     public int encode(String identity, SemanticValue state) {
-        if (state == null || SemanticFields.get(state, "local_basis") != null
+        if (state == null || !configurationProblem(identity, state).isEmpty() || SemanticFields.get(state, "local_basis") != null
             || SemanticFields.get(state, "semantic_gap") != null) return -1;
         for (Map.Entry<String, SemanticValue> field : state.propertyValues()
             .entrySet())
@@ -220,8 +220,15 @@ public final class ForgeBlockContent {
         return adapter instanceof HostCodec && ((HostCodec) adapter).projections != null ? (HostCodec) adapter : null;
     }
 
+    public String configurationProblem(String identity, SemanticValue state) {
+        if (club.heiqi.qz_architect.content.vanilla.VanillaSignText.sign(identity)) return ForgeSignText.problem(state);
+        return identity.equals("minecraft:beacon") ? ForgeBeaconEffects.problem(state) : "";
+    }
+
     /** 宿主内部实体是实现载体；内容配置、安装工厂与实际成员角色在同一适配器裁决。 */
     public String installationProblem(Interpretation target, int metadata, boolean provider) {
+        String configuration = configurationProblem(target.identity, target.state);
+        if (!configuration.isEmpty()) return configuration;
         HostCodec projected = projection(target.identity);
         if (projected == null) return provider == target.tileEntity ? "" : "目标附加状态与宿主安装能力不符";
         String problem = projected.configurationProblem(target, metadata);
@@ -265,7 +272,8 @@ public final class ForgeBlockContent {
         NBTTagCompound data = null;
         String identity = vanillaProjection ? target.identity : semanticIdentity(hostIdentity);
         if (tile != null && (hostIdentity.equals("minecraft:flower_pot") || hostIdentity.equals("minecraft:skull")
-            || hostIdentity.equals("minecraft:noteblock"))) {
+            || hostIdentity.equals("minecraft:noteblock") || hostIdentity.equals("minecraft:beacon")
+            || club.heiqi.qz_architect.content.vanilla.VanillaSignText.sign(hostIdentity))) {
             data = new NBTTagCompound();
             tile.writeToNBT(data);
         }
@@ -384,6 +392,8 @@ public final class ForgeBlockContent {
         }
         if (value.identity.equals("minecraft:noteblock"))
             tag.setByte("note", (byte) SemanticFields.integer(state, "note", 0));
+        if (club.heiqi.qz_architect.content.vanilla.VanillaSignText.sign(value.identity)) ForgeSignText.write(tag, state);
+        if (value.identity.equals("minecraft:beacon")) ForgeBeaconEffects.write(tag, state);
         ForgeDoorConfiguration.write(tag, state);
         for (String[] pair : new String[][] { { "frame", "frameMetadata" }, { "topMaterial", "topMaterialMetadata" },
             { "bottomMaterial", "bottomMaterialMetadata" }, { "block1", "metadata1" }, { "block2", "metadata2" },

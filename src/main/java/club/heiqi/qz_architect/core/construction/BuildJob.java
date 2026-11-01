@@ -37,6 +37,9 @@ public final class BuildJob implements JobScheduler.Job {
     public interface Completion extends AutoCloseable {
         boolean done();
         void complete();
+        /** 记录动作已触达但剩余量需现场核对，不把未知记为完成。 */
+        default void uncertain() {}
+        default boolean uncertainState() { return false; }
         @Override
         void close();
     }

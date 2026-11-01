@@ -38,8 +38,11 @@ public interface ConstructionCapability extends ConstructionData.Capability {
         }
     }
 
+    enum Operation { INSTALL, INVENTORY }
+
     final class Action {
 
+        public final Operation operation;
         public final ConstructionData.Target target;
         public final String identity;
         public final SemanticValue state;
@@ -61,6 +64,12 @@ public interface ConstructionCapability extends ConstructionData.Capability {
 
         public Action(List<Placement> placements, boolean force, List<ConstructionData.Material> materials,
             List<ConstructionData.Material> returned) {
+            this(Operation.INSTALL, placements, force, materials, returned);
+        }
+
+        public Action(Operation operation, List<Placement> placements, boolean force,
+            List<ConstructionData.Material> materials, List<ConstructionData.Material> returned) {
+            this.operation = Objects.requireNonNull(operation);
             this.returned = Collections.unmodifiableList(new ArrayList<>(returned));
             if (placements.isEmpty() || placements.size() > 64) throw new IllegalArgumentException("安装动作成员数无效");
             this.placements = Collections.unmodifiableList(new ArrayList<>(placements));
