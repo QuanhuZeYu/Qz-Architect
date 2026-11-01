@@ -23,7 +23,7 @@ import club.heiqi.qz_architect.core.instance.MaterialContainer;
 import club.heiqi.qz_architect.core.space.EntityPose;
 import club.heiqi.qz_architect.platform.forge.instance.ForgeStoredItems;
 
-/** 精确类、版本及有限原版字段共同准入；未解释的持久行为继续保留为来源缺口。 */
+/** 精确来源类与有限默认字段共同准入；模组版本只证明当前宿主，历史来源原文保留，未知行为继续反馈缺口。 */
 public final class ForgeVehicleInput implements ContentSemantics.InputMapper {
     private static final String[] SOURCES = { "Boat", "MinecartRideable", "MinecartChest", "MinecartFurnace", "MinecartTNT", "MinecartHopper" };
     private static final String[] CLASSES = { "EntityBoat", "EntityMinecartEmpty", "EntityMinecartChest", "EntityMinecartFurnace", "EntityMinecartTNT", "EntityMinecartHopper" };
@@ -34,7 +34,7 @@ public final class ForgeVehicleInput implements ContentSemantics.InputMapper {
     public static String contract(String source, String implementation) {
         for (int i = 0; i < SOURCES.length; i++)
             if (SOURCES[i].equals(source) && ("net.minecraft.entity.item." + CLASSES[i]).equals(implementation)) return VanillaVehicles.IDENTITIES.get(i);
-        return null;
+        return club.heiqi.qz_architect.platform.forge.construction.ForgeRailcraftCarts.sourceContract(source, implementation);
     }
 
     @Override public boolean accepts(ContentRecord record) {
@@ -61,7 +61,7 @@ public final class ForgeVehicleInput implements ContentSemantics.InputMapper {
                 || !ForgeSemanticNbt.project(tag).equals(SemanticFields.get(old, "properties"))) return record;
         } else if (old == null || old.type != SemanticValue.Type.PROPERTIES
             || !new HashSet<>(Arrays.asList("platform", "game_version", "identity", "entity_class", "data")).containsAll(old.propertyValues().keySet())) return record;
-        SemanticValue pose = EntityPose.fromRecord(record.value), state = state(identity, tag, EntityPose.position(pose));
+        SemanticValue pose = EntityPose.fromRecord(record.value), state = state(identity, tag, EntityPose.position(pose), SemanticFields.text(source, "entity_class"));
         if (state == null) return record;
         NBTTagList rotation = tag.getTagList("Rotation", 5);
         double[] point = EntityPose.position(pose);
@@ -74,11 +74,21 @@ public final class ForgeVehicleInput implements ContentSemantics.InputMapper {
     }
 
     public static SemanticValue state(String identity, NBTTagCompound tag, double[] local) throws IOException {
+        return state(identity, tag, local, null);
+    }
+
+    public static SemanticValue state(String identity, NBTTagCompound tag, double[] local, String sourceClass) throws IOException {
+        if (!club.heiqi.qz_architect.platform.forge.construction.ForgeRailcraftCarts.sourceDefaults(identity, sourceClass, tag)) return null;
         Set<String> known = new HashSet<>(GENERIC);
         if (!VanillaVehicles.BOAT.equals(identity)) known.addAll(Arrays.asList("CustomDisplayTile", "CustomName"));
         if (VanillaVehicles.slots(identity) != 0) known.add("Items");
         if (VanillaVehicles.FURNACE.equals(identity)) known.addAll(Arrays.asList("PushX", "PushZ", "Fuel"));
-        if (VanillaVehicles.TNT.equals(identity)) known.add("TNTFuse");
+        if (VanillaVehicles.TNT.equals(identity)) {
+            if (club.heiqi.qz_architect.platform.forge.construction.ForgeRailcraftCarts.explosiveSource(sourceClass))
+                known.addAll(Arrays.asList("Primed", "Fuse", "blastRadius"));
+            else known.add("TNTFuse");
+        }
+        if (!VanillaVehicles.BOAT.equals(identity)) known.add("ForgeData");
         if (VanillaVehicles.HOPPER.equals(identity)) known.add("TransferCooldown");
         if (!known.containsAll(tag.func_150296_c())) return null;
         // 炉车实际写SHORT燃料及DOUBLE推力；只映射静止默认，活动运行状态继续由来源持有缺口。
@@ -118,6 +128,7 @@ public final class ForgeVehicleInput implements ContentSemantics.InputMapper {
             String problem = club.heiqi.qz_architect.platform.forge.construction.ForgeEtFuturumBoatHost.nativeProblem();
             if (!problem.isEmpty()) throw new ForgeBlockContent.HostEncodingGap(problem);
         }
+        club.heiqi.qz_architect.platform.forge.construction.ForgeRailcraftCarts.implementation(value.identity);
         Object found = Item.itemRegistry.getObject(value.identity);
         if (!(found instanceof Item) || !value.identity.equals(Item.itemRegistry.getNameForObject(found)))
             throw new ForgeBlockContent.HostEncodingGap("当前宿主缺少车辆成品物品：" + value.identity);
@@ -145,7 +156,7 @@ public final class ForgeVehicleInput implements ContentSemantics.InputMapper {
         if (name != null) result.setString("CustomName", name);
         SemanticValue inventory = SemanticFields.get(value.state, "inventory");
         if (inventory != null) result.setTag("Items", ForgeInventoryCodec.write(inventory, "Slot", false));
-        if (VanillaVehicles.TNT.equals(value.identity)) result.setInteger("TNTFuse", -1);
+        club.heiqi.qz_architect.platform.forge.construction.ForgeRailcraftCarts.encodeDefaults(value.identity, result);
         return result;
     }
 
@@ -155,7 +166,7 @@ public final class ForgeVehicleInput implements ContentSemantics.InputMapper {
             capture.registry().register(SOURCES[at], "qz:vanilla_vehicle", null, (entity, assembler) -> {
                 String identity = contract(entity.identity, entity.sourceClass);
                 if (identity == null || !Float.isFinite(entity.yaw) || entity.pitch % 360 != 0) return false;
-                SemanticValue state = state(identity, NbtSnapshot.decode(entity.nbt), new double[] { entity.x, entity.y, entity.z });
+                SemanticValue state = state(identity, NbtSnapshot.decode(entity.nbt), new double[] { entity.x, entity.y, entity.z }, entity.sourceClass);
                 if (state == null) return false;
                 float fromSource = VanillaVehicles.heading(SemanticFields.get(state, "pose")), fromEntity = entity.yaw % 360;
                 if (fromEntity != fromSource && fromEntity != fromSource - 360 && fromEntity != fromSource + 360) return false;

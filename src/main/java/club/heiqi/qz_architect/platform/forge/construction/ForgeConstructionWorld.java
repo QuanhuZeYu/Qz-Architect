@@ -23,12 +23,25 @@ import club.heiqi.qz_architect.core.instance.InstanceFacts;
 /** 宿主端口执行已声明动作；完整安装组在一次有界宿主机会执行，结果未知时保留现场与已扣材料。 */
 public final class ForgeConstructionWorld implements ConstructionCapability.Source {
 
+    /** 仅由平台Service提供已授权施工人的身份与即时活性；核心不持有玩家或权限类型。 */
+    public static final class PlayerContext {
+        private final com.mojang.authlib.GameProfile profile;
+        private final java.util.function.BooleanSupplier valid;
+
+        public PlayerContext(com.mojang.authlib.GameProfile profile, java.util.function.BooleanSupplier valid) {
+            this.profile = java.util.Objects.requireNonNull(profile);
+            this.valid = java.util.Objects.requireNonNull(valid);
+        }
+    }
+
     private final Thread host = Thread.currentThread();
     private final ForgeMetadataStorage metadataStorage = new ForgeMetadataStorage();
     private final club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent content;
     private final InstanceFacts fixed;
     private final Mode mode;
     private final WorldServer world;
+    // 已由Service授权的当前施工玩家；仅新车受理写owner，动态观察构造不提供此上下文。
+    private final PlayerContext player;
     private final ForgeConstructionChunks chunks;
     private final long cellBytes;
     private boolean closed;
@@ -39,7 +52,13 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
 
     public ForgeConstructionWorld(InstanceFacts fixed, WorldServer world, Mode mode,
         club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent content) {
+        this(fixed, world, mode, content, null);
+    }
+
+    public ForgeConstructionWorld(InstanceFacts fixed, WorldServer world, Mode mode,
+        club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent content, PlayerContext player) {
         this.content = content;
+        this.player = player;
         if (world == null || world.isRemote || world.provider.dimensionId != fixed.dimension)
             throw new IllegalArgumentException("建造实例世界不符");
         this.fixed = fixed;
@@ -249,6 +268,8 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             && value.tileEntity == target.tileEntity;
     }
 
+    private boolean live() { return !closed && (player == null || player.valid.getAsBoolean()); }
+
     private static Outcome unchanged(String reason) {
         return new Outcome(Disposition.UNCHANGED, false, Collections.emptyList(), Collections.emptyList(), reason);
     }
@@ -256,13 +277,14 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
     @Override
     public Outcome execute(Action action) throws IOException {
         requireHost();
+        if (!live()) return unchanged("当前施工玩家授权已失效，未发起写入");
         if (world.captureBlockSnapshots) return unchanged("世界正在捕获其他动作，未发起写入");
         if (action.operation == ConstructionCapability.Operation.ENTITY)
-            return ForgeVehicleConstruction.accepts(action.target) ? ForgeVehicleConstruction.execute(world, action, chunks, () -> !closed, vehicle)
-                : ForgeEntityConstruction.execute(world, action, chunks, () -> !closed);
+            return ForgeVehicleConstruction.accepts(action.target) ? ForgeVehicleConstruction.execute(world, action, chunks, this::live, vehicle, player == null ? null : player.profile)
+                : ForgeEntityConstruction.execute(world, action, chunks, this::live);
         if (action.operation == ConstructionCapability.Operation.INVENTORY
             && club.heiqi.qz_architect.core.content.ContentRecord.ENTITY.equals(action.target.ref.partition))
-            return ForgeVehicleConstruction.execute(world, action, chunks, () -> !closed, vehicle);
+            return ForgeVehicleConstruction.execute(world, action, chunks, this::live, vehicle, player == null ? null : player.profile);
         if (action.operation == ConstructionCapability.Operation.INVENTORY) {
             int[] p = position(action.target);
             if (!chunks.holds(p[0], p[2])) throw new IOException("库存动作必需区块未持有占用");

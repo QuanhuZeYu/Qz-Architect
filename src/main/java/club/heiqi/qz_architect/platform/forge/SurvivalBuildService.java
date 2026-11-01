@@ -63,12 +63,13 @@ final class SurvivalBuildService {
     }
 
     void start(InstanceFacts facts, BlueprintLibrary library) {
-        authorize(facts);
+        EntityPlayerMP player = authorize(facts);
+        net.minecraft.world.WorldServer world = server.worldServerForDimension(facts.dimension);
         if (busy()) throw new IllegalArgumentException("已有生存建造正在运行或收尾");
         if (!facts.contentAvailable()) throw new IllegalArgumentException("实例蓝图不可用：" + facts.contentProblem);
         BuildJob job = ForgeConstructionFactory.start(
             facts,
-            server.worldServerForDimension(facts.dimension),
+            world,
             library,
             progressRoot,
             data.container(facts.id),
@@ -76,6 +77,7 @@ final class SurvivalBuildService {
             worker,
             scheduler,
             budget,
+            playerContext(facts, world, player),
             new BuildJob.Listener() {
 
                 private boolean reported;
@@ -120,12 +122,23 @@ final class SurvivalBuildService {
         publish();
     }
 
-    private void authorize(InstanceFacts facts) {
+    private EntityPlayerMP authorize(InstanceFacts facts) {
         EntityPlayerMP player = owner.get();
-        if (!player.getUniqueID()
-            .equals(facts.owner) || player.dimension != facts.dimension)
-            throw new IllegalArgumentException("请由实例所有者在同一维度操作");
+        if (!owns(facts, player)) throw new IllegalArgumentException("请由实例所有者在同一维度操作");
         if (player.capabilities.isCreativeMode) throw new IllegalArgumentException("生存建造需要当前玩家处于生存模式");
+        return player;
+    }
+
+    private static boolean owns(InstanceFacts facts, EntityPlayerMP player) {
+        return player != null && player.getUniqueID().equals(facts.owner) && player.dimension == facts.dimension;
+    }
+
+    private club.heiqi.qz_architect.platform.forge.construction.ForgeConstructionWorld.PlayerContext playerContext(InstanceFacts facts,
+        net.minecraft.world.WorldServer world, EntityPlayerMP player) {
+        // profile与授权活性属于同一施工人；Join等同步回调后即时重核，不等下一轮pump才停写。
+        return new club.heiqi.qz_architect.platform.forge.construction.ForgeConstructionWorld.PlayerContext(
+            player.getGameProfile(),
+            () -> owner.get() == player && owns(facts, player) && player.worldObj == world && !player.capabilities.isCreativeMode);
     }
 
     void stop(InstanceFacts facts) {

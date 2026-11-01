@@ -142,13 +142,16 @@ public final class ForgeEntityConstruction implements ConstructionCapability {
         catch (IllegalAccessException failure) { throw new IOException("实体只读行为字段访问失败", failure); }
     }
 
+    static NBTTagCompound entityData(Entity entity) throws IOException { return (NBTTagCompound) read(CUSTOM_DATA, entity); }
+
     static boolean normalBehavior(Entity entity) throws IOException { return normalBehavior(entity, false); }
 
     static boolean normalBehavior(Entity entity, boolean intrinsicInvulnerable) throws IOException {
         // 原模组内生seat固定覆写为无敌，来源持久Invulnerable仍须为false；其它扩展行为逐项保留门槛。
         if (entity.isEntityInvulnerable() && !intrinsicInvulnerable || (Boolean) read(INVULNERABLE, entity)) return false;
         Object data = read(CUSTOM_DATA, entity), extensions = read(EXTENSIONS, entity);
-        if (data != null && !((NBTTagCompound) data).hasNoTags() || !((java.util.Map<?, ?>) extensions).isEmpty()) return false;
+        if (!((java.util.Map<?, ?>) extensions).isEmpty() || data != null && !((NBTTagCompound) data).hasNoTags()
+            && !ForgeRailcraftCarts.derivedData(entity, (NBTTagCompound) data)) return false;
         return !(entity instanceof EntityItemFrame) || Float.floatToRawIntBits((Float) read(DROP_CHANCE, entity)) == Float.floatToRawIntBits(1F);
     }
 

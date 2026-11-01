@@ -26,7 +26,7 @@ public final class ForgeConstructionFactory {
 
     public static BuildJob start(InstanceFacts facts, WorldServer world, BlueprintLibrary library,
         java.nio.file.Path progressRoot, MaterialContainer container, RoundProgress progress, ExecutorService worker, JobScheduler scheduler,
-        SnapshotBudget budget, BuildJob.Listener listener) {
+        SnapshotBudget budget, ForgeConstructionWorld.PlayerContext player, BuildJob.Listener listener) {
         club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent content = club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent
             .snapshot();
         ConstructionMaterials stock = new ConstructionMaterials(
@@ -40,7 +40,8 @@ public final class ForgeConstructionFactory {
             facts,
             world,
             club.heiqi.qz_architect.core.construction.ConstructionStatus.Mode.SURVIVAL,
-            content);
+            content,
+            java.util.Objects.requireNonNull(player));
         club.heiqi.qz_architect.core.content.ContentRegistry<club.heiqi.qz_architect.core.construction.ConstructionData.Capability> capabilities = content.construction(facts.transform);
         capabilities.register(club.heiqi.qz_architect.content.vanilla.InventoryConstruction.CONTRACT,
             "qz:inventory", null, new ForgeInventoryConstruction());

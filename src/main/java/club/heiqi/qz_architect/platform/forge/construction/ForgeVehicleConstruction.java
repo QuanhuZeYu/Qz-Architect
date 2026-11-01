@@ -13,11 +13,6 @@ import net.minecraft.block.material.Material;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.item.EntityBoat;
 import net.minecraft.entity.item.EntityMinecart;
-import net.minecraft.entity.item.EntityMinecartChest;
-import net.minecraft.entity.item.EntityMinecartEmpty;
-import net.minecraft.entity.item.EntityMinecartFurnace;
-import net.minecraft.entity.item.EntityMinecartHopper;
-import net.minecraft.entity.item.EntityMinecartTNT;
 import net.minecraft.inventory.IInventory;
 import net.minecraft.util.AxisAlignedBB;
 import net.minecraft.util.MathHelper;
@@ -44,17 +39,7 @@ final class ForgeVehicleConstruction {
 
     static boolean accepts(Target target) { return target.interpretation != null
         && (VanillaVehicles.IDENTITIES.contains(target.interpretation.identity) || ForgeEtFuturumBoatHost.accepts(target)); }
-
-    private static Class<?> implementation(String identity) {
-        if (VanillaVehicles.BOAT.equals(identity)) return EntityBoat.class;
-        if (VanillaVehicles.RIDEABLE.equals(identity)) return EntityMinecartEmpty.class;
-        if (VanillaVehicles.CHEST.equals(identity)) return EntityMinecartChest.class;
-        if (VanillaVehicles.FURNACE.equals(identity)) return EntityMinecartFurnace.class;
-        if (VanillaVehicles.TNT.equals(identity)) return EntityMinecartTNT.class;
-        if (VanillaVehicles.HOPPER.equals(identity)) return EntityMinecartHopper.class;
-        return null;
-    }
-
+    private static Class<?> implementation(String identity) throws IOException { return ForgeRailcraftCarts.implementation(identity); }
     static Entity create(WorldServer world, Target target) throws IOException {
         if (ForgeEtFuturumBoatHost.accepts(target)) return ForgeEtFuturumBoatHost.create(world, target);
         Interpretation value = target.interpretation;
@@ -66,16 +51,7 @@ final class ForgeVehicleConstruction {
         double[] point = EntityPose.position(SemanticFields.get(value.state, "pose"));
         if (point[0] < -30000000 || point[0] >= 30000000 || point[2] < -30000000 || point[2] >= 30000000
             || point[1] < 0 || point[1] >= world.getHeight()) throw new ForgeBlockContent.HostEncodingGap("车辆目标超出宿主坐标范围");
-        Entity entity;
-        switch (value.identity) {
-            case VanillaVehicles.BOAT: entity = new EntityBoat(world); break;
-            case VanillaVehicles.RIDEABLE: entity = new EntityMinecartEmpty(world); break;
-            case VanillaVehicles.CHEST: entity = new EntityMinecartChest(world); break;
-            case VanillaVehicles.FURNACE: entity = new EntityMinecartFurnace(world); break;
-            case VanillaVehicles.TNT: entity = new EntityMinecartTNT(world); break;
-            case VanillaVehicles.HOPPER: entity = new EntityMinecartHopper(world); break;
-            default: throw new ForgeBlockContent.HostEncodingGap("当前宿主未声明该车辆");
-        }
+        Entity entity = ForgeRailcraftCarts.create(world, value.identity);
         // 带位置构造器会给Boat额外增加yOffset；正式pose已经是实际位置，不能重复平移。
         entity.setPosition(point[0], point[1], point[2]);
         entity.rotationYaw = entity.prevRotationYaw = yaw; entity.rotationPitch = entity.prevRotationPitch = 0;
@@ -104,12 +80,12 @@ final class ForgeVehicleConstruction {
         if (club.heiqi.qz_architect.content.etfuturum.EtFuturumBoats.BOAT.equals(wanted.identity))
             return ForgeEtFuturumBoatHost.configuration(actual);
         if (actual.getClass() != implementation(wanted.identity) || actual.isDead || !ForgeEntityConstruction.normalBehavior(actual)
+            || !ForgeRailcraftCarts.defaults(actual)
             || !Float.isFinite(actual.rotationYaw) || actual.rotationPitch % 360 != 0) return false;
         if (actual instanceof EntityMinecart) {
             EntityMinecart cart = (EntityMinecart) actual;
             String name = SemanticFields.text(wanted.state, "name");
             if (cart.hasDisplayTile() || !Objects.equals(name == null || name.isEmpty() ? null : name, cart.func_95999_t())) return false;
-            if (cart instanceof EntityMinecartTNT && ((EntityMinecartTNT) cart).isIgnited()) return false;
         }
         return true;
     }
@@ -144,9 +120,10 @@ final class ForgeVehicleConstruction {
         void clear() { ref = null; installation = null; entity = null; anchor = null; rail = null; }
         private boolean owns(Target target) { return entity != null && Objects.equals(ref, target.ref) && target.interpretation != null
             && Objects.equals(installation, target.interpretation.comparisonState()); }
-        private void accepted(WorldServer world, Target target, Entity candidate) {
+        private void accepted(WorldServer world, Target target, Entity candidate) throws IOException {
             clear();
-            if (!(candidate instanceof EntityMinecartChest) && !(candidate instanceof EntityMinecartHopper)) return;
+            if (VanillaVehicles.slots(target.interpretation.identity) == 0 || !(candidate instanceof IInventory)
+                || candidate.getClass() != implementation(target.interpretation.identity)) return;
             int[] track = track(world, candidate);
             if (track == null) return;
             Block block = world.getBlock(track[0], track[1], track[2]);
@@ -269,6 +246,11 @@ final class ForgeVehicleConstruction {
     }
 
     static Outcome execute(WorldServer world, Action action, ForgeConstructionChunks chunks, BooleanSupplier live, Binding binding) throws IOException {
+        return execute(world, action, chunks, live, binding, null);
+    }
+
+    static Outcome execute(WorldServer world, Action action, ForgeConstructionChunks chunks, BooleanSupplier live, Binding binding,
+        com.mojang.authlib.GameProfile player) throws IOException {
         if (InventoryConstruction.CONTRACT.equals(action.target.content.contract)) {
             Observation found;
             if (binding != null && binding.owns(action.target)) {
@@ -288,9 +270,11 @@ final class ForgeVehicleConstruction {
         if (ForgeEtFuturumBoatHost.accepts(action.target)) return ForgeEtFuturumBoatHost.execute(world, action, chunks, live);
         Entity entity = create(world, action.target);
         if (!ForgeEntityConstruction.usable(entity, chunks, live)) return unknown("车辆受理前宿主用途或区块占用已释放，保留预扣待核对");
+        ForgeRailcraftCarts.initializeOwner(entity, player);
+        if (!ForgeEntityConstruction.usable(entity, chunks, live)) return unknown("矿车归属初始化期间用途或区块占用已释放，保留预扣待核对");
         boolean accepted = world.spawnEntityInWorld(entity);
         if (!ForgeEntityConstruction.usable(entity, chunks, live) || !accepted || entity.isDead || world.getEntityByID(entity.getEntityId()) != entity
-            || !matches(entity, action.target.interpretation)) return unknown("车辆受理后的身份、完整状态或宿主归属未确认，保留预扣待核对");
+            || !ForgeRailcraftCarts.ownedBy(entity, player) || !matches(entity, action.target.interpretation)) return unknown("车辆受理后的身份、完整状态或宿主归属未确认，保留预扣待核对");
         if (binding != null) binding.accepted(world, action.target, entity);
         if (!ForgeEntityConstruction.usable(entity, chunks, live)) {
             if (binding != null) binding.clear();
