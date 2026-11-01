@@ -107,8 +107,10 @@ public final class ForgeEntityConstruction implements ConstructionCapability {
         AxisAlignedBB box = entity.boundingBox;
         // 查询直接遍历已持有Chunk中的分段列表；覆盖MAX_ENTITY_RADIUS，避免漏掉跨chunk大实体。
         double radius = Math.max(1, net.minecraft.world.World.MAX_ENTITY_RADIUS);
-        return new int[] { MathHelper.floor_double(box.minX - radius) >> 4, MathHelper.floor_double(box.minZ - radius) >> 4,
-            MathHelper.floor_double(box.maxX + radius) >> 4, MathHelper.floor_double(box.maxZ + radius) >> 4 };
+        return new int[] { MathHelper.floor_double(Math.min(box.minX, box.maxX) - radius) >> 4,
+            MathHelper.floor_double(Math.min(box.minZ, box.maxZ) - radius) >> 4,
+            MathHelper.floor_double(Math.max(box.minX, box.maxX) + radius) >> 4,
+            MathHelper.floor_double(Math.max(box.minZ, box.maxZ) + radius) >> 4 };
     }
 
     static boolean prepare(WorldServer world, Target target, ForgeConstructionChunks chunks, long deadline) throws IOException {
@@ -172,6 +174,18 @@ public final class ForgeEntityConstruction implements ConstructionCapability {
         return wanted.comparisonState();
     }
 
+    // 1.7.10的setDirection在薄法向生成min>max；查询须有序，两份相同反向盒直接intersectsWith会漏掉自身。
+    // 原版实体的boundingBox保持原样，候选相交按标量比较，避免为每个现场实体分配查询盒。
+    private static boolean intersects(AxisAlignedBB first, AxisAlignedBB second) {
+        return first != null && second != null
+            && Math.max(first.minX, first.maxX) > Math.min(second.minX, second.maxX)
+            && Math.min(first.minX, first.maxX) < Math.max(second.minX, second.maxX)
+            && Math.max(first.minY, first.maxY) > Math.min(second.minY, second.maxY)
+            && Math.min(first.minY, first.maxY) < Math.max(second.minY, second.maxY)
+            && Math.max(first.minZ, first.maxZ) > Math.min(second.minZ, second.maxZ)
+            && Math.min(first.minZ, first.maxZ) < Math.max(second.minZ, second.maxZ);
+    }
+
     /** 观察只消费已存在区块；数量超过限额保持未知，不创建整世界实体列表。 */
     static Actual observe(WorldServer world, Target target, ForgeConstructionChunks chunks, boolean loadedOnly) throws IOException {
         if (ForgeVehicleConstruction.accepts(target)) return ForgeVehicleConstruction.observe(world, target, chunks, loadedOnly);
@@ -184,7 +198,10 @@ public final class ForgeEntityConstruction implements ConstructionCapability {
             if (loadedOnly && !world.getChunkProvider().chunkExists(x, z)) return null;
             if (!loadedOnly && !chunks.holds(x << 4, z << 4)) throw new IOException("实体占用查询区域未完整持有");
         }
-        AxisAlignedBB box = wanted.boundingBox;
+        AxisAlignedBB raw = wanted.boundingBox;
+        AxisAlignedBB box = AxisAlignedBB.getBoundingBox(Math.min(raw.minX, raw.maxX), Math.min(raw.minY, raw.maxY),
+            Math.min(raw.minZ, raw.maxZ), Math.max(raw.minX, raw.maxX), Math.max(raw.minY, raw.maxY), Math.max(raw.minZ, raw.maxZ)),
+            nearby = box.expand(.25, .25, .25);
         List<SemanticValue> observed = new ArrayList<>(), support = new ArrayList<>();
         SemanticValue matched = null;
         int intersecting = 0, visited = 0;
@@ -197,10 +214,10 @@ public final class ForgeEntityConstruction implements ConstructionCapability {
                 if (++visited > MAX_ENTITY_VISITS) return new Actual(target, "qz:unknown_entity", SemanticValue.properties(), 0, false,
                     false, Collections.emptyList(), false, "实体现场局部查询超过有界额度");
                 Entity entity = (Entity) object;
-                if (entity.isDead || !entity.boundingBox.intersectsWith(box.expand(.25, .25, .25))) continue;
+                if (entity.isDead || !intersects(entity.boundingBox, nearby)) continue;
                 AxisAlignedBB otherBox = entity.getBoundingBox(), collisionBox = wanted.getCollisionBox(entity);
-                if (otherBox != null && otherBox.intersectsWith(box) || collisionBox != null && collisionBox.intersectsWith(box)) collision = true;
-                if (!(entity instanceof EntityHanging) || !entity.boundingBox.intersectsWith(box)) continue;
+                if (intersects(otherBox, box) || intersects(collisionBox, box)) collision = true;
+                if (!(entity instanceof EntityHanging) || !intersects(entity.boundingBox, box)) continue;
                 intersecting++;
                 if (intersecting > 1) return new Actual(target, "qz:entity_conflict",
                     SemanticValue.properties(SemanticValue.property("overlap", SemanticValue.bool(true))), 0, false,
