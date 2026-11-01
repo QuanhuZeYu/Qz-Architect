@@ -16,6 +16,10 @@ public interface ConstructionExecution {
         public boolean done(BuildJob.Work item) { return item.completion != null && item.completion.done(); }
         @Override
         public ConstructionCapability.Plan plan(BuildJob.Work item, ConstructionData.Actual current) {
+            if (club.heiqi.qz_architect.core.content.ContentRecord.ENTITY.equals(item.target.ref.partition)
+                && item.completion != null && item.completion.uncertainState())
+                return new ConstructionCapability.Plan(ConstructionData.Result.of(ConstructionData.Status.UNSUPPORTED,
+                    "实体上次用量或受理结果待核对，保留预扣并停止静态重放"), null);
             return item.capability.planStatic(item.content, current, ConstructionStatus.Mode.SURVIVAL, false);
         }
         @Override

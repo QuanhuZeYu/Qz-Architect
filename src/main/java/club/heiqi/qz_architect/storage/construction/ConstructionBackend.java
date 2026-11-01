@@ -47,7 +47,8 @@ public final class ConstructionBackend implements BuildJob.Backend {
     private volatile boolean completionBlocked;
     private Runnable wake = () -> {};
     private Path completionPath;
-    private CompletionPages completions, contentCompletions;
+    private CompletionPages completions, contentCompletions, entityCompletions;
+    private long entityCursor;
     private final ConstructionPreparation attachmentPreparation = new ConstructionPreparation(false);
     private ConstructionData.Target attachmentTarget;
     private BodyReader body;
@@ -97,6 +98,7 @@ public final class ConstructionBackend implements BuildJob.Backend {
     public void checkpoint() throws IOException {
         if (completions != null) completions.checkpoint();
         if (contentCompletions != null) contentCompletions.checkpoint();
+        if (entityCompletions != null) entityCompletions.checkpoint();
     }
 
     private void active() {
@@ -290,9 +292,7 @@ public final class ConstructionBackend implements BuildJob.Backend {
                     attachmentTarget = new ConstructionData.Target(x, y, z, attachment);
                 });
                 if (attachment == null && done) {
-                    skipped = Math.addExact(skipped, body.entityCount());
-                    exhausted = true;
-                    break;
+                    return entities(available, deadline, skipped, references);
                 }
             }
             minimum = body.recordMemoryBytes(attachment);
@@ -349,6 +349,34 @@ public final class ConstructionBackend implements BuildJob.Backend {
         return new BuildJob.Segment(Collections.emptyList(), 0, minimum, exhausted, rows, skipped, references);
     }
 
+    private BuildJob.Segment entities(long available, long deadline, long skipped, long references) throws IOException {
+        if (entityCursor == body.entityCount()) {
+            exhausted = true;
+            return new BuildJob.Segment(Collections.emptyList(), 0, 0, true, rows, skipped, references);
+        }
+        ContentRecord record = body.entity(entityCursor);
+        long required = Math.addExact(Math.multiplyExact(body.recordMemoryBytes(record.ref), 3L),
+            Math.addExact(cellBytes, completionPath == null ? 0 : CompletionPages.CACHE_BYTES + 256L));
+        if (required > available) return new BuildJob.Segment(Collections.emptyList(), 0, required, false, rows, skipped, references);
+        ConstructionData.Target target = EntityTargetPreparation.prepare(body, record, interpreter, facts.transform);
+        required = Math.max(required, Math.addExact(target.semanticBytes, cellBytes + 512L));
+        if (required > available) return new BuildJob.Segment(Collections.emptyList(), 0, required, false, rows, skipped, references);
+        if (completionPath != null && entityCompletions == null)
+            entityCompletions = CompletionPages.entities(CompletionPages.entitiesFile(completionPath), facts, body.recordCount(), true,
+                () -> { completionBlocked = false; wake.run(); });
+        completionBlocked = entityCompletions != null;
+        BuildJob.Completion completion = entityCompletions == null ? null : entityCompletions.pin(target);
+        if (entityCompletions != null && completion == null)
+            return new BuildJob.Segment(Collections.emptyList(), 0, required, false, rows, skipped, references);
+        completionBlocked = false;
+        ConstructionData.Capability capability = registry.find(target.interpretation.identity);
+        BuildJob.Work work = new BuildJob.Work(ordinal++, target, record,
+            capability instanceof ConstructionCapability ? (ConstructionCapability) capability : null, required, completion);
+        entityCursor++;
+        unchanged();
+        return new BuildJob.Segment(Collections.singletonList(work), required, required, false, rows, skipped, references);
+    }
+
     @Override
     public void close() throws IOException {
         preparation.clear();
@@ -361,7 +389,11 @@ public final class ConstructionBackend implements BuildJob.Backend {
             } finally {
                 completions = null;
                 try { if (contentCompletions != null) contentCompletions.close(); }
-                finally { contentCompletions = null; if (body != null) body.close(); }
+                finally {
+                    contentCompletions = null;
+                    try { if (entityCompletions != null) entityCompletions.close(); }
+                    finally { entityCompletions = null; if (body != null) body.close(); }
+                }
             }
         } finally {
             body = null;

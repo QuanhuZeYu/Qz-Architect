@@ -156,8 +156,8 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     @Override
     public Interpretation interpret(ContentRecord record, ContentRecord sourceContext, SpatialTransform transform)
         throws IOException {
-        if (ContentRecord.ENTITY.equals(record.ref.partition)) return entity(record, transform);
         ContentRecord formal = project(record, sourceContext);
+        if (ContentRecord.ENTITY.equals(formal.ref.partition) && registry.find(formal.contract) == null) return entity(formal, transform);
         if (ContentRecord.COMPOSITE.equals(formal.ref.partition)) return transform(composite(formal), transform);
         Capability capability = registry.find(formal.contract);
         SemanticValue savedBasis = SemanticFields.get(formal.value, "local_basis");
@@ -231,11 +231,13 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     public Interpretation transform(Interpretation source, SpatialTransform transform) throws IOException {
         if (source.state == null) return source;
         if (SemanticFields.get(source.state, "pose") != null) {
-            SemanticValue state = SemanticFields.with(
-                source.state,
-                "pose",
-                club.heiqi.qz_architect.core.space.EntityPose
-                    .transform(SemanticFields.get(source.state, "pose"), transform));
+            Capability capability = registry.find(source.identity);
+            SemanticValue state = capability == null ? SemanticFields.with(source.state, "pose",
+                club.heiqi.qz_architect.core.space.EntityPose.transform(SemanticFields.get(source.state, "pose"), transform))
+                : capability.transform(this, source.identity, source.state, transform);
+            boolean encoded = state != null;
+            if (!encoded) state = SemanticFields.with(source.state, "semantic_gap",
+                SemanticValue.text("实体姿态无法由目标挂载几何表达"));
             return new Interpretation(
                 source.identity,
                 state,
@@ -245,12 +247,12 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
                 source.role,
                 null,
                 source.dependent,
-                source.problem,
+                encoded ? source.problem : "实体姿态无法由目标挂载几何表达",
                 source.localState,
                 source.localBasis(),
                 source.components,
                 source.relations,
-                source.semanticComplete);
+                source.semanticComplete && encoded);
         }
         int[] old = source.localBasis(), outer = transform.basis(), basis = new int[3];
         for (int world = 0; world < 3; world++) {

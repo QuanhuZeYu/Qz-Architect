@@ -31,6 +31,7 @@ abstract class InstanceDemandSelection implements MaterialDemandResolver.Selecti
     private final String key = UUID.randomUUID().toString(), basis;
     private final ConstructionPreparation preparation = new ConstructionPreparation();
     protected boolean readingPreparation;
+    protected long entityRecords;
 
     InstanceDemandSelection(InstanceFacts facts, Path progressRoot, MaterialDemandResolver.Snapshot resolver,
         LongSupplier currentResolverRevision, LongSupplier currentContentRevision, Runnable wake) {
@@ -96,6 +97,13 @@ abstract class InstanceDemandSelection implements MaterialDemandResolver.Selecti
     @Override
     public final Resolution extra(ContentReader reader, club.heiqi.qz_architect.core.content.ContentRecord record,
         Resolution full) throws IOException {
+        if (club.heiqi.qz_architect.core.content.ContentRecord.ENTITY.equals(record.ref.partition)) {
+            if (!accepts()) return null;
+            entityRecords = ((club.heiqi.qz_architect.storage.binary.BodyReader) reader).recordCount();
+            ConstructionData.Target target = club.heiqi.qz_architect.storage.construction.EntityTargetPreparation.prepare(
+                reader, record, content.semantics(), facts.transform);
+            return select(target, full);
+        }
         if (!club.heiqi.qz_architect.content.vanilla.VanillaContracts.INVENTORY.equals(record.contract)) return extra(full);
         if (!accepts()) return null;
         long x = club.heiqi.qz_architect.core.content.SemanticFields.get(record.value, "x").bits();

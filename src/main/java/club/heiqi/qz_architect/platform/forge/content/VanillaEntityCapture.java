@@ -24,6 +24,7 @@ public final class VanillaEntityCapture {
     private final ContentRegistry<Capability> registry = new ContentRegistry<>("capture:entity");
 
     public VanillaEntityCapture() {
+        ForgePlaceableEntityInput.install(this);
         registry.register("Item", "qz:vanilla", null, (entity, assembler) -> {
             if (!entity.sourceClass.equals("net.minecraft.entity.item.EntityItem")) return false;
             NBTTagCompound tag = NbtSnapshot.decode(entity.nbt);
@@ -90,7 +91,7 @@ public final class VanillaEntityCapture {
         }
     }
 
-    private static SemanticValue source(ForgeCaptureSource.EntityCell entity, byte[] nbt) {
+    static SemanticValue source(ForgeCaptureSource.EntityCell entity, byte[] nbt) {
         return SemanticValue.properties(
             SemanticValue.property("platform", SemanticValue.text("forge")),
             SemanticValue.property("game_version", SemanticValue.text("1.7.10")),

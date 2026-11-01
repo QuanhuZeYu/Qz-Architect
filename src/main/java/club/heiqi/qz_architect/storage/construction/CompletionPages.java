@@ -131,12 +131,28 @@ public final class CompletionPages implements AutoCloseable {
         return new CompletionPages(path, facts, writable, released, true);
     }
 
+    public static Revision observeEntities(Path root, InstanceFacts facts) { return observe(entitiesFile(file(root, facts))); }
+
+    public static Path entitiesFile(Path body) { return body.resolveSibling(body.getFileName() + ".entities"); }
+
+    public static CompletionPages entities(Path path, InstanceFacts facts, long records, boolean writable, Runnable released) throws IOException {
+        return new CompletionPages(path, facts, writable, released, true, records);
+    }
+
+    private long entityRecords = -1;
+
     private CompletionPages(Path path, InstanceFacts facts, boolean writable, Runnable released, boolean contentStates) throws IOException {
+        this(path, facts, writable, released, contentStates, -1);
+    }
+
+    private CompletionPages(Path path, InstanceFacts facts, boolean writable, Runnable released, boolean contentStates, long records) throws IOException {
+        this.entityRecords = records;
         this.contentStates = contentStates;
         this.released = released;
         this.writable = writable;
         this.path = path.toAbsolutePath().normalize();
-        cells = Math.multiplyExact(Math.multiplyExact(Math.multiplyExact(facts.sizeX, facts.sizeY), facts.sizeZ), contentStates ? 2L : 1L);
+        cells = records >= 0 ? Math.multiplyExact(records, 4L)
+            : Math.multiplyExact(Math.multiplyExact(Math.multiplyExact(facts.sizeX, facts.sizeY), facts.sizeZ), contentStates ? 2L : 1L);
         sy = facts.sizeY;
         sz = facts.sizeZ;
         if (!writable && !Files.exists(path)) {
@@ -191,8 +207,15 @@ public final class CompletionPages implements AutoCloseable {
     /** 后台调用；不足以容纳整个语义单元时让出，待原批归还锁定页再续进。 */
     public BuildJob.Completion pin(ConstructionData.Target target) throws IOException {
         Set<Long> positions = new LinkedHashSet<>();
-        positions.add(ordinal(target.x, target.y, target.z));
-        for (ConstructionData.Target member : target.members) positions.add(ordinal(member.x, member.y, member.z));
+        if (entityRecords >= 0) {
+            if (!club.heiqi.qz_architect.core.content.ContentRecord.ENTITY.equals(target.ref.partition)
+                || target.ref.id < 0 || target.ref.id >= entityRecords) throw new IOException("实体完成身份超出来源记录范围");
+            // 每记录四位：安装完成/待核对、内容完成/待核对；同格多实体仍独立。
+            positions.add(Math.multiplyExact(target.ref.id, 4L));
+        } else {
+            positions.add(ordinal(target.x, target.y, target.z));
+            for (ConstructionData.Target member : target.members) positions.add(ordinal(member.x, member.y, member.z));
+        }
         Set<Long> wanted = new LinkedHashSet<>();
         for (long at : positions) wanted.add(at / PAGE_BITS);
         if (wanted.size() > MAX_PAGES) throw new IOException("单个安装单元超过静态完成页额度");

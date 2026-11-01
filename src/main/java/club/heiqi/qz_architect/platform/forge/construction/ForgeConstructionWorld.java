@@ -89,6 +89,18 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
     public boolean prepare(Target target, long deadline) throws IOException {
         requireHost();
         if (world.captureBlockSnapshots) throw new IOException("世界正在捕获其他动作快照，不能发起建造");
+        if (club.heiqi.qz_architect.core.content.ContentRecord.ENTITY.equals(target.ref.partition)) {
+            preparationProblem = "";
+            try {
+                boolean ready = ForgeEntityConstruction.prepare(world, target, chunks, deadline);
+                preparingWindow = !ready;
+                return ready;
+            } catch (club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent.HostEncodingGap | ForgeConstructionChunks.CapacityGap gap) {
+                preparationProblem = gap.getMessage();
+                chunks.close();
+                return true;
+            }
+        }
         if (preparing != target) {
             List<int[]> next = new ArrayList<>();
             region(next, target);
@@ -167,6 +179,11 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
     @Override
     public Actual read(Target target) throws IOException {
         requireHost();
+        if (club.heiqi.qz_architect.core.content.ContentRecord.ENTITY.equals(target.ref.partition)) {
+            if (!preparationProblem.isEmpty()) return new Actual(target, "qz:unknown_entity",
+                club.heiqi.qz_architect.core.content.SemanticValue.properties(), 0, false, false, Collections.emptyList(), false, preparationProblem);
+            return ForgeEntityConstruction.observe(world, target, chunks, false);
+        }
         if (preparing == target && !preparationProblem.isEmpty())
             return new Actual(target, "", null, 0, false, false, Collections.emptyList(), false, preparationProblem);
         int[] p = position(target);
@@ -190,6 +207,8 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
     /** 观察不申请票据、不触发加载；支撑及成员邻域未加载时返回未知。 */
     public Actual observeLoaded(Target target) throws IOException {
         requireHost();
+        if (club.heiqi.qz_architect.core.content.ContentRecord.ENTITY.equals(target.ref.partition))
+            return ForgeEntityConstruction.observe(world, target, chunks, true);
         List<Target> members = new ArrayList<>();
         members.add(target);
         members.addAll(target.members);
@@ -234,6 +253,8 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
     public Outcome execute(Action action) throws IOException {
         requireHost();
         if (world.captureBlockSnapshots) return unchanged("世界正在捕获其他动作，未发起写入");
+        if (action.operation == ConstructionCapability.Operation.ENTITY)
+            return ForgeEntityConstruction.execute(world, action, chunks, () -> !closed);
         if (action.operation == ConstructionCapability.Operation.INVENTORY) {
             int[] p = position(action.target);
             if (!chunks.holds(p[0], p[2])) throw new IOException("库存动作必需区块未持有占用");

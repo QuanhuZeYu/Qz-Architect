@@ -110,7 +110,8 @@ public final class DynamicInstanceDemandSelection extends InstanceDemandSelectio
 
     @Override
     protected Resolution select(ConstructionData.Target target, Resolution full) {
-        if (club.heiqi.qz_architect.content.vanilla.InventoryConstruction.CONTRACT.equals(target.content.contract)
+        if (club.heiqi.qz_architect.core.content.ContentRecord.ENTITY.equals(target.ref.partition)
+            || club.heiqi.qz_architect.content.vanilla.InventoryConstruction.CONTRACT.equals(target.content.contract)
             || club.heiqi.qz_architect.content.vanilla.InventoryConstruction.inline(target) != null) inventories = true;
         long held = targetBytes(target);
         for (MaterialDemand.Row row : full.rows) held = Math.addExact(held, row.memoryBytes());
@@ -194,6 +195,12 @@ public final class DynamicInstanceDemandSelection extends InstanceDemandSelectio
     private Resolution inspect(ConstructionData.Target target, Resolution full, ConstructionData.Actual actual) throws IOException {
         if (club.heiqi.qz_architect.content.vanilla.InventoryConstruction.CONTRACT.equals(target.content.contract))
             return inspectContents(target, full, actual);
+        if (club.heiqi.qz_architect.core.content.ContentRecord.ENTITY.equals(target.ref.partition)) {
+            club.heiqi.qz_architect.storage.binary.ValueCodec.writeText(inventoryFacts, target.ref.partition);
+            inventoryFacts.writeLong(target.ref.id);
+            club.heiqi.qz_architect.storage.binary.ValueCodec.write(inventoryFacts, actual.state);
+            club.heiqi.qz_architect.storage.binary.ValueCodec.writeText(inventoryFacts, actual.problem);
+        }
         ConstructionData.Capability capability = capabilities.find(target.interpretation == null
             ? target.content.contract : target.interpretation.identity);
         ConstructionData.Result result = capability == null
@@ -276,8 +283,14 @@ public final class DynamicInstanceDemandSelection extends InstanceDemandSelectio
     @Override public void playSound(String name, double x, double y, double z, float volume, float pitch) {}
     @Override public void playSoundToNearExcept(EntityPlayer player, String name, double x, double y, double z, float volume, float pitch) {}
     @Override public void spawnParticle(String name, double x, double y, double z, double dx, double dy, double dz) {}
-    @Override public void onEntityCreate(Entity entity) {}
-    @Override public void onEntityDestroy(Entity entity) {}
+    private void entityChanged(Entity entity) {
+        net.minecraft.util.AxisAlignedBB box = entity.boundingBox;
+        dirty(net.minecraft.util.MathHelper.floor_double(box.minX), net.minecraft.util.MathHelper.floor_double(box.minY),
+            net.minecraft.util.MathHelper.floor_double(box.minZ), net.minecraft.util.MathHelper.floor_double(box.maxX),
+            net.minecraft.util.MathHelper.floor_double(box.maxY), net.minecraft.util.MathHelper.floor_double(box.maxZ));
+    }
+    @Override public void onEntityCreate(Entity entity) { entityChanged(entity); }
+    @Override public void onEntityDestroy(Entity entity) { entityChanged(entity); }
     @Override public void playRecord(String name, int x, int y, int z) {}
     @Override public void broadcastSound(int sound, int x, int y, int z, int data) {}
     @Override public void playAuxSFX(EntityPlayer player, int effect, int x, int y, int z, int data) {}

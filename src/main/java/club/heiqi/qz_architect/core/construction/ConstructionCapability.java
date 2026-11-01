@@ -38,7 +38,7 @@ public interface ConstructionCapability extends ConstructionData.Capability {
         }
     }
 
-    enum Operation { INSTALL, INVENTORY }
+    enum Operation { INSTALL, INVENTORY, ENTITY }
 
     final class Action {
 

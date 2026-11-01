@@ -97,13 +97,17 @@ public final class ForgeBlockContent {
     }
 
     public ContentRegistry<ConstructionData.Capability> construction(SpatialTransform transform) {
-        return VanillaConstruction.registry(semantics, semantics.identities(), transform);
+        ContentRegistry<ConstructionData.Capability> result = VanillaConstruction.registry(semantics, semantics.identities(), transform);
+        for (String identity : club.heiqi.qz_architect.content.vanilla.VanillaPlaceableEntities.IDENTITIES)
+            result.register(identity, "qz:entity", result.provider(identity), new club.heiqi.qz_architect.platform.forge.construction.ForgeEntityConstruction());
+        return result;
     }
 
     private static void install() {
         if (installed) return;
         installed = true;
         ContentSemantics.registerInput("forge:1.7.10", "qz:forge", null, new ForgeSourceInput());
+        ContentSemantics.registerInput("forge:entity:1.7.10", "qz:forge", null, new ForgePlaceableEntityInput());
         for (String identity : VanillaSpatialContracts.identities()
             .keySet()) {
             Block block = registered(identity);
@@ -348,6 +352,8 @@ public final class ForgeBlockContent {
     /** 已经变换的正式实体姿态回写；roll、反射和未知行为由宿主缺口反馈。 */
     public NBTTagCompound encodeEntity(Interpretation value, NBTTagCompound source) throws IOException {
         if (!value.semanticComplete) throw new HostEncodingGap(value.problem);
+        if (club.heiqi.qz_architect.content.vanilla.VanillaPlaceableEntities.IDENTITIES.contains(value.identity))
+            return ForgePlaceableEntityInput.encode(value);
         SemanticValue pose = SemanticFields.get(value.state, "pose");
         if (pose == null) throw new IOException("实体解释缺少正式pose");
         float[] angles = club.heiqi.qz_architect.core.space.EntityPose.yawPitch(pose);
