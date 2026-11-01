@@ -102,6 +102,8 @@ public final class ForgeBlockContent {
             result.register(identity, "qz:entity", result.provider(identity), new club.heiqi.qz_architect.platform.forge.construction.ForgeEntityConstruction());
         for (String identity : club.heiqi.qz_architect.content.vanilla.VanillaVehicles.IDENTITIES)
             result.register(identity, "qz:entity", result.provider(identity), new club.heiqi.qz_architect.platform.forge.construction.ForgeEntityConstruction());
+        String boat = club.heiqi.qz_architect.content.etfuturum.EtFuturumBoats.BOAT;
+        result.register(boat, "qz:entity", result.provider(boat), new club.heiqi.qz_architect.platform.forge.construction.ForgeEntityConstruction());
         return result;
     }
 
@@ -355,6 +357,7 @@ public final class ForgeBlockContent {
     /** 已经变换的正式实体姿态回写；roll、反射和未知行为由宿主缺口反馈。 */
     public NBTTagCompound encodeEntity(Interpretation value, NBTTagCompound source) throws IOException {
         if (!value.semanticComplete) throw new HostEncodingGap(value.problem);
+        if (club.heiqi.qz_architect.content.etfuturum.EtFuturumBoats.BOAT.equals(value.identity)) return ForgeEtFuturumBoatInput.encode(value);
         if (club.heiqi.qz_architect.content.vanilla.VanillaVehicles.IDENTITIES.contains(value.identity)) return ForgeVehicleInput.encode(value);
         if (club.heiqi.qz_architect.content.vanilla.VanillaPlaceableEntities.IDENTITIES.contains(value.identity))
             return ForgePlaceableEntityInput.encode(value);

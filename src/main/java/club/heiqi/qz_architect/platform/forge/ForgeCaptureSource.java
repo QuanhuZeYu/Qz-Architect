@@ -343,6 +343,13 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
                 entityIds.advance();
                 continue;
             }
+            // 已证明的内生seat在本步改采owner完整快照，再沿writer来源UUID持久去重；无证明时保留原实体及来源缺口。
+            net.minecraft.entity.Entity owner = club.heiqi.qz_architect.platform.forge.construction.ForgeEtFuturumBoatHost
+                .captureOwner(entity, world, chunk, request);
+            boolean derivedBoat = owner != null;
+            if (derivedBoat) {
+                entity = owner; x = owner.posX - request.minX; y = owner.posY - request.minY; z = owner.posZ - request.minZ;
+            }
             String identity = net.minecraft.entity.EntityList.getEntityString(entity);
             String sourceClass = entity.getClass()
                 .getName();
@@ -369,7 +376,7 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
             }
             byte[] nbt = bytes.bytes();
             occupied += base + nbt.length * 4L;
-            snapshots.add(new EntityCell(identity, sourceClass, source, entitySequence, x, y, z, yaw, pitch, nbt));
+            snapshots.add(new EntityCell(identity, sourceClass, source, entitySequence, x, y, z, yaw, pitch, nbt, derivedBoat));
             entitySequence = Math.incrementExact(entitySequence);
             entityIds.advance();
         }
@@ -535,6 +542,7 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
     public static final class EntityCell {
 
         public final String identity, sourceClass;
+        public final boolean derivedBoat;
         public final java.util.UUID source;
         public final long sequence;
         public final double x, y, z;
@@ -543,6 +551,12 @@ public final class ForgeCaptureSource implements CaptureJob.Source {
 
         EntityCell(String identity, String sourceClass, java.util.UUID source, long sequence, double x, double y,
             double z, float yaw, float pitch, byte[] nbt) {
+            this(identity, sourceClass, source, sequence, x, y, z, yaw, pitch, nbt, false);
+        }
+
+        EntityCell(String identity, String sourceClass, java.util.UUID source, long sequence, double x, double y,
+            double z, float yaw, float pitch, byte[] nbt, boolean derivedBoat) {
+            this.derivedBoat = derivedBoat;
             this.identity = identity;
             this.sourceClass = sourceClass;
             this.source = source;

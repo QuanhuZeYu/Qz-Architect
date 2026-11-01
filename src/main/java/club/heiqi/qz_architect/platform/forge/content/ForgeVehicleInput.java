@@ -114,6 +114,10 @@ public final class ForgeVehicleInput implements ContentSemantics.InputMapper {
 
     /** 名称只能来自同名成品物品；规范Key与写入共用库存的无损往返。 */
     public static List<Material> materials(Interpretation value) throws IOException {
+        if (VanillaVehicles.BOAT.equals(value.identity)) {
+            String problem = club.heiqi.qz_architect.platform.forge.construction.ForgeEtFuturumBoatHost.nativeProblem();
+            if (!problem.isEmpty()) throw new ForgeBlockContent.HostEncodingGap(problem);
+        }
         Object found = Item.itemRegistry.getObject(value.identity);
         if (!(found instanceof Item) || !value.identity.equals(Item.itemRegistry.getNameForObject(found)))
             throw new ForgeBlockContent.HostEncodingGap("当前宿主缺少车辆成品物品：" + value.identity);

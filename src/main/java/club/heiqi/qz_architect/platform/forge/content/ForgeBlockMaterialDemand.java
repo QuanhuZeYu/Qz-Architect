@@ -82,6 +82,7 @@ public final class ForgeBlockMaterialDemand {
             registerDefault(resolver, ContentRecord.ENTITY, identity, capability);
         for (String identity : club.heiqi.qz_architect.content.vanilla.VanillaVehicles.IDENTITIES)
             registerDefault(resolver, ContentRecord.ENTITY, identity, capability);
+        registerDefault(resolver, ContentRecord.ENTITY, club.heiqi.qz_architect.content.etfuturum.EtFuturumBoats.BOAT, capability);
         registerDefault(resolver, ContentRecord.ENTITY, "qz:entity", capability);
         registerDefault(resolver, ContentRecord.ENTITY, "forge:entity_source", capability);
         // 历史替换件 ENTRY 经同一解释器读取来源凭据，不为原始宿主身份另立材料语义。
@@ -165,7 +166,9 @@ public final class ForgeBlockMaterialDemand {
             List<Material> materials = club.heiqi.qz_architect.content.vanilla.VanillaPlaceableEntities.IDENTITIES.contains(content.identity)
                 ? ForgePlaceableEntityInput.materials(content)
                 : club.heiqi.qz_architect.content.vanilla.VanillaVehicles.IDENTITIES.contains(content.identity)
-                    ? ForgeVehicleInput.materials(content) : content.materials;
+                    ? ForgeVehicleInput.materials(content)
+                    : club.heiqi.qz_architect.content.etfuturum.EtFuturumBoats.BOAT.equals(content.identity)
+                        ? club.heiqi.qz_architect.platform.forge.construction.ForgeEtFuturumBoatHost.materials() : content.materials;
             for (Material material : materials)
                 rows.add(new MaterialDemand.Row(material.identity, material.damage, material.count, material.data()));
         } catch (ForgeBlockContent.HostEncodingGap gap) { return Resolution.unresolved(); }

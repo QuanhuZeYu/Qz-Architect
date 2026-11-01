@@ -29,6 +29,7 @@ public final class BuiltinContentSemantics {
     public static void install() {
         club.heiqi.qz_architect.content.vanilla.VanillaPlaceableEntities.install();
         club.heiqi.qz_architect.content.vanilla.VanillaVehicles.install();
+        club.heiqi.qz_architect.content.etfuturum.EtFuturumBoats.install();
         ContentSemantics.Capability capability = new ContentSemantics.Capability() {
 
             @Override

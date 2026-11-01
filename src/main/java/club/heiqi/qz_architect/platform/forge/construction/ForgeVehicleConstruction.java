@@ -42,7 +42,8 @@ import club.heiqi.qz_architect.platform.forge.content.ForgeVehicleInput;
 final class ForgeVehicleConstruction {
     private ForgeVehicleConstruction() {}
 
-    static boolean accepts(Target target) { return target.interpretation != null && VanillaVehicles.IDENTITIES.contains(target.interpretation.identity); }
+    static boolean accepts(Target target) { return target.interpretation != null
+        && (VanillaVehicles.IDENTITIES.contains(target.interpretation.identity) || ForgeEtFuturumBoatHost.accepts(target)); }
 
     private static Class<?> implementation(String identity) {
         if (VanillaVehicles.BOAT.equals(identity)) return EntityBoat.class;
@@ -55,6 +56,7 @@ final class ForgeVehicleConstruction {
     }
 
     static Entity create(WorldServer world, Target target) throws IOException {
+        if (ForgeEtFuturumBoatHost.accepts(target)) return ForgeEtFuturumBoatHost.create(world, target);
         Interpretation value = target.interpretation;
         if (value == null || !value.semanticComplete) throw new ForgeBlockContent.HostEncodingGap(value == null ? "车辆缺少正式解释" : value.problem);
         ForgeVehicleInput.materials(value);
@@ -99,6 +101,8 @@ final class ForgeVehicleConstruction {
     }
 
     private static boolean configuration(Entity actual, Interpretation wanted) throws IOException {
+        if (club.heiqi.qz_architect.content.etfuturum.EtFuturumBoats.BOAT.equals(wanted.identity))
+            return ForgeEtFuturumBoatHost.configuration(actual);
         if (actual.getClass() != implementation(wanted.identity) || actual.isDead || !ForgeEntityConstruction.normalBehavior(actual)
             || !Float.isFinite(actual.rotationYaw) || actual.rotationPitch % 360 != 0) return false;
         if (actual instanceof EntityMinecart) {
@@ -196,6 +200,7 @@ final class ForgeVehicleConstruction {
                 if (++visited > 1024) return new Observation(problem(target, "车辆现场局部实体访问超过内部额度"), null);
                 Entity entity = (Entity) value;
                 if (entity.isDead || !entity.boundingBox.intersectsWith(box)) continue;
+                if (ForgeEtFuturumBoatHost.accepts(target) && ForgeEtFuturumBoatHost.derivedSeat(entity, world)) continue;
                 if (++occupants > 1) return new Observation(new Actual(target, "qz:vehicle_conflict", SemanticValue.properties(),
                     0, false, true, Collections.emptyList(), false), null);
                 boolean match = matches(entity, target.interpretation);
@@ -205,7 +210,7 @@ final class ForgeVehicleConstruction {
             }
         }
         // 与原版物品放置一致保留Boat的收缩碰撞空间；水方块无碰撞盒，地表同样允许放置。
-        AxisAlignedBB collisionBox = wanted instanceof EntityBoat ? box.contract(.1, .1, .1) : box;
+        AxisAlignedBB collisionBox = (wanted instanceof EntityBoat || ForgeEtFuturumBoatHost.boat(wanted)) ? box.contract(.1, .1, .1) : box;
         List<AxisAlignedBB> collisions = new ArrayList<>();
         boolean collision = false, supported = false;
         for (int x = MathHelper.floor_double(box.minX); x <= MathHelper.floor_double(box.maxX); x++)
@@ -216,7 +221,7 @@ final class ForgeVehicleConstruction {
                     block.addCollisionBoxesToList(world, x, y, z, collisionBox, collisions, wanted);
                     if (!collisions.isEmpty()) collision = true;
                     collisions.clear();
-                    if (wanted instanceof EntityBoat && y <= MathHelper.floor_double(box.minY))
+                    if ((wanted instanceof EntityBoat || ForgeEtFuturumBoatHost.boat(wanted)) && y <= MathHelper.floor_double(box.minY))
                         supported |= block.getMaterial() == Material.water || block.getMaterial().isSolid();
                     supports.add(SemanticValue.text(x + "," + y + "," + z + ":" + Block.blockRegistry.getNameForObject(block) + ":" + world.getBlockMetadata(x, y, z)));
                 }
@@ -280,6 +285,7 @@ final class ForgeVehicleConstruction {
         Actual before = observe(world, action.target, chunks, false);
         if (!before.problem.isEmpty() || !before.replaceable || !before.solidSupport || !Objects.equals(before.state, action.expected.state))
             return new Outcome(Disposition.UNCHANGED, false, Collections.emptyList(), Collections.emptyList(), "车辆现场已变化，保留现场");
+        if (ForgeEtFuturumBoatHost.accepts(action.target)) return ForgeEtFuturumBoatHost.execute(world, action, chunks, live);
         Entity entity = create(world, action.target);
         if (!ForgeEntityConstruction.usable(entity, chunks, live)) return unknown("车辆受理前宿主用途或区块占用已释放，保留预扣待核对");
         boolean accepted = world.spawnEntityInWorld(entity);

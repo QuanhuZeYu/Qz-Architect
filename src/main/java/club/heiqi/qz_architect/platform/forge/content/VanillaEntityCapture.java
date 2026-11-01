@@ -26,6 +26,7 @@ public final class VanillaEntityCapture {
     public VanillaEntityCapture() {
         ForgePlaceableEntityInput.install(this);
         ForgeVehicleInput.install(this);
+        registry.register(club.heiqi.qz_architect.platform.forge.construction.ForgeEtFuturumBoatHost.BOAT_ID, "qz:etfuturum_boat", null, new ForgeEtFuturumBoatInput());
         registry.register("Item", "qz:vanilla", null, (entity, assembler) -> {
             if (!entity.sourceClass.equals("net.minecraft.entity.item.EntityItem")) return false;
             NBTTagCompound tag = NbtSnapshot.decode(entity.nbt);

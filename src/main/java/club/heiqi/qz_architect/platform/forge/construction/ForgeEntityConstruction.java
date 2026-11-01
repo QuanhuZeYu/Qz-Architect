@@ -50,9 +50,13 @@ public final class ForgeEntityConstruction implements ConstructionCapability {
         if (!actual.replaceable || !actual.solidSupport)
             return new Plan(Result.of(Status.CONFLICT, "实体目标占用、支撑或已有内容冲突，保留现场"), null);
         try {
+            String hostProblem = ForgeEtFuturumBoatHost.accepts(actual.target) ? ForgeEtFuturumBoatHost.installationProblem()
+                : club.heiqi.qz_architect.content.vanilla.VanillaVehicles.BOAT.equals(value.identity) ? ForgeEtFuturumBoatHost.nativeProblem() : "";
+            if (!hostProblem.isEmpty()) return new Plan(Result.of(Status.UNSUPPORTED, hostProblem), null);
             Action action = new Action(Operation.ENTITY, Collections.singletonList(new Placement(actual.target,
                 value.identity, value.state, false, actual)), false, ForgeVehicleConstruction.accepts(actual.target)
-                    ? club.heiqi.qz_architect.platform.forge.content.ForgeVehicleInput.materials(value) : ForgePlaceableEntityInput.materials(value), Collections.emptyList());
+                    ? ForgeEtFuturumBoatHost.accepts(actual.target) ? ForgeEtFuturumBoatHost.materials()
+                        : club.heiqi.qz_architect.platform.forge.content.ForgeVehicleInput.materials(value) : ForgePlaceableEntityInput.materials(value), Collections.emptyList());
             return new Plan(Result.of(Status.NEEDED, "安装可生存实体"), action);
         } catch (IOException gap) {
             return new Plan(Result.of(Status.UNSUPPORTED, gap.getMessage()), null);
@@ -120,7 +124,8 @@ public final class ForgeEntityConstruction implements ConstructionCapability {
     }
 
     private static final java.lang.reflect.Field DROP_CHANCE = field(EntityItemFrame.class, "itemDropChance", "field_82337_e"),
-        CUSTOM_DATA = field(Entity.class, "customEntityData"), EXTENSIONS = field(Entity.class, "extendedProperties");
+        CUSTOM_DATA = field(Entity.class, "customEntityData"), EXTENSIONS = field(Entity.class, "extendedProperties"),
+        INVULNERABLE = field(Entity.class, "invulnerable", "field_83001_bt");
 
     private static java.lang.reflect.Field field(Class<?> type, String... names) {
         for (String name : names) try {
@@ -137,8 +142,11 @@ public final class ForgeEntityConstruction implements ConstructionCapability {
         catch (IllegalAccessException failure) { throw new IOException("实体只读行为字段访问失败", failure); }
     }
 
-    static boolean normalBehavior(Entity entity) throws IOException {
-        if (entity.isEntityInvulnerable()) return false;
+    static boolean normalBehavior(Entity entity) throws IOException { return normalBehavior(entity, false); }
+
+    static boolean normalBehavior(Entity entity, boolean intrinsicInvulnerable) throws IOException {
+        // 原模组内生seat固定覆写为无敌，来源持久Invulnerable仍须为false；其它扩展行为逐项保留门槛。
+        if (entity.isEntityInvulnerable() && !intrinsicInvulnerable || (Boolean) read(INVULNERABLE, entity)) return false;
         Object data = read(CUSTOM_DATA, entity), extensions = read(EXTENSIONS, entity);
         if (data != null && !((NBTTagCompound) data).hasNoTags() || !((java.util.Map<?, ?>) extensions).isEmpty()) return false;
         return !(entity instanceof EntityItemFrame) || Float.floatToRawIntBits((Float) read(DROP_CHANCE, entity)) == Float.floatToRawIntBits(1F);
