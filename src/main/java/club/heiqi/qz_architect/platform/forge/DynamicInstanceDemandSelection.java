@@ -21,7 +21,8 @@ import club.heiqi.qz_architect.core.material.MaterialDemandResolver.Resolution;
 import club.heiqi.qz_architect.platform.forge.construction.ForgeConstructionWorld;
 
 /** 动态材料独立持有宿主观察及失效监听，后台只交接有界单元。 */
-final class DynamicInstanceDemandSelection extends InstanceDemandSelection implements IWorldAccess {
+// Forge 的订阅包装器在独立类加载器中跨包调用，订阅方法的声明类必须可公开访问。
+public final class DynamicInstanceDemandSelection extends InstanceDemandSelection implements IWorldAccess {
 
     private static final int MAX_PENDING = 128;
     private final ContentRegistry<ConstructionData.Capability> capabilities;
