@@ -81,7 +81,14 @@ final class MaterialDemandService implements AutoCloseable {
         return value;
     }
 
-    private void wake() { synchronized (lock) { scheduleLocked(); } }
+    private void wake() {
+        synchronized (lock) {
+            // 运行中只合并通知，由泵的 finally 复查，避免宿主读取后台正在清理的 reader。
+            if (closed || pumpQueued) return;
+            // 提前唤醒复用单排合并；只等待宿主且没有 ready 时不空排后台泵。
+            if (invalidateAll || !invalidations.isEmpty() || hasWorkLocked()) scheduleLocked();
+        }
+    }
 
     private final AtomicLong publications = new AtomicLong();
     long publication() { return publications.incrementAndGet(); }
@@ -528,6 +535,7 @@ final class MaterialDemandService implements AutoCloseable {
             throw failure;
         } finally {
             synchronized (lock) {
+                // 泵运行中的唤醒已合并；清标后重查已发布的 ready，避免漏掉并发进展。
                 pumpQueued = false;
                 if (!closed && (invalidateAll || !invalidations.isEmpty() || hasWorkLocked())) scheduleLocked();
             }

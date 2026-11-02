@@ -24,7 +24,9 @@ import club.heiqi.qz_architect.platform.forge.construction.ForgeConstructionWorl
 // Forge 的订阅包装器在独立类加载器中跨包调用，订阅方法的声明类必须可公开访问。
 public final class DynamicInstanceDemandSelection extends InstanceDemandSelection implements IWorldAccess {
 
-    private static final int MAX_PENDING = 128;
+    // 未消费容量涵盖 pending、宿主在途和 ready，与工作片额度及宿主 deadline 独立。
+    // 目标仍逐项受既有 MAX_BYTES 保留量背压约束，不代表所有瞬时分配的硬上限。
+    private static final int MAX_PREFETCH_TARGETS = 4096;
     private final ContentRegistry<ConstructionData.Capability> capabilities;
     private final ForgeConstructionWorld source;
     private final WorldServer world;
@@ -110,7 +112,10 @@ public final class DynamicInstanceDemandSelection extends InstanceDemandSelectio
     @Override
     protected boolean accepts() {
         synchronized (pending) {
-            if (outstanding >= MAX_PENDING || bytes >= MAX_BYTES) { blocked = true; return false; }
+            if (outstanding >= MAX_PREFETCH_TARGETS || bytes >= MAX_BYTES) {
+                blocked = ready.isEmpty();
+                return false;
+            }
             return true;
         }
     }
@@ -124,7 +129,7 @@ public final class DynamicInstanceDemandSelection extends InstanceDemandSelectio
         for (MaterialDemand.Row row : full.rows) held = Math.addExact(held, row.memoryBytes());
         if (held > MAX_BYTES) { unsupported++; return full.uncertain(); }
         synchronized (pending) {
-            if (bytes + held > MAX_BYTES) { blocked = true; return null; }
+            if (bytes + held > MAX_BYTES) { blocked = ready.isEmpty(); return null; }
             bytes = Math.addExact(bytes, held);
             outstanding++;
             pending.addLast(new Pending(target, full, held));
@@ -201,8 +206,16 @@ public final class DynamicInstanceDemandSelection extends InstanceDemandSelectio
             }
             if (tracing != null && singleStarted != 0 && MaterialDemandProbe.enabled(tracing.revision))
                 tracing.single(System.nanoTime() - singleStarted);
-            synchronized (pending) { if (!closed) ready.addLast(value); blocked = false; }
+            boolean wakeWorker;
+            synchronized (pending) {
+                if (closed) break;
+                wakeWorker = ready.isEmpty();
+                ready.addLast(value);
+                blocked = false;
+            }
             published = true;
+            // 先发布可消费状态，再释放 selector 锁唤醒，保持 service → selector 锁序。
+            if (wakeWorker) wake.run();
         }
         if (published) wake.run();
         if (tracing != null && MaterialDemandProbe.enabled(tracing.revision)) {
