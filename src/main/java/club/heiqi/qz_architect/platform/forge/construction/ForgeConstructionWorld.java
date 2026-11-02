@@ -160,7 +160,8 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         Interpretation observed = content
             .observeContent(name, sourceToken, world.getTileEntity(p[0], p[1], p[2]), target.interpretation);
         String problem = observed != null && name.equals(observed.identity)
-            && content.internalTileEntity(target.interpretation) ? observed.problem : "";
+            && (content.internalTileEntity(target.interpretation)
+                || club.heiqi.qz_architect.content.vanilla.VanillaChestNames.supports(name)) ? observed.problem : "";
         if (target.interpretation != null) {
             String installation = content.installationIdentity(target.interpretation);
             Object available = installation == null ? null : Block.blockRegistry.getObject(installation);

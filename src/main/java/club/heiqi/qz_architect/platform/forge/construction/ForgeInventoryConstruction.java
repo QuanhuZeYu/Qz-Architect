@@ -96,6 +96,8 @@ public final class ForgeInventoryConstruction implements ConstructionCapability 
     }
     @Override public Plan plan(ContentRecord target, Actual actual, Mode mode, boolean force) {
         if (!actual.problem.isEmpty()) return new Plan(Result.of(Status.UNSUPPORTED, actual.problem), null);
+        if (SemanticFields.flag(actual.state, "inventory_owner_conflict"))
+            return new Plan(Result.of(Status.CONFLICT, "箱体名称与目标不符，保留已有内容"), null);
         if (SemanticFields.flag(actual.state, "inventory_conflict"))
             return new Plan(Result.of(Status.CONFLICT, "目标槽已含其他物品或 NBT，保留已有内容"), null);
         String owner = SemanticFields.text(target.value, "owner");
@@ -163,6 +165,13 @@ public final class ForgeInventoryConstruction implements ConstructionCapability 
                 || !Objects.equals(SemanticFields.text(target.interpretation.state, "machine"),
                     SemanticFields.text(observed.state, "machine"))))
             problem = "宿主机器构造与目标不符，保留库存";
+        if (target.interpretation != null
+            && club.heiqi.qz_architect.content.vanilla.VanillaChestNames.supports(target.interpretation.identity)
+            && !target.interpretation.semanticComplete) problem = target.interpretation.problem;
+        if (problem.isEmpty() && !ForgeChestNames.ownerMatches(target, tile))
+            return new Actual(target, observed.identity, SemanticValue.properties(
+                SemanticValue.property("inventory_owner_conflict", SemanticValue.bool(true))),
+                world.getBlockMetadata(p[0], p[1], p[2]), tile != null, true, Collections.emptyList(), false, "");
         if (!problem.isEmpty()) return new Actual(target, observed.identity, SemanticValue.properties(),
             world.getBlockMetadata(p[0], p[1], p[2]), tile != null, true, Collections.emptyList(), false, problem);
         return inspect(target, observed.identity, world.getBlockMetadata(p[0], p[1], p[2]), tile != null, access, problem);
@@ -221,7 +230,13 @@ public final class ForgeInventoryConstruction implements ConstructionCapability 
     }
 
     static Outcome execute(WorldServer world, int[] p, Action action, ForgeBlockContent content) throws IOException {
-        return fill(action, () -> new Access(world.getTileEntity(p[0], p[1], p[2])), () -> read(world, p, action.target, content), () -> true, changed -> {
+        TileEntity owner = world.getTileEntity(p[0], p[1], p[2]);
+        return fill(action, () -> new Access(world.getTileEntity(p[0], p[1], p[2])), () -> read(world, p, action.target, content),
+            () -> ForgeChestNames.ownerMatches(action.target, owner)
+                && (action.target.interpretation == null
+                    || !club.heiqi.qz_architect.content.vanilla.VanillaChestNames.supports(action.target.interpretation.identity)
+                    || world.getTileEntity(p[0], p[1], p[2]) == owner
+                        && action.identity.equals(Block.blockRegistry.getNameForObject(world.getBlock(p[0], p[1], p[2])))), changed -> {
             TileEntity tile = world.getTileEntity(p[0], p[1], p[2]);
             if (tile != null) tile.markDirty();
             world.markBlockForUpdate(p[0], p[1], p[2]);
@@ -253,6 +268,7 @@ public final class ForgeInventoryConstruction implements ConstructionCapability 
             ItemStack next = ItemStack.loadItemStackFromNBT(ForgeInventoryCodec.itemTag(SemanticFields.get(entry, "item")));
             if (old != null && !matches(next, old))
                 return new Outcome(Disposition.UNKNOWN, false, Collections.emptyList(), Collections.emptyList(), "宿主槽在填充过程中已变化，内容需动态核对");
+            if (!live.getAsBoolean()) return lost();
             try { access.set(slot, next); }
             catch (RuntimeException error) { problem = error; }
             if (!live.getAsBoolean()) return lost();

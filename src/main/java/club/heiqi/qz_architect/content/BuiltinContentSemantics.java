@@ -128,6 +128,7 @@ public final class BuiltinContentSemantics {
 
     /** 旧正式记录允许省略缺省字段；解释时显式化，保证目标与宿主观察共享比较语义。 */
     private static SemanticValue defaults(String identity, SemanticValue state) {
+        state = club.heiqi.qz_architect.content.vanilla.VanillaChestNames.normalize(identity, state);
         VanillaSpatialContracts.Kind kind = VanillaSpatialContracts.kind(identity);
         if (kind == null || state == null || state.type != SemanticValue.Type.PROPERTIES) return state;
         boolean isotropic = kind == VanillaSpatialContracts.Kind.ISOTROPIC;

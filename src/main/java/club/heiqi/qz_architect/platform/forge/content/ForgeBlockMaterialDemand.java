@@ -168,7 +168,8 @@ public final class ForgeBlockMaterialDemand {
                 : club.heiqi.qz_architect.content.vanilla.VanillaVehicles.IDENTITIES.contains(content.identity)
                     ? ForgeVehicleInput.materials(content)
                     : club.heiqi.qz_architect.content.etfuturum.EtFuturumBoats.BOAT.equals(content.identity)
-                        ? club.heiqi.qz_architect.platform.forge.construction.ForgeEtFuturumBoatHost.materials() : content.materials;
+                        ? club.heiqi.qz_architect.platform.forge.construction.ForgeEtFuturumBoatHost.materials()
+                        : club.heiqi.qz_architect.platform.forge.construction.ForgeChestNames.materials(content);
             for (Material material : materials)
                 rows.add(new MaterialDemand.Row(material.identity, material.damage, material.count, material.data()));
         } catch (ForgeBlockContent.HostEncodingGap gap) { return Resolution.unresolved(); }

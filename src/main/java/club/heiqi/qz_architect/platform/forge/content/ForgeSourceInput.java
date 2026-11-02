@@ -419,7 +419,7 @@ public final class ForgeSourceInput implements ContentSemantics.InputMapper {
                 } else state = gap(state, "旧多格来源缺少正式局部锚点");
             }
         }
-        return state;
+        return club.heiqi.qz_architect.content.vanilla.VanillaChestNames.normalize(contract, state);
     }
 
     static int ordinarySlots(String identity) {

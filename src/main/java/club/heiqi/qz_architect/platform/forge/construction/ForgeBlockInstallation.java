@@ -83,6 +83,10 @@ final class ForgeBlockInstallation {
 
     static void configure(TileEntity tile, String identity, SemanticValue state, int metadata) throws IOException {
         if (tile == null) throw new IOException("安装主体没有生成声明的方块实体：" + identity);
+        if (club.heiqi.qz_architect.content.vanilla.VanillaChestNames.supports(identity)) {
+            ForgeChestNames.configure(tile, state);
+            return;
+        }
         NBTTagCompound fresh = new NBTTagCompound();
         tile.writeToNBT(fresh);
         boolean changed = false;

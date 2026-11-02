@@ -98,6 +98,9 @@ public final class ForgeBlockContent {
 
     public ContentRegistry<ConstructionData.Capability> construction(SpatialTransform transform) {
         ContentRegistry<ConstructionData.Capability> result = VanillaConstruction.registry(semantics, semantics.identities(), transform);
+        for (String identity : new String[] { "minecraft:chest", "minecraft:trapped_chest" })
+            result.register(identity, "qz:forge-chest", result.provider(identity), new club.heiqi.qz_architect.platform.forge.construction.ForgeChestNames(
+                (club.heiqi.qz_architect.core.construction.ConstructionCapability) result.find(identity)));
         for (String identity : club.heiqi.qz_architect.content.vanilla.VanillaPlaceableEntities.IDENTITIES)
             result.register(identity, "qz:entity", result.provider(identity), new club.heiqi.qz_architect.platform.forge.construction.ForgeEntityConstruction());
         for (String identity : club.heiqi.qz_architect.content.vanilla.VanillaVehicles.IDENTITIES)
@@ -231,6 +234,8 @@ public final class ForgeBlockContent {
     }
 
     public String configurationProblem(String identity, SemanticValue state) {
+        if (club.heiqi.qz_architect.content.vanilla.VanillaChestNames.supports(identity))
+            return club.heiqi.qz_architect.platform.forge.construction.ForgeChestNames.problem(identity, state);
         if (club.heiqi.qz_architect.content.vanilla.VanillaSignText.sign(identity)) return ForgeSignText.problem(state);
         if (!identity.equals("minecraft:beacon")) return "";
         String replacement = ForgeBeaconReplacement.installationProblem(registered(ForgeBeaconReplacement.HOST));
@@ -317,6 +322,11 @@ public final class ForgeBlockContent {
         }
         SemanticValue state = vanillaProjection ? adapter.observe(metadata, data)
             : ForgeSourceInput.observe(identity, metadata, data);
+        if (club.heiqi.qz_architect.content.vanilla.VanillaChestNames.supports(identity)) {
+            String name = club.heiqi.qz_architect.platform.forge.construction.ForgeChestNames.name(tile);
+            state = SemanticFields.with(state, name == null ? "semantic_gap" : "name",
+                SemanticValue.text(name == null ? "现场箱体不是精确原版TileEntityChest" : name));
+        }
         if (ForgeBeaconReplacement.HOST.equals(hostIdentity) && ForgeBeaconReplacement.CONTRACT.equals(identity)
             && !ForgeBeaconReplacement.observed(metadata, tile, data))
             state = SemanticFields.with(state, "semantic_gap", SemanticValue.text("替换信标的实体或配置尚未声明兼容映射"));
