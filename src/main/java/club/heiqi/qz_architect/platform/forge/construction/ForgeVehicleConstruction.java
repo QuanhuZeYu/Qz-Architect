@@ -272,6 +272,7 @@ final class ForgeVehicleConstruction {
         if (!ForgeEntityConstruction.usable(entity, chunks, live)) return unknown("车辆受理前宿主用途或区块占用已释放，保留预扣待核对");
         ForgeRailcraftCarts.initializeOwner(entity, player);
         if (!ForgeEntityConstruction.usable(entity, chunks, live)) return unknown("矿车归属初始化期间用途或区块占用已释放，保留预扣待核对");
+        ForgeRailcraftTntPersistence.activate(entity);
         boolean accepted = world.spawnEntityInWorld(entity);
         if (!ForgeEntityConstruction.usable(entity, chunks, live) || !accepted || entity.isDead || world.getEntityByID(entity.getEntityId()) != entity
             || !ForgeRailcraftCarts.ownedBy(entity, player) || !matches(entity, action.target.interpretation)) return unknown("车辆受理后的身份、完整状态或宿主归属未确认，保留预扣待核对");

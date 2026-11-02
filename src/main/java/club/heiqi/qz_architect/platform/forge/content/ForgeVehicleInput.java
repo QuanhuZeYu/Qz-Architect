@@ -80,6 +80,8 @@ public final class ForgeVehicleInput implements ContentSemantics.InputMapper {
     public static SemanticValue state(String identity, NBTTagCompound tag, double[] local, String sourceClass) throws IOException {
         if (!club.heiqi.qz_architect.platform.forge.construction.ForgeRailcraftCarts.sourceDefaults(identity, sourceClass, tag)) return null;
         Set<String> known = new HashSet<>(GENERIC);
+        if (tag.hasKey(club.heiqi.qz_architect.platform.forge.construction.ForgeRailcraftTntPersistence.KEY))
+            known.add(club.heiqi.qz_architect.platform.forge.construction.ForgeRailcraftTntPersistence.KEY);
         if (!VanillaVehicles.BOAT.equals(identity)) known.addAll(Arrays.asList("CustomDisplayTile", "CustomName"));
         if (VanillaVehicles.slots(identity) != 0) known.add("Items");
         if (VanillaVehicles.FURNACE.equals(identity)) known.addAll(Arrays.asList("PushX", "PushZ", "Fuel"));

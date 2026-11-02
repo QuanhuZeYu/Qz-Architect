@@ -24,6 +24,7 @@ public final class QzArchitect {
     @Mod.EventHandler
     public void initializing(FMLInitializationEvent event) {
         club.heiqi.qz_architect.platform.forge.construction.ForgeConstructionChunks.initialize(this);
+        club.heiqi.qz_architect.platform.forge.construction.ForgeRailcraftTntPersistence.initialize();
         club.heiqi.qz_architect.platform.forge.instance.MergedMaterialItem.register(this);
         proxy.initialize(event);
     }

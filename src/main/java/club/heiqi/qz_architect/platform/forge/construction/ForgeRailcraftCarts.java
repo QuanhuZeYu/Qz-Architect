@@ -29,7 +29,8 @@ import club.heiqi.qz_architect.platform.forge.content.ForgeBlockContent;
 /** 已安装精确替换件的宿主合同；来源owner/train保真保存，装配身份由当前玩家和原模组正常生命周期建立。 */
 public final class ForgeRailcraftCarts {
     // 精确版本取FML ModContainer.getVersion()；mcmod.info的数值版不能替代宿主实际的GTNH完整版本。
-    private static final String RC = "Railcraft", RC_VERSION = "9.17.31", BOTANIA = "Botania", BOTANIA_VERSION = "1.13.37-GTNH";
+    static final String RC_VERSION = "9.17.31";
+    private static final String RC = "Railcraft", BOTANIA = "Botania", BOTANIA_VERSION = "1.13.37-GTNH";
     private static final String[] SOURCES = { "Boat", "MinecartRideable", "MinecartChest", "MinecartFurnace", "MinecartTNT", "MinecartHopper" };
     private static final Class<?>[] VANILLA = { EntityBoat.class, EntityMinecartEmpty.class, EntityMinecartChest.class,
         EntityMinecartFurnace.class, EntityMinecartTNT.class, EntityMinecartHopper.class };
@@ -90,6 +91,10 @@ public final class ForgeRailcraftCarts {
 
     public static boolean explosiveSource(String sourceClass) { return REPLACEMENTS[4].equals(sourceClass); }
 
+    static boolean currentTnt(String sourceClass) { return VanillaVehicles.TNT.equals(sourceContract(SOURCES[4], sourceClass)); }
+    static boolean currentTnt(Entity entity) { return currentTnt(entity.getClass().getName())
+        && EntityList.stringToClassMapping.get(SOURCES[4]) == entity.getClass(); }
+
     private static boolean uuid(String value) {
         try { return UUID.fromString(value).toString().equals(value); }
         catch (IllegalArgumentException invalid) { return false; }
@@ -109,6 +114,7 @@ public final class ForgeRailcraftCarts {
     }
 
     public static boolean sourceDefaults(String identity, String sourceClass, NBTTagCompound tag) throws IOException {
+        if (!ForgeRailcraftTntPersistence.sourceMarker(sourceClass, tag)) return false;
         if (tag.hasKey("ForgeData") && (!tag.hasKey("ForgeData", 10) || !data(tag.getCompoundTag("ForgeData")))) return false;
         if (VanillaVehicles.BOAT.equals(identity)) return !tag.hasKey("ForgeData");
         NBTTagList motion = tag.getTagList("Motion", 6);
@@ -171,7 +177,7 @@ public final class ForgeRailcraftCarts {
             && player.getId().toString().equals(data.getString("ownerId"));
     }
 
-    /** 原模组写出的radius BYTE8表示live4；read却直接把byte当半径。宿主投影输入4，来源校验仍严格接受写8。 */
+    /** 原模组写出的radius BYTE8表示live4；read却直接把byte当半径。投影输入BYTE4不带物理marker，来源仍严格校验写8。 */
     public static void encodeDefaults(String identity, NBTTagCompound tag) throws IOException {
         if (VanillaVehicles.TNT.equals(identity) && explosiveSource(implementation(identity).getName())) {
             tag.setByte("Primed", (byte) 0); tag.setShort("Fuse", (short) 80); tag.setByte("blastRadius", (byte) 4);

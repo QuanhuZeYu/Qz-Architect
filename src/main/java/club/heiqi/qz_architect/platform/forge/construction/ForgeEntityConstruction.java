@@ -150,7 +150,7 @@ public final class ForgeEntityConstruction implements ConstructionCapability {
         // 原模组内生seat固定覆写为无敌，来源持久Invulnerable仍须为false；其它扩展行为逐项保留门槛。
         if (entity.isEntityInvulnerable() && !intrinsicInvulnerable || (Boolean) read(INVULNERABLE, entity)) return false;
         Object data = read(CUSTOM_DATA, entity), extensions = read(EXTENSIONS, entity);
-        if (!((java.util.Map<?, ?>) extensions).isEmpty() || data != null && !((NBTTagCompound) data).hasNoTags()
+        if (!ForgeRailcraftTntPersistence.extensions(entity, (java.util.Map<?, ?>) extensions) || data != null && !((NBTTagCompound) data).hasNoTags()
             && !ForgeRailcraftCarts.derivedData(entity, (NBTTagCompound) data)) return false;
         return !(entity instanceof EntityItemFrame) || Float.floatToRawIntBits((Float) read(DROP_CHANCE, entity)) == Float.floatToRawIntBits(1F);
     }
