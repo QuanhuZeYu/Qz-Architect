@@ -174,7 +174,7 @@ public final class BuiltinContentSemantics {
             companion = null;
             String machine = SemanticFields.text(state, "machine");
             if (machine != null) materials.add(new Material("gregtech:machine/" + machine, 0, 1));
-            problem = "GT机器安装需要所属宿主能力";
+            problem = club.heiqi.qz_architect.content.gregtech.GregTechMachines.problem(state);
         } else {
             companion = VanillaSpatialState.companionOffset(record.contract, state);
             VanillaMaterialSemantics.Requirements requirements = VanillaMaterialSemantics

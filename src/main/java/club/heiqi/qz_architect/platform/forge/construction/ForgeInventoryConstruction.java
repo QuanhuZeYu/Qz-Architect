@@ -97,7 +97,7 @@ public final class ForgeInventoryConstruction implements ConstructionCapability 
     @Override public Plan plan(ContentRecord target, Actual actual, Mode mode, boolean force) {
         if (!actual.problem.isEmpty()) return new Plan(Result.of(Status.UNSUPPORTED, actual.problem), null);
         if (SemanticFields.flag(actual.state, "inventory_owner_conflict"))
-            return new Plan(Result.of(Status.CONFLICT, "箱体名称与目标不符，保留已有内容"), null);
+            return new Plan(Result.of(Status.CONFLICT, "容器所属主体状态或权限与目标不符，保留已有内容"), null);
         if (SemanticFields.flag(actual.state, "inventory_conflict"))
             return new Plan(Result.of(Status.CONFLICT, "目标槽已含其他物品或 NBT，保留已有内容"), null);
         String owner = SemanticFields.text(target.value, "owner");
@@ -151,24 +151,20 @@ public final class ForgeInventoryConstruction implements ConstructionCapability 
         }
     }
 
-    static Actual read(WorldServer world, int[] p, Target target, ForgeBlockContent content) throws IOException {
+    static Actual read(WorldServer world, int[] p, Target target, ForgeBlockContent content, java.util.UUID actor) throws IOException {
         String identity = (String) Block.blockRegistry.getNameForObject(world.getBlock(p[0], p[1], p[2]));
         TileEntity tile = world.getTileEntity(p[0], p[1], p[2]);
         Access access = new Access(tile);
         ConstructionData.Interpretation observed = content.observeContent(identity,
             world.getBlockMetadata(p[0], p[1], p[2]), tile, target.interpretation);
         String problem = observed.semanticComplete ? observed.problem : "宿主内容身份无法完整解释";
-        // GT 多种机器共用宿主方块；以既有观察解释出的构造名核对目标，不能仅比较方块注册名。
+        // 注册名不足以证明所属主体；GT的构造、配置和权限在同一只读owner检查中比较。
         if (target.interpretation != null
-            && club.heiqi.qz_architect.content.gregtech.GregTechContracts.BASIC_MACHINE.equals(target.interpretation.identity)
-            && (!target.interpretation.identity.equals(observed.identity)
-                || !Objects.equals(SemanticFields.text(target.interpretation.state, "machine"),
-                    SemanticFields.text(observed.state, "machine"))))
-            problem = "宿主机器构造与目标不符，保留库存";
-        if (target.interpretation != null
-            && club.heiqi.qz_architect.content.vanilla.VanillaChestNames.supports(target.interpretation.identity)
+            && (club.heiqi.qz_architect.content.vanilla.VanillaChestNames.supports(target.interpretation.identity)
+                || club.heiqi.qz_architect.content.gregtech.GregTechContracts.BASIC_MACHINE.equals(target.interpretation.identity))
             && !target.interpretation.semanticComplete) problem = target.interpretation.problem;
-        if (problem.isEmpty() && !ForgeChestNames.ownerMatches(target, tile))
+        if (problem.isEmpty() && (!ForgeChestNames.ownerMatches(target, tile)
+            || !ForgeGregTechConstruction.ownerMatches(world, p, target, content, actor)))
             return new Actual(target, observed.identity, SemanticValue.properties(
                 SemanticValue.property("inventory_owner_conflict", SemanticValue.bool(true))),
                 world.getBlockMetadata(p[0], p[1], p[2]), tile != null, true, Collections.emptyList(), false, "");
@@ -229,10 +225,11 @@ public final class ForgeInventoryConstruction implements ConstructionCapability 
         return fill(action, () -> new Access(inventory), observation, live, changed -> inventory.markDirty());
     }
 
-    static Outcome execute(WorldServer world, int[] p, Action action, ForgeBlockContent content) throws IOException {
+    static Outcome execute(WorldServer world, int[] p, Action action, ForgeBlockContent content, java.util.UUID actor, java.util.function.BooleanSupplier active) throws IOException {
         TileEntity owner = world.getTileEntity(p[0], p[1], p[2]);
-        return fill(action, () -> new Access(world.getTileEntity(p[0], p[1], p[2])), () -> read(world, p, action.target, content),
-            () -> ForgeChestNames.ownerMatches(action.target, owner)
+        return fill(action, () -> new Access(world.getTileEntity(p[0], p[1], p[2])), () -> read(world, p, action.target, content, actor),
+            () -> active.getAsBoolean() && liveOwner(world, p, action.target, content, actor, owner)
+                && ForgeChestNames.ownerMatches(action.target, owner)
                 && (action.target.interpretation == null
                     || !club.heiqi.qz_architect.content.vanilla.VanillaChestNames.supports(action.target.interpretation.identity)
                     || world.getTileEntity(p[0], p[1], p[2]) == owner
@@ -242,6 +239,16 @@ public final class ForgeInventoryConstruction implements ConstructionCapability 
             world.markBlockForUpdate(p[0], p[1], p[2]);
             if (tile instanceof TileEntityJukebox && changed) world.setBlockMetadataWithNotify(p[0], p[1], p[2], 1, 2);
         });
+    }
+
+    private static boolean liveOwner(WorldServer world, int[] p, Target target, ForgeBlockContent content, java.util.UUID actor, TileEntity owner) {
+        if (target.interpretation == null
+            || !club.heiqi.qz_architect.content.gregtech.GregTechContracts.BASIC_MACHINE.equals(target.interpretation.identity)) return true;
+        try {
+            return owner == world.getTileEntity(p[0], p[1], p[2]) && ForgeGregTechConstruction.ownerMatches(world, p, target, content, actor);
+        } catch (IOException error) {
+            throw new IllegalArgumentException("GT库存写入前所属主体检查失败", error);
+        }
     }
 
     private static Outcome lost() {

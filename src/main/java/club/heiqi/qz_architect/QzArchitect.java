@@ -30,6 +30,11 @@ public final class QzArchitect {
     }
 
     @Mod.EventHandler
+    public void loaded(cpw.mods.fml.common.event.FMLLoadCompleteEvent event) {
+        club.heiqi.qz_architect.platform.forge.content.ForgeGregTechMachines.initialize();
+    }
+
+    @Mod.EventHandler
     public void starting(FMLServerStartingEvent event) {
         proxy.starting(event);
     }

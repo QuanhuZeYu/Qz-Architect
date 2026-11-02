@@ -28,13 +28,13 @@ public final class ForgeBlockMaterialDemand {
     /** 宿主在查询前按共同注册版本更新；各回调只持有当轮快照，后台解算不混读新旧能力。 */
     public void refresh(MaterialDemandResolver resolver) {
         if (current()) return;
-        club.heiqi.qz_architect.core.content.ContentSemantics fixed = ForgeBlockContent.snapshot()
-            .semantics();
+        ForgeBlockContent host = ForgeBlockContent.snapshot();
+        club.heiqi.qz_architect.core.content.ContentSemantics fixed = host.semantics();
         MaterialDemandResolver.Capability capability = new MaterialDemandResolver.Capability() {
 
             @Override
             public Resolution resolve(Unit unit) throws IOException {
-                return ForgeBlockMaterialDemand.resolve(unit, fixed);
+                return ForgeBlockMaterialDemand.resolve(unit, fixed, host);
             }
 
             @Override
@@ -51,7 +51,7 @@ public final class ForgeBlockMaterialDemand {
 
             @Override
             public Resolution resolveAt(ContentReader reader, long x, long y, long z, Unit unit) throws IOException {
-                if (unit.target != null) return ForgeBlockMaterialDemand.resolve(unit, fixed);
+                if (unit.target != null) return ForgeBlockMaterialDemand.resolve(unit, fixed, host);
                 Target target = ConstructionTargets
                     .resolve(reader, new Target(x, y, z, unit.content.ref), unit.content, fixed, SOURCE);
                 List<Target> group = target.members.isEmpty() ? Collections.singletonList(target) : target.members;
@@ -67,7 +67,7 @@ public final class ForgeBlockMaterialDemand {
                             member.content));
                     contents.add(member.interpretation);
                 }
-                Resolution result = resolveGroup(members, contents);
+                Resolution result = resolveGroup(members, contents, host);
                 // 独立格位会分别访问主从成员；组成完整后仅主成员承担成本，正式组合仍只解算一次。
                 return result.resolved && !ContentRecord.COMPOSITE.equals(unit.content.ref.partition)
                     && target.interpretation != null
@@ -88,7 +88,7 @@ public final class ForgeBlockMaterialDemand {
         // 历史替换件 ENTRY 经同一解释器读取来源凭据，不为原始宿主身份另立材料语义。
         registerDefault(resolver, ContentRecord.ENTRY, ForgeBeaconReplacement.HOST, capability);
         registerDefault(resolver, ContentRecord.SOURCE, "forge:block_source", capability);
-        revision = fixed.revision();
+        revision = host.revision();
     }
 
     private static void registerDefault(MaterialDemandResolver resolver, String partition, String identity,
@@ -99,10 +99,10 @@ public final class ForgeBlockMaterialDemand {
     }
 
     public boolean current() {
-        return revision == club.heiqi.qz_architect.core.content.ContentSemantics.currentRevision();
+        return revision == ForgeBlockContent.currentRevision();
     }
 
-    private static Resolution resolve(Unit unit, club.heiqi.qz_architect.core.content.ContentSemantics fixed)
+    private static Resolution resolve(Unit unit, club.heiqi.qz_architect.core.content.ContentSemantics fixed, ForgeBlockContent host)
         throws IOException {
         if (unit.target != null) {
             Target target = unit.target;
@@ -113,7 +113,7 @@ public final class ForgeBlockMaterialDemand {
                 members.add(new Member(member.x, member.y, member.z, "", member.content));
                 contents.add(member.interpretation);
             }
-            Resolution result = resolveGroup(members, contents);
+            Resolution result = resolveGroup(members, contents, host);
             return result.resolved && target.interpretation != null && !target.interpretation.primary()
                 ? Resolution.empty() : result;
         }
@@ -121,14 +121,14 @@ public final class ForgeBlockMaterialDemand {
             Interpretation content = fixed.interpret(unit.content, SOURCE);
             return fixed.requiresSource(unit.content) || content != null && content.hasCompanion
                 ? Resolution.unresolved()
-                : resolve(content);
+                : resolve(content, host);
         }
         List<Interpretation> contents = new ArrayList<>(unit.members.size());
         for (Member member : unit.members) contents.add(fixed.interpret(member.content, SOURCE));
-        return resolveGroup(unit.members, contents);
+        return resolveGroup(unit.members, contents, host);
     }
 
-    private static Resolution resolveGroup(List<Member> members, List<Interpretation> contents) throws IOException {
+    private static Resolution resolveGroup(List<Member> members, List<Interpretation> contents, ForgeBlockContent host) throws IOException {
         List<MaterialDemand.Row> rows = new ArrayList<>();
         boolean resolved = true;
         List<MaterialDemand.Row> additional = new ArrayList<>();
@@ -136,7 +136,7 @@ public final class ForgeBlockMaterialDemand {
             Interpretation content = contents.get(index);
             if (content != null && content.hasCompanion && !hasCompanion(members, contents, index))
                 return Resolution.unresolved();
-            Resolution result = resolve(content);
+            Resolution result = resolve(content, host);
             resolved &= result.resolved;
             rows.addAll(result.rows);
             additional.addAll(result.separated ? result.additional : result.rows);
@@ -159,7 +159,7 @@ public final class ForgeBlockMaterialDemand {
         return false;
     }
 
-    private static Resolution resolve(Interpretation content) throws IOException {
+    private static Resolution resolve(Interpretation content, ForgeBlockContent host) throws IOException {
         if (content == null) return Resolution.unresolved();
         List<MaterialDemand.Row> rows = new ArrayList<>();
         try {
@@ -169,7 +169,7 @@ public final class ForgeBlockMaterialDemand {
                     ? ForgeVehicleInput.materials(content)
                     : club.heiqi.qz_architect.content.etfuturum.EtFuturumBoats.BOAT.equals(content.identity)
                         ? club.heiqi.qz_architect.platform.forge.construction.ForgeEtFuturumBoatHost.materials()
-                        : club.heiqi.qz_architect.platform.forge.construction.ForgeChestNames.materials(content);
+                        : host.materials(content);
             for (Material material : materials)
                 rows.add(new MaterialDemand.Row(material.identity, material.damage, material.count, material.data()));
         } catch (ForgeBlockContent.HostEncodingGap gap) { return Resolution.unresolved(); }

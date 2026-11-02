@@ -150,7 +150,7 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
 
     private Actual at(Target target, int[] p) throws IOException {
         if (target.content != null && club.heiqi.qz_architect.content.vanilla.InventoryConstruction.CONTRACT.equals(target.content.contract))
-            return ForgeInventoryConstruction.read(world, p, target, content);
+            return ForgeInventoryConstruction.read(world, p, target, content, player == null ? fixed.owner : player.profile.getId());
         Block block = world.getBlock(p[0], p[1], p[2]);
         String name = (String) Block.blockRegistry.getNameForObject(block);
         if (name == null) throw new IOException("现场方块缺少注册身份");
@@ -162,6 +162,8 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         String problem = observed != null && name.equals(observed.identity)
             && (content.internalTileEntity(target.interpretation)
                 || club.heiqi.qz_architect.content.vanilla.VanillaChestNames.supports(name)) ? observed.problem : "";
+        if (observed != null && club.heiqi.qz_architect.content.gregtech.GregTechContracts.BASIC_MACHINE.equals(observed.identity))
+            problem = observed.problem;
         if (target.interpretation != null) {
             String installation = content.installationIdentity(target.interpretation);
             Object available = installation == null ? null : Block.blockRegistry.getObject(installation);
@@ -176,7 +178,7 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
                 String installationProblem = content
                     .installationProblem(target.interpretation, encoded, ((Block) available).hasTileEntity(encoded));
                 if (!installationProblem.isEmpty()) problem = installationProblem;
-                for (club.heiqi.qz_architect.core.construction.ConstructionData.Material material : target.interpretation.materials) {
+                for (club.heiqi.qz_architect.core.construction.ConstructionData.Material material : content.materials(target.interpretation)) {
                     Object item = net.minecraft.item.Item.itemRegistry.getObject(material.identity);
                     if (!(item instanceof net.minecraft.item.Item)
                         || !material.identity.equals(net.minecraft.item.Item.itemRegistry.getNameForObject(item))) {
@@ -289,7 +291,7 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         if (action.operation == ConstructionCapability.Operation.INVENTORY) {
             int[] p = position(action.target);
             if (!chunks.holds(p[0], p[2])) throw new IOException("库存动作必需区块未持有占用");
-            return ForgeInventoryConstruction.execute(world, p, action, content);
+            return ForgeInventoryConstruction.execute(world, p, action, content, player == null ? null : player.profile.getId(), this::live);
         }
         if (action.force && mode != Mode.CREATIVE) throw new IOException("生存实例不得执行强制覆盖");
         boolean survival = mode == Mode.SURVIVAL, allAir = true;
@@ -355,6 +357,8 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         if (survival) {
             if (!allAir) return unchanged("生存安装组包含不可替换方块，保留整组现场");
         }
+        if (club.heiqi.qz_architect.content.gregtech.GregTechContracts.BASIC_MACHINE.equals(action.identity))
+            return ForgeGregTechConstruction.execute(world, positions.get(0), action, content, player == null ? null : player.profile.getId(), this::live);
         boolean accepted = false;
         for (int i = 0; i < action.placements.size(); i++) {
             Placement member = action.placements.get(i);

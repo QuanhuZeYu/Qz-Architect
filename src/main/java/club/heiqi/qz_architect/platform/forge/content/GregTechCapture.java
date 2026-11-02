@@ -10,7 +10,7 @@ import net.minecraft.tileentity.TileEntity;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 
 /**
- * 按 GT5 5.09.54.133 的 BaseMetaTileEntity、CommonMetaTileEntity 与 MTEBasicMachine 语义解释。
+ * 按 GT5 5.09.54.205 的 BaseMetaTileEntity、CommonMetaTileEntity 与 MTEBasicMachine 语义解释。
  * GT 通过运行时公开接口反射接入；宿主线程确认机器种类与名称，后台解释独立字节。
  * mID/Inventory 等 NBT 字段作为来源保留，机器身份由公开接口确认。
  * Inventory 使用 IntSlot INT，普通箱子使用 Slot BYTE；电池、容器、电路等特殊槽连同原始资料完整保留。
@@ -44,7 +44,7 @@ public final class GregTechCapture {
         }
     }
 
-    /** 施工比较只观察公开配置，不为丢弃的库存/流体序列化整份实体。 */
+    /** 正式比较消费公开配置；持久快照仅校验未支持扩展与流体，不作为安装回放数据。 */
     public static SemanticValue observeBasicMachine(TileEntity tile) throws IOException {
         String name = basicMachineName(tile);
         if (name == null) return null;
@@ -55,10 +55,19 @@ public final class GregTechCapture {
             ArrayList<SemanticValue.Property> fields = new ArrayList<>();
             fields.add(SemanticValue.property("machine", SemanticValue.text(name)));
             liveDirection(fields, tile, "getFrontFacing", "facing");
-            liveDirection(fields, meta, "getMainFacing", "main_facing");
+            Object main = meta.getClass().getField("mMainFacing").get(meta);
+            int mainDirection = main instanceof Enum ? ((Enum<?>) main).ordinal() : -1;
+            if (mainDirection >= 0 && mainDirection < DIRECTIONS.length)
+                fields.add(SemanticValue.property("main_facing", SemanticValue.text(DIRECTIONS[mainDirection])));
+            fields.add(SemanticValue.property("input_from_output_side", SemanticValue.bool(meta.getClass().getField("mAllowInputFromOutputSide").getBoolean(meta))));
             liveBoolean(fields, tile, "isAllowedToWork", "work_allowed");
             liveBoolean(fields, meta, "doesAutoOutput", "auto_output_items");
             liveBoolean(fields, meta, "doesAutoOutputFluids", "auto_output_fluids");
+            fields.add(SemanticValue.property("fluids", SemanticValue.properties()));
+            NBTTagCompound facts = new NBTTagCompound();
+            tile.writeToNBT(facts);
+            String unsupported = club.heiqi.qz_architect.content.gregtech.GregTechMachines.sourceProblem(ForgeSemanticNbt.project(facts));
+            if (!unsupported.isEmpty()) fields.add(SemanticValue.property("semantic_gap", SemanticValue.text(unsupported)));
             fields.add(SemanticValue.property("block_entity", SemanticValue.bool(true)));
             fields.add(SemanticValue.property(ForgeSourceInput.COMPLETE, SemanticValue.bool(true)));
             return SemanticValue.properties(fields.toArray(new SemanticValue.Property[0]));

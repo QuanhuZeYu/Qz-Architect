@@ -44,7 +44,6 @@ public final class ForgeBlockContent {
     private static final ContentRegistry<Adapter> LIVE = new ContentRegistry<>("host:block");
     private static final Set<String> NAMES = new LinkedHashSet<>();
     private static boolean installed;
-    private static final Map<String, Integer> MACHINES = new java.util.HashMap<>();
     private final ContentRegistry<Adapter> registry;
     private final ContentSemantics semantics;
 
@@ -67,6 +66,16 @@ public final class ForgeBlockContent {
     public static synchronized ForgeBlockContent snapshot() {
         install();
         return new ForgeBlockContent(LIVE.snapshot(), ContentSemantics.snapshot());
+    }
+
+    public ForgeGregTechMachines machines() {
+        Adapter adapter = registry.find(GregTechContracts.BASIC_MACHINE);
+        return adapter instanceof ForgeGregTechMachines ? (ForgeGregTechMachines) adapter : ForgeGregTechMachines.unavailable();
+    }
+
+    public java.util.List<club.heiqi.qz_architect.core.construction.ConstructionData.Material> materials(Interpretation content) throws IOException {
+        return GregTechContracts.BASIC_MACHINE.equals(content.identity) ? machines().materials(content)
+            : club.heiqi.qz_architect.platform.forge.construction.ForgeChestNames.materials(content);
     }
 
     public ContentSemantics semantics() {
@@ -105,6 +114,9 @@ public final class ForgeBlockContent {
             result.register(identity, "qz:entity", result.provider(identity), new club.heiqi.qz_architect.platform.forge.construction.ForgeEntityConstruction());
         for (String identity : club.heiqi.qz_architect.content.vanilla.VanillaVehicles.IDENTITIES)
             result.register(identity, "qz:entity", result.provider(identity), new club.heiqi.qz_architect.platform.forge.construction.ForgeEntityConstruction());
+        result.register(GregTechContracts.BASIC_MACHINE, "qz:gregtech-host", result.provider(GregTechContracts.BASIC_MACHINE),
+            new club.heiqi.qz_architect.platform.forge.construction.ForgeGregTechConstruction(
+                (club.heiqi.qz_architect.core.construction.ConstructionCapability) result.find(GregTechContracts.BASIC_MACHINE), this));
         String boat = club.heiqi.qz_architect.content.etfuturum.EtFuturumBoats.BOAT;
         result.register(boat, "qz:entity", result.provider(boat), new club.heiqi.qz_architect.platform.forge.construction.ForgeEntityConstruction());
         return result;
@@ -129,21 +141,6 @@ public final class ForgeBlockContent {
                     if (kind == VanillaSpatialContracts.Kind.DOOR || kind == VanillaSpatialContracts.Kind.TRAPDOOR)
                         add(identity, new HostCodec(identity, true, true));
                 } else add(identity, new HostCodec(identity, false));
-        }
-        if (registered("gregtech:gt.blockmachines") != null) {
-            try {
-                Object[] machines = (Object[]) Class.forName("gregtech.api.GregTech_API")
-                    .getField("METATILEENTITIES")
-                    .get(null);
-                for (int i = 0; i < machines.length; i++) if (machines[i] != null) {
-                    Object name = machines[i].getClass()
-                        .getMethod("getMetaName")
-                        .invoke(machines[i]);
-                    if (name instanceof String) MACHINES.put((String) name, i);
-                }
-            } catch (ClassNotFoundException unavailable) {/* 无GT宿主时，核心机器语义保持可解释。 */} catch (ReflectiveOperationException error) {
-                throw new IllegalStateException("读取GT宿主机器注册失败", error);
-            }
         }
         for (Definition definition : MalisisDoorsContracts.definitions()) if (!NAMES.contains(definition.contract)) {
             Block block = registered(definition.identity);
@@ -222,8 +219,7 @@ public final class ForgeBlockContent {
             return nested == null ? -1
                 : encode(SemanticFields.text(nested, "identity"), SemanticFields.get(nested, "state"));
         }
-        if (identity.equals(GregTechContracts.BASIC_MACHINE)) return registered("gregtech:gt.blockmachines") != null
-            && MACHINES.containsKey(SemanticFields.text(state, "machine")) ? 0 : -1;
+        if (identity.equals(GregTechContracts.BASIC_MACHINE)) return machines().encode(state);
         Adapter adapter = registry.find(identity);
         return adapter == null ? -1 : adapter.encode(state);
     }
@@ -234,6 +230,7 @@ public final class ForgeBlockContent {
     }
 
     public String configurationProblem(String identity, SemanticValue state) {
+        if (identity.equals(GregTechContracts.BASIC_MACHINE)) return machines().problem(state);
         if (club.heiqi.qz_architect.content.vanilla.VanillaChestNames.supports(identity))
             return club.heiqi.qz_architect.platform.forge.construction.ForgeChestNames.problem(identity, state);
         if (club.heiqi.qz_architect.content.vanilla.VanillaSignText.sign(identity)) return ForgeSignText.problem(state);
@@ -316,6 +313,8 @@ public final class ForgeBlockContent {
         }
         if (tile != null && hostIdentity.equals("gregtech:gt.blockmachines")) {
             SemanticValue machine = GregTechCapture.observeBasicMachine(tile);
+            if (machine != null && target != null && GregTechContracts.BASIC_MACHINE.equals(target.identity))
+                machine = club.heiqi.qz_architect.content.gregtech.GregTechMachines.observation(machine, target.state);
             if (machine != null) return semantics.interpret(
                 new ContentRecord(new RecordRef(ContentRecord.ENTRY, 0), GregTechContracts.BASIC_MACHINE, machine),
                 SpatialTransform.identity(1, 1, 1));
@@ -551,9 +550,8 @@ public final class ForgeBlockContent {
                     tag.setTag(fluid.getKey(), encoded);
                 }
         if (GregTechContracts.BASIC_MACHINE.equals(value.identity)) {
-            Integer machine = MACHINES.get(SemanticFields.text(state, "machine"));
-            if (machine == null) throw new HostEncodingGap("宿主没有该机器：" + SemanticFields.text(state, "machine"));
-            tag.setShort("mID", machine.shortValue());
+            ForgeGregTechMachines.Definition machine = machines().definition(state);
+            tag.setInteger("mID", machine.id);
             writeDirection(tag, state, "facing", "mFacing", true);
             writeDirection(tag, state, "main_facing", "mMainFacing", false);
             for (String[] mapping : new String[][] { { "work_allowed", "mWorks" },
