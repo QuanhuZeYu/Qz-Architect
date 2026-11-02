@@ -45,6 +45,7 @@ final class MaterialDemandService implements AutoCloseable {
     private volatile boolean closed;
     private final List<InstanceDemandSelection> selections = new ArrayList<>();
     private final List<MaterialPreparationQuery> observers = new ArrayList<>();
+    private volatile MaterialDemandProbe.Window timing;
 
     InstanceDemandSelection selection(club.heiqi.qz_architect.core.instance.InstanceFacts facts,
         net.minecraft.world.WorldServer world, Path progressRoot) {
@@ -92,6 +93,11 @@ final class MaterialDemandService implements AutoCloseable {
     }
 
     void pumpHost(long deadline) {
+        MaterialDemandProbe.Window tracing = timing;
+        if (!ArchitectDiagnostics.debugEnabled()) timing = tracing = null;
+        else if (tracing == null || !MaterialDemandProbe.enabled(tracing.revision)) timing = tracing = new MaterialDemandProbe.Window();
+        long started = tracing == null ? 0 : System.nanoTime();
+        if (tracing != null) tracing.presence(observers.size(), scanningSelections());
         observers.removeIf(MaterialPreparationQuery::closed);
         for (MaterialPreparationQuery observer : new ArrayList<>(observers)) observer.pump(deadline);
         for (InstanceDemandSelection value : new ArrayList<>(selections)) value.pump(deadline);
@@ -101,6 +107,16 @@ final class MaterialDemandService implements AutoCloseable {
             value.closeHost();
             return true;
         });
+        if (tracing != null && MaterialDemandProbe.enabled(tracing.revision)) {
+            tracing.host(System.nanoTime() - started, observers.size(), scanningSelections());
+            if (tracing.full()) tracing.finish("window");
+        }
+    }
+
+    private int scanningSelections() {
+        int count = 0;
+        for (InstanceDemandSelection value : selections) if (value.scanning()) count++;
+        return count;
     }
 
     MaterialDemandService(Path directory, SessionWorker worker, Consumer<Runnable> post, BooleanSupplier active) {
@@ -208,6 +224,7 @@ final class MaterialDemandService implements AutoCloseable {
         net.minecraft.world.WorldServer world, Path progressRoot, DynamicInstanceDemandSelection baseline,
         Consumer<Outcome<Boolean>> reply) {
         DynamicInstanceDemandSelection checking = (DynamicInstanceDemandSelection) selection(facts, world, progressRoot, true);
+        checking.scanKind("recheck");
         Subscription reading = read(facts.content, fixed -> cache.recheck(card, facts.content, fixed, checking), false,
             (page, keys) -> !java.util.Arrays.equals(baseline.inventoryFingerprint(), checking.inventoryFingerprint()),
             outcome -> {
@@ -467,7 +484,28 @@ final class MaterialDemandService implements AutoCloseable {
             List<MaterialDemandCache.Query> readers = new ArrayList<>(group.size());
             for (Request<?> request : group) readers.add(request.reader);
             try {
-                cache.advance(readers, deadline, MAX_WORK);
+                MaterialDemandCache.Query reader = readers.get(0);
+                MaterialDemandProbe.Window window = timing;
+                if (window != null && !MaterialDemandProbe.enabled(window.revision)) window = null;
+                DynamicInstanceDemandSelection selection = reader.selection() instanceof DynamicInstanceDemandSelection
+                    ? (DynamicInstanceDemandSelection) reader.selection() : null;
+                MaterialDemandProbe.Scan tracing = selection == null ? null : selection.timing();
+                boolean measured = window != null || tracing != null;
+                long cells = measured ? reader.processedCells() : 0, extras = measured ? reader.processedExtras() : 0;
+                long mergeRows = measured ? reader.processedMergeRows() : 0, started = measured ? System.nanoTime() : 0;
+                try { cache.advance(readers, deadline, MAX_WORK); }
+                finally {
+                    if (measured && (tracing != null && MaterialDemandProbe.enabled(tracing.revision)
+                        || window != null && MaterialDemandProbe.enabled(window.revision))) {
+                        long completedNs = System.nanoTime(), elapsed = completedNs - started;
+                        long cellsDelta = reader.processedCells() - cells, extrasDelta = reader.processedExtras() - extras;
+                        long mergeDelta = reader.processedMergeRows() - mergeRows;
+                        if (tracing != null && MaterialDemandProbe.enabled(tracing.revision))
+                            tracing.worker(elapsed, cellsDelta, extrasDelta, mergeDelta, selection.finished, completedNs);
+                        if (window != null && MaterialDemandProbe.enabled(window.revision))
+                            window.worker(elapsed, cellsDelta, extrasDelta, mergeDelta);
+                    }
+                }
                 for (Request<?> request : group) if (!request.cancelled) {
                     request.poll();
                     request.deliverPrepared(deadline);
@@ -570,6 +608,9 @@ final class MaterialDemandService implements AutoCloseable {
 
     @Override
     public void close() {
+        MaterialDemandProbe.Window tracing = timing;
+        if (tracing != null) tracing.finish("close");
+        timing = null;
         for (MaterialPreparationQuery observer : new ArrayList<>(observers)) observer.close();
         observers.clear();
         for (InstanceDemandSelection value : selections) value.closeHost();

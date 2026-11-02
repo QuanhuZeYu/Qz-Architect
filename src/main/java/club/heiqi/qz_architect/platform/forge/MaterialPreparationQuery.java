@@ -170,8 +170,17 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
                 DynamicInstanceDemandSelection baseline = (DynamicInstanceDemandSelection) selection;
                 nextInventoryCheck = now + OVERLAY_NANOS;
                 boolean[] completed = { false };
+                QueryProbe tracing = probe();
+                long recheckStarted = tracing == null ? 0 : System.nanoTime();
+                if (tracing != null) tracing.rechecksStarted++;
                 MaterialDemandService.Subscription checking = demands.recheckInventory(card, fixed, world, progressRoot, baseline, outcome -> {
                     completed[0] = true;
+                    if (tracing != null && MaterialDemandProbe.enabled(tracing.debugRevision)) {
+                        tracing.rechecksCompleted++;
+                        long elapsed = System.nanoTime() - recheckStarted;
+                        tracing.recheckSumNs += elapsed;
+                        tracing.recheckMaxNs = Math.max(tracing.recheckMaxNs, elapsed);
+                    }
                     inventoryCheck = null;
                     nextInventoryCheck = System.nanoTime() + OVERLAY_NANOS;
                     if (!finished && selection == baseline && (!outcome.success() || outcome.value)) baseline.invalidateHost();
@@ -195,15 +204,16 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
     }
 
     private QueryProbe probe() {
-        if (!ArchitectDiagnostics.debugEnabled()) return null;
-        if (probe == null) probe = new QueryProbe();
+        if (!ArchitectDiagnostics.debugEnabled()) { probe = null; return null; }
+        if (probe == null || probe.debugRevision != ArchitectDiagnostics.revision()) probe = new QueryProbe();
         return probe;
     }
 
     /** 只观察订阅边界；修订号关联前端回执，但不将每次库存叠合当作状态边沿。 */
     private final class QueryProbe {
         private static final int MAX_SAMPLES = 32;
-        private final long started = System.nanoTime();
+        private final long debugRevision = ArchitectDiagnostics.revision(), started = System.nanoTime();
+        private long rechecksStarted, rechecksCompleted, recheckSumNs, recheckMaxNs;
         private long rounds, partials, retainedPartial, published, completed, skipped, failures;
         private long revision = -1, unverified, unloaded;
         private int samples, rows = -1;
@@ -234,6 +244,9 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
 
         private void write(String event) {
             ServerRuntime.LOG.info("[material-query] instance=" + fixed.id + " subscriptionNs=" + started
+                + " selection=" + (selection == null ? "none" : selection.key()) + " debugRevision=" + debugRevision
+                + " rechecksStarted=" + rechecksStarted + " rechecksCompleted=" + rechecksCompleted
+                + " recheckSumNs=" + recheckSumNs + " recheckMaxNs=" + recheckMaxNs
                 + " event=" + event + " tracking=" + fixed.construction.tracking + " filter=" + filter
                 + " round=" + rounds + " revision=" + revision + " rows=" + rows
                 + " complete=" + complete + " refreshing=" + refreshing + " locked=" + locked
@@ -263,7 +276,7 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
         if (inventoryCheck != null) inventoryCheck.close();
         inventoryCheck = null;
         if (selection != null) selection.retireHost();
-        if (probe != null && ArchitectDiagnostics.debugEnabled()) probe.finish();
+        if (probe != null && MaterialDemandProbe.enabled(probe.debugRevision)) probe.finish();
         latest = null;
     }
 

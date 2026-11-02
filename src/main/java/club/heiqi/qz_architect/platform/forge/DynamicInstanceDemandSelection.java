@@ -35,6 +35,7 @@ public final class DynamicInstanceDemandSelection extends InstanceDemandSelectio
     private volatile long unloaded, conflicts, observed;
     private volatile boolean blocked;
     private boolean hostClosed;
+    private final MaterialDemandProbe.Scan timing;
     private volatile boolean inventories;
     private volatile byte[] inventoryFingerprint;
     private final java.security.MessageDigest inventoryHash = newInventoryHash();
@@ -47,6 +48,11 @@ public final class DynamicInstanceDemandSelection extends InstanceDemandSelectio
         try { return java.security.MessageDigest.getInstance("SHA-256"); }
         catch (java.security.NoSuchAlgorithmException error) { throw new IllegalStateException(error); }
     }
+
+    MaterialDemandProbe.Scan timing() {
+        return timing != null && MaterialDemandProbe.enabled(timing.revision) ? timing : null;
+    }
+    void scanKind(String kind) { if (timing != null) timing.kind(kind); }
 
     boolean inventories() { return inventories; }
     byte[] inventoryFingerprint() {
@@ -72,6 +78,7 @@ public final class DynamicInstanceDemandSelection extends InstanceDemandSelectio
         Runnable wake) {
         super(facts, progressRoot, resolver, currentResolverRevision, currentContentRevision, wake);
         this.world = world;
+        timing = ArchitectDiagnostics.debugEnabled() ? new MaterialDemandProbe.Scan(facts.id.toString(), key()) : null;
         capabilities = content.construction(facts.transform);
         capabilities.register(club.heiqi.qz_architect.content.vanilla.InventoryConstruction.CONTRACT, "qz:inventory", null,
             new club.heiqi.qz_architect.platform.forge.construction.ForgeInventoryConstruction());
@@ -121,6 +128,8 @@ public final class DynamicInstanceDemandSelection extends InstanceDemandSelectio
             bytes = Math.addExact(bytes, held);
             outstanding++;
             pending.addLast(new Pending(target, full, held));
+            MaterialDemandProbe.Scan tracing = timing();
+            if (tracing != null) tracing.queue(outstanding, pending.size(), bytes);
         }
         return Resolution.empty();
     }
@@ -167,13 +176,17 @@ public final class DynamicInstanceDemandSelection extends InstanceDemandSelectio
     @Override
     void pump(long deadline) {
         if (closed) { closeHost(); return; }
+        MaterialDemandProbe.Scan tracing = timing();
+        long started = tracing == null ? 0 : System.nanoTime();
         boolean published = false;
         while (System.nanoTime() < deadline) {
             Pending value;
             synchronized (pending) { value = pending.pollFirst(); }
             if (value == null) break;
             observed++;
+            long singleStarted = tracing == null || !MaterialDemandProbe.enabled(tracing.revision) ? 0 : System.nanoTime();
             try {
+                if (tracing != null) tracing.observed();
                 ConstructionData.Actual actual = source.observeLoaded(value.target);
                 if (actual == null) { unloaded++; value.result = value.full.uncertain(); }
                 else {
@@ -186,10 +199,16 @@ public final class DynamicInstanceDemandSelection extends InstanceDemandSelectio
                 ServerRuntime.LOG.error("实例动态材料检查失败 instance=" + facts.id + " cell=" + value.target.x
                     + "," + value.target.y + "," + value.target.z, failure);
             }
+            if (tracing != null && singleStarted != 0 && MaterialDemandProbe.enabled(tracing.revision))
+                tracing.single(System.nanoTime() - singleStarted);
             synchronized (pending) { if (!closed) ready.addLast(value); blocked = false; }
             published = true;
         }
         if (published) wake.run();
+        if (tracing != null && MaterialDemandProbe.enabled(tracing.revision)) {
+            tracing.host(System.nanoTime() - started);
+            if (tracing.complete()) tracing.finish("complete");
+        }
     }
 
     private Resolution inspect(ConstructionData.Target target, Resolution full, ConstructionData.Actual actual) throws IOException {
@@ -213,6 +232,8 @@ public final class DynamicInstanceDemandSelection extends InstanceDemandSelectio
         Resolution contents = new Resolution(full.additional, full.resolved);
         if (inventory != null) {
             ConstructionData.Target contentTarget = club.heiqi.qz_architect.content.vanilla.InventoryConstruction.target(target, inventory);
+            MaterialDemandProbe.Scan tracing = timing();
+            if (tracing != null) tracing.observed();
             ConstructionData.Actual observed = source.observeLoaded(contentTarget);
             if (observed == null) { unloaded++; contents = contents.uncertain(); }
             else contents = inspectContents(contentTarget, contents, observed);
@@ -253,6 +274,8 @@ public final class DynamicInstanceDemandSelection extends InstanceDemandSelectio
         world.removeWorldAccess(this);
         net.minecraftforge.common.MinecraftForge.EVENT_BUS.unregister(this);
         source.close();
+        MaterialDemandProbe.Scan tracing = timing();
+        if (tracing != null) tracing.finish(tracing.complete() ? "complete" : "close");
     }
 
     // 调音仅标记 TileEntity 所属区块为脏，需从正式事件补足现场变化通知。

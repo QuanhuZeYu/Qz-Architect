@@ -247,6 +247,11 @@ public final class MaterialDemandCache implements AutoCloseable {
 
         public MaterialDemandResolver.Selection selection() { return entry.selection; }
 
+        /** 只读真实推进量，供所属平台按工作片差分诊断；不代表物理读取次数。 */
+        public long processedCells() { return entry.computation.processedCells; }
+        public long processedExtras() { return entry.computation.processedExtras; }
+        public long processedMergeRows() { return entry.computation.processedMergeRows(); }
+
         public boolean waiting() {
             return !entry.done && entry.selection != null && entry.selection.waiting();
         }
