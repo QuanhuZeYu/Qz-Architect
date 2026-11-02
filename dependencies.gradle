@@ -1,8 +1,24 @@
+def targetGtnhVersion = providers.gradleProperty("gtnhVersion").get()
+
 dependencies {
     def uilibHostVersion = project.findProperty("uilibHostVersion") ?: providers.gradleProperty("uilibVersion").get()
     elytraModpackVersion {
-        setGtnhVersion("2.9.0-beta-3")
+        setGtnhVersion(targetGtnhVersion)
     }
+
+    // 适配器保持反射边界；开发运行才装配已支持宿主，版本统一来自该正式发布清单。
+    def pack = project.extensions.getByName("elytraModpackVersion")
+    runtimeOnlyNonPublishable(pack.gtnhdev("GT5-Unofficial")) { transitive = false }
+    runtimeOnlyNonPublishable(pack.gtnhdev("Botania")) { transitive = false }
+    // GT的required模组、基础TE的AE2接口及NEI/Botania的必需运行入口，版本来自同一正式清单。
+    ["GTNHLib", "StructureLib", "ModularUI", "ModularUI2", "Applied-Energistics-2-Unofficial",
+        "NotEnoughItems", "CodeChickenCore", "Baubles-Expanded"].each { mod ->
+        runtimeOnlyNonPublishable(pack.gtnhdev(mod)) { transitive = false }
+    }
+    runtimeOnlyNonPublishable("net.industrial-craft:industrialcraft-2:2.2.828-experimental:dev") { transitive = false }
+    runtimeOnlyNonPublishable("io.github.legacymoddingmc:unimixins:${pack.getAt('UniMixins')}:dev") { transitive = false }
+    runtimeOnlyNonPublishable(group: "gtnh-release", name: "Railcraft", version: pack.getAt("Railcraft"), classifier: "dev") { transitive = false }
+    runtimeOnlyNonPublishable("ganymedes01.etfuturum:Et-Futurum-Requiem:${pack.getAt("Et-Futurum-Requiem")}:dev") { transitive = false }
 
     // 同版 Core、Minecraft 宿主与共享适配包按独立依赖消费。
     def uilibVersion = providers.gradleProperty("uilibVersion").get()

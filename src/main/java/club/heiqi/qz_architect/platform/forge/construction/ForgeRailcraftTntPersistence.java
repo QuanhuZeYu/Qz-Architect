@@ -60,7 +60,8 @@ public final class ForgeRailcraftTntPersistence {
             || root.getByte("Primed") != 0 && root.getByte("Primed") != 1 || !root.hasKey("Fuse", 2)) return false;
         NBTTagCompound tag = root.getCompoundTag(KEY);
         return FIELDS.equals(tag.func_150296_c()) && tag.hasKey("version", 3) && tag.getInteger("version") == 1
-            && tag.hasKey("railcraft", 8) && ForgeRailcraftCarts.RC_VERSION.equals(tag.getString("railcraft"))
+            // 当前宿主仍单独严格准入；v1仅承认已核相同native半径编码的两个历史版本。
+            && tag.hasKey("railcraft", 8) && ("9.17.31".equals(tag.getString("railcraft")) || "9.17.36".equals(tag.getString("railcraft")))
             && tag.hasKey("encoding", 8) && ENCODING.equals(tag.getString("encoding"));
     }
 
@@ -97,6 +98,7 @@ public final class ForgeRailcraftTntPersistence {
     private static final class State implements IExtendedEntityProperties {
         private final Entity entity;
         private boolean active;
+        private NBTTagCompound loadedMarker;
         private NBTBase rejectedMarker, rejectedState;
 
         private State(Entity entity) { this.entity = entity; }
@@ -109,15 +111,20 @@ public final class ForgeRailcraftTntPersistence {
                 if (rejectedMarker != null) root.setTag(KEY, rejectedMarker.copy());
                 // 原生write可能把错type/奇数重写成合法BYTE；独立保留unsupported事实，原marker值仍逐字保留。
                 root.setTag(REJECTED, rejectedState == null ? new net.minecraft.nbt.NBTTagByte((byte) 1) : rejectedState.copy());
-            } else if (active) root.setTag(KEY, marker());
+            } else if (active) {
+                // 已加载marker保留原host版本事实，新施工marker才记录当前宿主。
+                root.setTag(KEY, loadedMarker == null ? marker() : loadedMarker.copy());
+            }
         }
 
         @Override public void loadNBTData(NBTTagCompound root) {
             active = false;
+            loadedMarker = null;
             rejectedMarker = root.hasKey(KEY) ? root.getTag(KEY).copy() : null;
             rejectedState = root.hasKey(REJECTED) ? root.getTag(REJECTED).copy() : null;
             if (rejectedMarker == null || !ForgeRailcraftCarts.currentTnt(entity) || !valid(root)) return;
             // Forge先调用属性load，再调用原生read；仅输入物理编码转实值，绝不把真实6改回4。
+            loadedMarker = (NBTTagCompound) root.getCompoundTag(KEY).copy();
             root.setByte("blastRadius", (byte) (root.getByte("blastRadius") / 2));
             rejectedMarker = null;
             active = true;

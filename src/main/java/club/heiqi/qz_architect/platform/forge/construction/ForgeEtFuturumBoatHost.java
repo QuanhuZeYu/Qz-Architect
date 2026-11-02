@@ -32,7 +32,7 @@ import club.heiqi.qz_architect.platform.forge.instance.ForgeStoredItems;
 
 /** 精确版本的内生空座位属于一艘船；两次宿主受理共享一次计费，部分副作用反馈UNKNOWN。 */
 public final class ForgeEtFuturumBoatHost {
-    public static final String VERSION = "2.6.60-GTNH", BOAT_ID = "etfuturum.new_boat", SEAT_ID = "etfuturum.new_boat_seat",
+    public static final String VERSION = "2.6.65-GTNH", BOAT_ID = "etfuturum.new_boat", SEAT_ID = "etfuturum.new_boat_seat",
         BOAT_CLASS = "ganymedes01.etfuturum.entities.EntityNewBoat", SEAT_CLASS = "ganymedes01.etfuturum.entities.EntityNewBoatSeat";
     private static volatile Api known;
 

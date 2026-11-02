@@ -10,7 +10,7 @@ import net.minecraft.tileentity.TileEntity;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 
 /**
- * 按 GT5 5.09.54.205 的 BaseMetaTileEntity、CommonMetaTileEntity 与 MTEBasicMachine 语义解释。
+ * 按 GTNH2.9.0 的 GT5 5.09.54.265 BaseMetaTileEntity、CommonMetaTileEntity 与 MTEBasicMachine 语义解释。
  * GT 通过运行时公开接口反射接入；宿主线程确认机器种类与名称，后台解释独立字节。
  * mID/Inventory 等 NBT 字段作为来源保留，机器身份由公开接口确认。
  * Inventory 使用 IntSlot INT，普通箱子使用 Slot BYTE；电池、容器、电路等特殊槽连同原始资料完整保留。

@@ -20,7 +20,7 @@ final class ForgeBeaconReplacement {
     static final String HOST = "etfuturum:beacon", CONTRACT = "minecraft:beacon";
     private static final String BLOCK = "ganymedes01.etfuturum.blocks.BlockNewBeacon";
     private static final String TILE = "ganymedes01.etfuturum.tileentities.TileEntityNewBeacon";
-    private static final String VERSION = "2.6.60-GTNH";
+    private static final String VERSION = "2.6.65-GTNH";
     private static final String SOURCE_GAP = "来源状态尚未声明完整语义规则";
     private static final Set<String> FIELDS = new HashSet<>(Arrays.asList("id", "x", "y", "z", "Levels", "Primary", "Secondary"));
     private static final Set<String> LEGACY = new HashSet<>(Arrays.asList(

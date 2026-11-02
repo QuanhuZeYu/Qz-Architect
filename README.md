@@ -38,7 +38,7 @@ Minecraft 1.7.10 Forge／GTNH 的单人蓝图工具，提供捕获、PNG 蓝图�
 
 ## 构建与运行依赖
 
-开发使用 JDK 25 与仓库 Gradle Wrapper，Minecraft／GTNH 基线以[依赖配置](dependencies.gradle)为准，Mod 产物保持 Java 8 bytecode。版本由 GTNH GitVersion 与 Git 标签确定，不手写发行版本。
+开发使用 JDK 25 与仓库 Gradle Wrapper，GTNH 正式版目标由[构建属性](gradle.properties)的 `gtnhVersion = 2.9.0` 声明。[依赖配置](dependencies.gradle)通过既有 Elytra 读取官方发布清单，按 `runtimeOnlyNonPublishable` 装配 GT、Railcraft、Botania、Et Futurum 及其必要运行链；编译依赖保持 Forge 与 UILib，适配器保留反射边界。Railcraft 使用[仓库配置](repositories.gradle)中限定的官方 release dev 资产，其余宿主由 GTNH Maven 解析。Prism 实机实例独立导入官方包。Mod 产物保持 Java 8 bytecode，版本由 GTNH GitVersion 与 Git 标签确定，不手写发行版本。
 
 Qz-UILib 的 Core、GL renderer 和 font adapter 由 `uilibVersion` 指定，Minecraft 宿主由 `uilibHostVersion` 指定。宿主可独立更新并消费原上游组合；背包组件需要 r21.2 起的宿主。未发布件须配置本地 Maven，独立宿主仓通过 `uilibHostRepository` 指定，默认沿用 `uilibRepository`。命令行可传入：
 

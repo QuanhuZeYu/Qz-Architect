@@ -2,6 +2,16 @@
 
 repositories {
     mavenCentral()
+    // Railcraft正式版先发布dev资产；限定命名空间，避免将无POM的release误当Maven传递依赖。
+    ivy {
+        name = "GTNHRuntimeReleases"
+        url = "https://github.com/GTNewHorizons"
+        patternLayout {
+            artifact("[module]/releases/download/[revision]/[artifact]-[revision](-[classifier]).[ext]")
+        }
+        metadataSources { artifact() }
+        content { includeGroup("gtnh-release") }
+    }
     ivy {
         name = "UILibReleases"
         url = "https://github.com/QuanhuZeYu/Qz-UILib/releases/download"

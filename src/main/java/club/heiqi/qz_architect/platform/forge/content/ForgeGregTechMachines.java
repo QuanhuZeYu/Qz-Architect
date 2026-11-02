@@ -46,7 +46,7 @@ public final class ForgeGregTechMachines implements ForgeBlockContent.Adapter {
     /** FML加载完成是GT构造注册的发布边界；后继替换仍经ForgeBlockContent.register使现有缓存失效。 */
     public static void initialize() {
         ModContainer mod = Loader.instance().getIndexedModList().get("gregtech");
-        if (mod == null || !"5.09.54.205".equals(mod.getVersion())) return;
+        if (mod == null || !"5.09.54.265".equals(mod.getVersion())) return;
         try {
             Object[] prototypes = (Object[]) Class.forName(API).getField("METATILEENTITIES").get(null);
             Map<String, Definition> values = new HashMap<>();
@@ -84,7 +84,7 @@ public final class ForgeGregTechMachines implements ForgeBlockContent.Adapter {
         String problem = GregTechMachines.problem(state);
         if (!problem.isEmpty()) throw new ForgeBlockContent.HostEncodingGap(problem);
         String main = SemanticFields.text(state, "main_facing");
-        // 205的isValidMainFacing是protected；本期只准入已核普通机的水平主面，不探调用setter。
+        // GTNH2.9.0的265仍以protected isValidMainFacing限制水平面；不探调用setter。
         if (main != null && !java.util.Arrays.asList("north", "south", "west", "east").contains(main))
             throw new ForgeBlockContent.HostEncodingGap("GT普通机器主朝向仅支持水平四面");
         if (main != null && main.equals(SemanticFields.text(state, "facing")))
