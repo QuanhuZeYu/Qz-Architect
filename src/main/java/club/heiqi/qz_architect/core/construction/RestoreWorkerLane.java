@@ -95,24 +95,25 @@ final class RestoreWorkerLane {
     }
 
     private void runOne() {
-        Runnable step;
-        synchronized (this) {
-            step = !urgent.isEmpty() ? urgent.pollFirst() : normal.pollFirst();
-        }
+        boolean interrupted = true;
         try {
-            if (step != null) step.run();
-        } finally {
-            synchronized (this) {
-                if (urgent.isEmpty() && normal.isEmpty()) scheduled = false;
-                else {
-                    // 执行器关闭时将已接纳的续片交给公共线程池，维持 reader 所有权及排尾顺序。
-                    try {
-                        worker.execute(this::runOne);
-                    } catch (RuntimeException rejected) {
-                        ForkJoinPool.commonPool()
-                            .execute(this::runOne);
+            // 一个来源始终只有一个后台所有者；有在途续片时连续消费，避免每张票据重新投递执行器。
+            while (true) {
+                Runnable step;
+                synchronized (this) {
+                    step = !urgent.isEmpty() ? urgent.pollFirst() : normal.pollFirst();
+                    if (step == null) {
+                        scheduled = false;
+                        interrupted = false;
+                        return;
                     }
                 }
+                step.run();
+            }
+        } finally {
+            if (interrupted) synchronized (this) {
+                if (urgent.isEmpty() && normal.isEmpty()) scheduled = false;
+                else ForkJoinPool.commonPool().execute(this::runOne);
             }
         }
     }

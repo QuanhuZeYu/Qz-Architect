@@ -6,15 +6,20 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
-/** 会话内任务由单一后台工作者执行；普通任务有界，关闭尾任务独占预留位置，队满时报告拒绝。 */
+/** 会话用途按声明并行度执行；接纳数量有界，全部已接纳任务退出后才清理用途。 */
 final class SessionWorker extends ThreadPoolExecutor {
 
     private final Semaphore slots;
     private final String purpose;
     private final Runnable drained;
+    private Runnable cleanup = () -> {};
 
     SessionWorker(String name, String purpose, int pending, Runnable drained) {
-        super(1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(pending + 1), runnable -> {
+        this(name, purpose, pending, 1, drained);
+    }
+
+    SessionWorker(String name, String purpose, int pending, int parallelism, Runnable drained) {
+        super(parallelism, parallelism, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(pending + 1), runnable -> {
             Thread thread = new Thread(runnable, name);
             thread.setDaemon(false);
             return thread;
@@ -78,17 +83,21 @@ final class SessionWorker extends ThreadPoolExecutor {
         return purpose + "任务队列已满或已关闭，请稍后重试";
     }
 
-    /** 关闭与普通任务接纳互斥；预留尾任务由本工作者在在途任务结束后释放缓存等资源。 */
+    /** 关闭与接纳互斥；终止屏障确保多个工作者全部退出后再释放共享用途。 */
     synchronized void finish(Runnable cleanup) {
         if (isShutdown()) return;
-        super.execute(() -> {
-            try {
-                cleanup.run();
-            } finally {
-                drained.run();
-            }
-        });
+        this.cleanup = cleanup;
         super.shutdown();
+    }
+
+    @Override
+    protected void terminated() {
+        // 空线程池可能在宿主调用shutdown时立即终止；文件清理始终留在后台执行。
+        java.util.concurrent.ForkJoinPool.commonPool().execute(() -> {
+            try { cleanup.run(); }
+            finally { drained.run(); }
+        });
+        super.terminated();
     }
 
     @Override

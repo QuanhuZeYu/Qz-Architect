@@ -43,6 +43,7 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
     // 已由Service授权的当前施工玩家；仅新车受理写owner，动态观察构造不提供此上下文。
     private final PlayerContext player;
     private final ForgeConstructionChunks chunks;
+    private final ForgeBlockPlacement placement;
     private final long cellBytes;
     private boolean closed;
 
@@ -65,6 +66,10 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         this.mode = java.util.Objects.requireNonNull(mode);
         this.world = world;
         this.chunks = new ForgeConstructionChunks(world);
+        this.placement = new ForgeBlockPlacement(world, chunks, error -> {
+            updateProblem.accept(error);
+            club.heiqi.qz_architect.platform.forge.ServerRuntime.LOG.error("[construction-update] 已执行动作的宿主更新失败", error);
+        });
         long longest = 0;
         for (Object block : Block.blockRegistry) {
             String name = (String) Block.blockRegistry.getNameForObject(block);
@@ -111,6 +116,7 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         vehicle.retain(target);
         if (world.captureBlockSnapshots) throw new IOException("世界正在捕获其他动作快照，不能发起建造");
         if (club.heiqi.qz_architect.core.content.ContentRecord.ENTITY.equals(target.ref.partition)) {
+            if (!placement.flush(deadline)) return false;
             preparationProblem = "";
             try {
                 boolean ready = ForgeEntityConstruction.prepare(world, target, chunks, deadline);
@@ -122,6 +128,13 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
                 return true;
             }
         }
+        int[] anchor = position(target);
+        boolean append = placement.accepts(anchor[0], anchor[2]);
+        for (Target member : target.members) {
+            int[] point = position(member);
+            append &= placement.accepts(point[0], point[2]);
+        }
+        if (!append && !placement.flush(deadline)) return false;
         if (preparing != target) {
             List<int[]> next = new ArrayList<>();
             region(next, target);
@@ -145,7 +158,9 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
 
     private void region(List<int[]> result, Target target) throws IOException {
         int[] p = position(target);
-        result.add(new int[] { (p[0] - 1) >> 4, (p[2] - 1) >> 4, (p[0] + 1) >> 4, (p[2] + 1) >> 4 });
+        int x = p[0] & ~15, z = p[2] & ~15;
+        // 同一块内续写时占用集合保持完整，先前dirty列的传播邻域不会被下一格释放。
+        result.add(new int[] { (x - 18) >> 4, (z - 18) >> 4, (x + 33) >> 4, (z + 33) >> 4 });
     }
 
     private Actual at(Target target, int[] p) throws IOException {
@@ -357,8 +372,12 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         if (survival) {
             if (!allAir) return unchanged("生存安装组包含不可替换方块，保留整组现场");
         }
-        if (club.heiqi.qz_architect.content.gregtech.GregTechContracts.BASIC_MACHINE.equals(action.identity))
-            return ForgeGregTechConstruction.execute(world, positions.get(0), action, content, player == null ? null : player.profile.getId(), this::live);
+        if (club.heiqi.qz_architect.content.gregtech.GregTechContracts.BASIC_MACHINE.equals(action.identity)) {
+            int[] p = positions.get(0);
+            // 物品安装由内容适配器负责；成功、半写或回调异常都保留同一个更新归属。
+            placement.configured(p[0], p[1], p[2]);
+            return ForgeGregTechConstruction.execute(world, p, action, content, player == null ? null : player.profile.getId(), this::live);
+        }
         boolean accepted = false;
         for (int i = 0; i < action.placements.size(); i++) {
             Placement member = action.placements.get(i);
@@ -380,8 +399,8 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             if (!survival && before.identity.equals(member.identity)
                 && (member.tileEntity && before.tileEntity || content.internalTileEntity(member.target.interpretation)
                     && world.getBlock(p[0], p[1], p[2]) == blocks.get(i) && world.getTileEntity(p[0], p[1], p[2]) != null))
-                written = world.setBlockMetadataWithNotify(p[0], p[1], p[2], metadata[i], 0);
-            else written = world.setBlock(p[0], p[1], p[2], blocks.get(i), metadata[i], 0);
+                written = placement.metadata(p[0], p[1], p[2], metadata[i]);
+            else written = placement.place(p[0], p[1], p[2], blocks.get(i), metadata[i], ForgeBlockPlacement.Policy.INSTALL, null);
             if (!written) return accepted
                 ? new Outcome(Disposition.UNKNOWN, false, Collections.emptyList(), Collections.emptyList(),
                     "宿主只受理了部分组合安装动作，保留预扣")
@@ -389,12 +408,15 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             accepted = true;
             // 受理回执即自身执行事实；世界后续变化由动态材料观察承担。
             if (written) {
-                world.setBlockMetadataWithNotify(p[0], p[1], p[2], metadata[i], 0);
-                if (member.tileEntity) ForgeBlockInstallation.configure(
+                placement.metadata(p[0], p[1], p[2], metadata[i]);
+                if (member.tileEntity) {
+                    placement.configured(p[0], p[1], p[2]);
+                    ForgeBlockInstallation.configure(
                     world.getTileEntity(p[0], p[1], p[2]),
                     (String) Block.blockRegistry.getNameForObject(blocks.get(i)),
                     member.state,
                     metadata[i]);
+                }
             }
         }
         Throwable updateProblem = null;
@@ -403,8 +425,7 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
             ForgeChestInstallation.orient(world, action.placements, positions, metadata);
             for (int i = 0; i < action.placements.size(); i++) {
                 int[] p = positions.get(i);
-                world.markBlockForUpdate(p[0], p[1], p[2]);
-                world.notifyBlocksOfNeighborChange(p[0], p[1], p[2], blocks.get(i));
+                placement.notifyNeighbors(p[0], p[1], p[2], blocks.get(i), false);
             }
         } catch (RuntimeException error) {
             // 写入已受理，后续通知异常只附在回执上，不撤回自身执行记录或重新扣料。
@@ -413,10 +434,29 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
         return new Outcome(Disposition.APPLIED, true, action.materials, action.returned, "", updateProblem);
     }
 
+    private java.util.function.Consumer<Throwable> updateProblem = error -> {};
+
+    @Override
+    public void onUpdateProblem(java.util.function.Consumer<Throwable> listener) {
+        updateProblem = java.util.Objects.requireNonNull(listener);
+    }
+
+    @Override
+    public boolean flush(long deadline) throws IOException { return placement.flush(deadline); }
+
+    @Override
+    public boolean pendingUpdates() { return placement.pending(); }
+
+    @Override
+    public void shutdown() throws IOException { placement.shutdown(); }
+
+    @Override
+    public String diagnostics() { return placement.diagnostics(); }
+
     @Override
     public void release() {
         if (Thread.currentThread() != host) throw new IllegalStateException("区块释放必须在宿主线程");
-        if (preparingWindow) return;
+        if (preparingWindow || placement.pending()) return;
         preparing = null;
         regions = Collections.emptyList();
         preparationProblem = "";
@@ -425,12 +465,23 @@ public final class ForgeConstructionWorld implements ConstructionCapability.Sour
 
     @Override
     public void close() {
-        vehicle.clear();
-        preparingWindow = false;
-        try {
-            release();
-        } finally {
-            closed = true;
+        if (closed) return;
+        RuntimeException failure = null;
+        try { placement.close(); }
+        catch (IOException error) { failure = new java.io.UncheckedIOException("建造世界更新收尾失败", error); }
+        catch (RuntimeException error) { failure = error; }
+        finally {
+            vehicle.clear();
+            preparingWindow = false;
+            preparing = null;
+            regions = Collections.emptyList();
+            try { chunks.close(); }
+            catch (RuntimeException error) {
+                if (failure == null) failure = error;
+                else failure.addSuppressed(error);
+            }
         }
+        closed = true;
+        if (failure != null) throw failure;
     }
 }

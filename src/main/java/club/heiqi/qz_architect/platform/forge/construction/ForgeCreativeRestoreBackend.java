@@ -41,9 +41,9 @@ import club.heiqi.qz_architect.storage.png.PngCardReader;
  */
 final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
 
-    private static final int[] PHASES = { 0, 1, 3, 4, 2 };
-    private static final Stage[] STAGES = { Stage.BLOCKS, Stage.TILE_ENTITIES, Stage.LIGHTING, Stage.NOTIFICATIONS,
-        Stage.ENTITIES };
+    // 每次已发生写入的批量提交完成列修复与传播，后续不再全图遍历一轮无变更列。
+    private static final int[] PHASES = { 0, 1, 4, 2 };
+    private static final Stage[] STAGES = { Stage.BLOCKS, Stage.TILE_ENTITIES, Stage.NOTIFICATIONS, Stage.ENTITIES };
     private final InstanceFacts facts;
     private final BlueprintLibrary library;
     private final ForgeCreativeRestoreWorld world;
@@ -68,12 +68,11 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
     private volatile Stage currentStage = Stage.PREPARING;
     private int stage, outstanding;
     private boolean blocksEnded;
-    private long entityOrdinal, lightX, lightZ, minLightX, minLightZ, maxLightX, maxLightZ;
+    private long entityOrdinal;
     private long[] deferred;
     private CellRead reading;
     private UnitProjection projection;
     // prepared 由当前 preparing 槽持有；发布后 Work 转由对应批次的 Completion 持有。
-    private boolean lightsEnded;
 
     ForgeCreativeRestoreBackend(InstanceFacts facts, BlueprintLibrary library, ForgeCreativeRestoreWorld world) {
         this.facts = facts;
@@ -99,7 +98,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
 
     @Override
     public String diagnostics() {
-        return attachmentDiagnostic;
+        return attachmentDiagnostic + " " + world.diagnostics();
     }
 
     @Override
@@ -157,14 +156,6 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         }
         if (reader.sizeX() != facts.sizeX || reader.sizeY() != facts.sizeY || reader.sizeZ() != facts.sizeZ)
             throw new IOException("实例与来源尺寸不符");
-        long[] a = facts.transform.cell(0, 0, 0),
-            b = facts.transform.cell(facts.sizeX - 1, facts.sizeY - 1, facts.sizeZ - 1);
-        minLightX = Math.floorDiv(Math.min(a[0], b[0]), 16);
-        maxLightX = Math.floorDiv(Math.max(a[0], b[0]), 16);
-        minLightZ = Math.floorDiv(Math.min(a[2], b[2]), 16);
-        maxLightZ = Math.floorDiv(Math.max(a[2], b[2]), 16);
-        lightX = minLightX;
-        lightZ = minLightZ;
         unchanged();
         return 0;
     }
@@ -661,32 +652,7 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
             Work work;
             byte[] payload;
             long workCharge;
-            if (phase == 3) {
-                if (lightsEnded) {
-                    if (!operations.isEmpty()) break;
-                    if (outstanding != 0) return empty(512, false, true);
-                    stage++;
-                    continue;
-                }
-                work = new Work(3, Math.toIntExact(lightX * 16), 0, Math.toIntExact(lightZ * 16), "", 0, null, false);
-                payload = work.encode();
-                if (charge(payload.length) > limit) {
-                    if (available - occupied < 512) {
-                        minimum = 512;
-                        break;
-                    }
-                    operations.add(rejected(phase, "光照动作超过当前快照额度 @ " + lightX + "," + lightZ));
-                    occupied += 512;
-                    advanceLight();
-                    continue;
-                }
-                if (charge(payload.length) > available - occupied) {
-                    minimum = charge(payload.length);
-                    break;
-                }
-                advanceLight();
-                workCharge = charge(payload.length);
-            } else if (phase == 2) {
+            if (phase == 2) {
                 if (entityOrdinal == reader.entityCount()) {
                     if (!operations.isEmpty()) break;
                     if (outstanding != 0) return empty(512, false, true);
@@ -758,16 +724,6 @@ final class ForgeCreativeRestoreBackend implements CreativeRestoreJob.Backend {
         currentStage = stage < STAGES.length ? STAGES[stage] : Stage.CLOSING;
         return operations.isEmpty() ? empty(minimum, stage == PHASES.length, false)
             : publish(operations, batchWork, occupied);
-    }
-
-    private void advanceLight() {
-        if (lightZ < maxLightZ) lightZ++;
-        else {
-            lightZ = minLightZ;
-            if (lightX < maxLightX) lightX++;
-            else lightsEnded = true;
-        }
-        total = Math.incrementExact(total);
     }
 
     /** 方块阶段独占当前单元与解码工作区；返回 null 表示全部单元已确认，可继续后续阶段。 */

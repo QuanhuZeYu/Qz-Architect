@@ -145,7 +145,7 @@ public final class BuildJob implements JobScheduler.Job {
     private final CompletableFuture<Void> closed = new CompletableFuture<>();
     private RestoreWorkerLane.Ticket<Void> opening, cleanup;
     private Batch active, preparing;
-    private boolean opened, exhausted, buildOn, sourceClosed, dirty;
+    private boolean opened, exhausted, buildOn, sourceClosed, dirty, flushing;
     private long processed, missing, conflicts, unsupported, problems, references;
     private long batches, prefetchBatches, hostWhileBackgroundSteps;
     private long readHint = 512, maximumBatchRows, maximumBatchBytes;
@@ -204,6 +204,12 @@ public final class BuildJob implements JobScheduler.Job {
         this.measurement = Objects.requireNonNull(measurement);
         this.readBudget = Objects.requireNonNull(readBudget);
         lane = new RestoreWorkerLane(worker, measurement, () -> scheduler.wake(this));
+        source.onUpdateProblem(error -> {
+            problems = Math.incrementExact(problems);
+            if (firstProblem == null) firstProblem = Diagnostic.exception(Diagnostic.Kind.ITEM, "宿主更新", error);
+            if (closeReason == CloseReason.COMPLETED) closeReason = CloseReason.PARTIAL;
+            dirty = true;
+        });
     }
 
     public State state() {
@@ -366,16 +372,29 @@ public final class BuildJob implements JobScheduler.Job {
     @Override
     public JobStep advance(long deadline) {
         if (Thread.currentThread() != host) throw new IllegalStateException("生存建造只能在服务器宿主线程推进");
+        if (settled() || detached) return JobStep.DONE;
         long started = measurement.stamp();
         try {
+            if (flushing) {
+                if (!source.flush(deadline)) return JobStep.CONTINUE;
+                flushing = false;
+            }
             JobStep step;
             do {
                 step = advanceOne(deadline);
             } while (step == JobStep.CONTINUE && System.nanoTime() < deadline);
+            if (!sourceClosed && source.pendingUpdates()) {
+                flushing = !source.flush(deadline);
+                if (flushing) return JobStep.CONTINUE;
+            }
             return step;
+        } catch (IOException error) {
+            flushing = false;
+            failed(error);
+            return JobStep.CONTINUE;
         } finally {
             // 同一宿主机会保留区块占用，逐格读写继续复核现场；让出前统一归还平台资源。
-            if (!sourceClosed) try {
+            if (!sourceClosed && !source.pendingUpdates()) try {
                 source.release();
             } catch (RuntimeException error) {
                 failed(error);
@@ -401,7 +420,7 @@ public final class BuildJob implements JobScheduler.Job {
                 checkpointRequested = false;
                 checkpoint = lane.submit(() -> { backend.checkpoint(); return null; }, v -> false, 2, true, false);
             }
-            if (state == State.STOPPING) return closeStep();
+            if (state == State.STOPPING) return closeStep(deadline);
             if (!buildOn) return JobStep.WAIT;
             if (!opened) {
                 if (opening == null) {
@@ -583,7 +602,12 @@ public final class BuildJob implements JobScheduler.Job {
     }
 
     /** 收尾排在已接纳的读取之后；未消费的批次仍归后台完成结果，成功或异常都归还其预留。 */
-    private JobStep closeStep() throws IOException, InterruptedException, ExecutionException {
+    private JobStep closeStep(long deadline) throws IOException, InterruptedException, ExecutionException {
+        if (!sourceClosed) try {
+            if (!source.flush(deadline)) return JobStep.CONTINUE;
+        } catch (IOException error) {
+            recordFailure(error);
+        }
         if (opening != null) {
             if (!opening.result.isDone()) return JobStep.WAIT;
             RestoreWorkerLane.Ticket<Void> ticket = opening;
@@ -633,6 +657,7 @@ public final class BuildJob implements JobScheduler.Job {
         if (settled() || detached) return closed;
         stop();
         detached = true;
+        flushing = false;
         closeSource();
         if (active != null) {
             release(active);
@@ -705,6 +730,11 @@ public final class BuildJob implements JobScheduler.Job {
         if (sourceClosed) return;
         sourceClosed = true;
         try {
+            source.shutdown();
+        } catch (IOException | RuntimeException error) {
+            recordFailure(error);
+        }
+        try {
             source.release();
         } catch (RuntimeException error) {
             recordFailure(error);
@@ -753,6 +783,6 @@ public final class BuildJob implements JobScheduler.Job {
             + " hostWhileBackgroundSteps="
             + hostWhileBackgroundSteps
             + " "
-            + resultSummary();
+            + resultSummary() + " " + source.diagnostics();
     }
 }

@@ -134,6 +134,18 @@ public interface ConstructionCapability extends ConstructionData.Capability {
 
         Outcome execute(Action action) throws IOException;
 
+        /** 提交已执行动作的宿主更新；未完成时保留世界资源并在后续机会续进。 */
+        default boolean flush(long deadline) throws IOException { return true; }
+
+        default boolean pendingUpdates() { return false; }
+
+        /** 更新失败保留已完成动作与用料事实，由所属作业计入局部错误。 */
+        default void onUpdateProblem(java.util.function.Consumer<Throwable> listener) {}
+
+        default void shutdown() throws IOException { flush(Long.MAX_VALUE); }
+
+        default String diagnostics() { return ""; }
+
         void release();
     }
 

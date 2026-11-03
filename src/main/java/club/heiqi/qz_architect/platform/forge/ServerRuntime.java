@@ -73,8 +73,9 @@ public final class ServerRuntime implements SingleplayerSession.Backend {
         this::workerClosed);
     private final SessionWorker constructionWorker = new SessionWorker(
         "qz-architect-construction",
-        "创造复原",
+        "建造准备",
         3,
+        Math.max(1, Math.min(Runtime.getRuntime().availableProcessors(), 3)),
         this::workerClosed);
     // 四个查询与失效交接共用六个在途位置；关闭尾任务另有预留位置。
     private final SessionWorker materialWorker = new SessionWorker(

@@ -67,7 +67,10 @@ public final class JobScheduler {
             long start = System.nanoTime();
             JobStep step;
             try {
-                step = job.advance(deadline);
+                // 就绪作业共享当前剩余时间；单作业仍连续消费完整预算，多个作业不会被首项独占。
+                long now = System.nanoTime();
+                long slice = now + Math.max(1, (deadline - now) / (ready.size() + 1L));
+                step = job.advance(Math.min(deadline, slice));
             } finally {
                 steps++;
                 maxStepNanos = Math.max(maxStepNanos, System.nanoTime() - start);
