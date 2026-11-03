@@ -72,7 +72,7 @@ public final class PreviewSession {
     private int[] modelBasis;
     private SpatialTransform observedTransform;
 
-    /** 平移只更新绘制矩阵；姿态改变立即释放旧模型并淘汰全部在途构建。 */
+    /** 可视成员不变时平移复用模型；跨世界分层或姿态改变使模型及在途构建失效。 */
     void syncOrientation() {
         if (transform == null || observedTransform == transform) return;
         SpatialTransform previous = observedTransform;

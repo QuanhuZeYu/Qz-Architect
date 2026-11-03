@@ -100,7 +100,7 @@ public final class MaterialDemand {
     }
 
     /**
-     * 按 identity 字典序、damage 和平台规范资料升序排列。complete 才表示本页及全内容需求已精确解算。
+     * 按 identity 字典序、damage 和平台规范资料升序排列。complete 表示本轮扫描与归并完成，未解算数量另由 unresolved 表达。
      * partial 的 count、unresolved 是已统计下界；材料窗口有界，不提供跨修订分页，不能据此承诺备齐。
      * 单格主体按实际格位计数，组合按实际语义组计一次，实体和附加记录各自独立。
      * 同一请求可持续回执，revision 递增；processedMergeRows 是实际归并输入行的累计工作量。

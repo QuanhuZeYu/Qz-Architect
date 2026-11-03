@@ -17,6 +17,8 @@ import java.util.Set;
 
 import club.heiqi.qz_architect.core.construction.BuildJob;
 import club.heiqi.qz_architect.core.construction.ConstructionData;
+import club.heiqi.qz_architect.core.content.ContentRecord;
+import club.heiqi.qz_architect.core.content.RecordRef;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
@@ -204,19 +206,34 @@ public final class CompletionPages implements AutoCloseable {
         return value;
     }
 
+    public enum EntityPhase {
+        INSTALLATION(0),
+        CONTENTS(2);
+
+        private final int offset;
+
+        EntityPhase(int offset) { this.offset = offset; }
+    }
+
+    /** 实体每记录四位：安装完成/待核对、内容完成/待核对；阶段由消费方明确选择。 */
+    public BuildJob.Completion pinEntity(RecordRef entity, EntityPhase phase) throws IOException {
+        if (!ContentRecord.ENTITY.equals(entity.partition) || entity.id < 0 || entity.id >= entityRecords)
+            throw new IOException("实体完成身份超出来源记录范围");
+        Set<Long> positions = new LinkedHashSet<>();
+        positions.add(Math.addExact(Math.multiplyExact(entity.id, 4L), phase.offset));
+        return pinPositions(positions);
+    }
+
     /** 后台调用；不足以容纳整个语义单元时让出，待原批归还锁定页再续进。 */
     public BuildJob.Completion pin(ConstructionData.Target target) throws IOException {
+        if (entityRecords >= 0) throw new IllegalStateException("实体完成页须明确选择安装或内容阶段");
         Set<Long> positions = new LinkedHashSet<>();
-        if (entityRecords >= 0) {
-            if (!club.heiqi.qz_architect.core.content.ContentRecord.ENTITY.equals(target.ref.partition)
-                || target.ref.id < 0 || target.ref.id >= entityRecords) throw new IOException("实体完成身份超出来源记录范围");
-            // 每记录四位：安装完成/待核对、内容完成/待核对；同格多实体仍独立。
-            long phase = target.content != null && club.heiqi.qz_architect.content.vanilla.InventoryConstruction.CONTRACT.equals(target.content.contract) ? 2 : 0;
-            positions.add(Math.addExact(Math.multiplyExact(target.ref.id, 4L), phase));
-        } else {
-            positions.add(ordinal(target.x, target.y, target.z));
-            for (ConstructionData.Target member : target.members) positions.add(ordinal(member.x, member.y, member.z));
-        }
+        positions.add(ordinal(target.x, target.y, target.z));
+        for (ConstructionData.Target member : target.members) positions.add(ordinal(member.x, member.y, member.z));
+        return pinPositions(positions);
+    }
+
+    private BuildJob.Completion pinPositions(Set<Long> positions) throws IOException {
         Set<Long> wanted = new LinkedHashSet<>();
         for (long at : positions) wanted.add(at / PAGE_BITS);
         if (wanted.size() > MAX_PAGES) throw new IOException("单个安装单元超过静态完成页额度");

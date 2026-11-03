@@ -110,6 +110,7 @@ final class InstanceMaterialService {
             .revision();
     }
 
+    /** 宿主一次叠合需求、实例库存和背包；按统计完整性构造材料行后再筛选。 */
     List<MaterialPreparation.Item> preparation(InstanceFacts facts, EntityPlayerMP player,
         MaterialDemandService.PreparedPage prepared, MaterialPreparation.Filter filter) throws IOException {
         MaterialContainer container = data.container(facts.id);
@@ -118,7 +119,8 @@ final class InstanceMaterialService {
             MaterialContainer.Key item = ForgeStoredItems.key(stack);
             if (item != null) available.merge(item.key, (long) stack.stackSize, Math::addExact);
         }
-        List<MaterialPreparation.Item> rows = new ArrayList<>();
+        List<MaterialPreparation.Item> rows = new ArrayList<>(prepared.demand.rows.size());
+        boolean complete = prepared.demand.complete && prepared.demand.unsupported == 0;
         for (int i = 0; i < prepared.demand.rows.size(); i++) {
             String key = prepared.keys.get(i);
             MaterialContainer.Entry entry = container.entry(key);
@@ -126,7 +128,8 @@ final class InstanceMaterialService {
                 prepared.demand.rows.get(i),
                 key,
                 entry == null ? 0 : entry.count,
-                available.getOrDefault(key, 0L));
+                available.getOrDefault(key, 0L),
+                complete);
             if (filter.accepts(item)) rows.add(item);
         }
         return rows;

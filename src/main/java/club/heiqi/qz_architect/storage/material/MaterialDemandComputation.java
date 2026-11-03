@@ -155,7 +155,7 @@ final class MaterialDemandComputation implements AutoCloseable {
                             || beforeGroupScan(member.x, member.y, member.z)) return;
                         if (ContentRecord.ENTRY.equals(member.content.ref.partition)
                             || ContentRecord.SOURCE.equals(member.content.ref.partition))
-                            entry(member.x, member.y, member.z, member.content);
+                            entry(member.x, member.y, member.z, member.content.ref, member.content);
                         else accept(Resolution.unresolved());
                     });
                     if (leaves.minimumBytes() > MAX_GROUP_BYTES) throw new IOException("材料组成递归工作集超出额度：" + groupRef);
@@ -314,36 +314,39 @@ final class MaterialDemandComputation implements AutoCloseable {
             .addExact(Math.multiplyExact(Math.addExact(Math.multiplyExact(x, body.sizeY()), y), body.sizeZ()), z);
     }
 
-    private void entry(long x, long y, long z, ContentRecord record) throws IOException {
-        if (selection != null) {
-            acceptAt(x, y, z, record, Resolution.empty());
+    private void entry(long x, long y, long z, RecordRef ref, ContentRecord decoded) throws IOException {
+        Resolution cached = selection == null ? entries.get(ref) : null;
+        if (cached != null) {
+            accept(cached);
             return;
         }
-        Resolution resolution = entries.get(record.ref);
-        if (resolution == null) {
-            if (resolver.positionDependent(record)) {
-                ConstructionData.Interpreter interpreter = resolver.interpreter(record);
-                if (interpreter == null)
-                    acceptAt(x, y, z, record, resolver.resolveAt(body, x, y, z, new Unit(record, Collections.emptyList())));
-                else {
-                    preparing = new ConstructionData.Target(x, y, z, record.ref);
-                    preparingInterpreter = interpreter;
-                }
-                return;
-            }
-            resolution = resolver.resolve(new Unit(record, Collections.emptyList()));
-            long bytes = 64;
-            for (MaterialDemand.Row row : resolution.rows) bytes = Math.addExact(bytes, row.memoryBytes());
-            if (entries.size() >= 256 || cacheBytes + bytes > 1024 * 1024) {
-                entries.clear();
-                cacheBytes = 0;
-            }
-            if (bytes <= 1024 * 1024) {
-                entries.put(record.ref, resolution);
-                cacheBytes += bytes;
-            }
+        ContentRecord record = decoded == null ? body.record(ref) : decoded;
+        if (selection != null) {
+            selectAt(x, y, z, record);
+            return;
         }
-        acceptAt(x, y, z, record, resolution);
+        if (resolver.positionDependent(record)) {
+            ConstructionData.Interpreter interpreter = resolver.interpreter(record);
+            if (interpreter == null)
+                accept(resolver.resolveAt(body, x, y, z, new Unit(record, Collections.emptyList())));
+            else {
+                preparing = new ConstructionData.Target(x, y, z, record.ref);
+                preparingInterpreter = interpreter;
+            }
+            return;
+        }
+        Resolution resolution = resolver.resolve(new Unit(record, Collections.emptyList()));
+        long bytes = 64;
+        for (MaterialDemand.Row row : resolution.rows) bytes = Math.addExact(bytes, row.memoryBytes());
+        if (entries.size() >= 256 || cacheBytes + bytes > 1024 * 1024) {
+            entries.clear();
+            cacheBytes = 0;
+        }
+        if (bytes <= 1024 * 1024) {
+            entries.put(record.ref, resolution);
+            cacheBytes += bytes;
+        }
+        accept(resolution);
     }
 
     /** 与施工复用来源准入和软期限；总需不形成邻域安装组，超出既有工作集的单元保留未解算。 */
@@ -369,27 +372,19 @@ final class MaterialDemandComputation implements AutoCloseable {
         preparingInterpreter = null;
     }
 
-    private void acceptAt(long x, long y, long z, ContentRecord record, Resolution full) {
-        if (selection == null) {
-            accept(full);
-            return;
-        }
+    private void selectAt(long x, long y, long z, ContentRecord record) {
         selectingX = x;
         selectingY = y;
         selectingZ = z;
         selecting = new Unit(record, Collections.emptyList());
-        selectingFull = full;
+        selectingFull = Resolution.empty();
     }
 
     private void cell(long x, long y, long z, RecordRef ref) throws IOException {
         check();
         if (ContentRecord.ENTRY.equals(ref.partition) || ContentRecord.SOURCE.equals(ref.partition)) {
             if (marks != null && marks.hasCell(position(x, y, z))) return;
-            if (selection != null) { entry(x, y, z, body.record(ref)); return; }
-            Resolution cached = entries.get(ref);
-            if (cached == null) entry(x, y, z, body.record(ref));
-            else if (selection == null) accept(cached);
-            else acceptAt(x, y, z, body.record(ref), cached);
+            entry(x, y, z, ref, null);
             return;
         }
         if (!ContentRecord.COMPOSITE.equals(ref.partition)) throw new IOException("主体格位引用了非法分区");

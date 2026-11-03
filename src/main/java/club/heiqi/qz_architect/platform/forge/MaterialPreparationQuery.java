@@ -2,7 +2,6 @@ package club.heiqi.qz_architect.platform.forge;
 
 import java.io.IOException;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -140,13 +139,7 @@ final class MaterialPreparationQuery implements MaterialDemandService.Subscripti
         long unverified = Math.max(demand.unverified, current ? 0 : 1);
         boolean verified = demand.complete && unverified == 0 && demand.unloaded == 0;
         boolean refreshing = demand.complete && (scanning || !current);
-        List<MaterialPreparation.Item> source = supply.preparation(facts, player, value, MaterialPreparation.Filter.ALL);
-        List<MaterialPreparation.Item> rows = new ArrayList<>(source.size());
-        for (MaterialPreparation.Item item : source) {
-            MaterialPreparation.Item row = new MaterialPreparation.Item(item.material, item.key, item.stored,
-                item.available, demand.complete && demand.unsupported == 0);
-            if (filter.accepts(row)) rows.add(row);
-        }
+        List<MaterialPreparation.Item> rows = supply.preparation(facts, player, value, filter);
         nextOverlay = System.nanoTime() + OVERLAY_NANOS;
         return new MaterialPreparation.Page(rows, containerRevision, demand.unresolved,
             locked.getAsBoolean() || !verified, demand.nextCursor, demand.complete, demands.publication(),

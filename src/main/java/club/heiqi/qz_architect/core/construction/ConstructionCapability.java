@@ -96,6 +96,7 @@ public interface ConstructionCapability extends ConstructionData.Capability {
         }
     }
 
+    /** completed 表达安装动作已执行；UNKNOWN 保留预扣，后置更新异常通过 problem 独立反馈。 */
     final class Outcome {
 
         public final Disposition disposition;

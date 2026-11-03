@@ -43,7 +43,7 @@ final class MaterialDemandService implements AutoCloseable {
     private int turn;
     private boolean invalidateAll, pumpQueued, deliveryQueued;
     private volatile boolean closed;
-    private final List<InstanceDemandSelection> selections = new ArrayList<>();
+    private final InstanceDemandSelections selections;
     private final List<MaterialPreparationQuery> observers = new ArrayList<>();
     private volatile MaterialDemandProbe.Window timing;
 
@@ -60,25 +60,7 @@ final class MaterialDemandService implements AutoCloseable {
 
     private InstanceDemandSelection selection(club.heiqi.qz_architect.core.instance.InstanceFacts facts,
         net.minecraft.world.WorldServer world, Path progressRoot, boolean fresh) {
-        selections.removeIf(value -> {
-            if (!value.closed()) return false;
-            value.closeHost();
-            return true;
-        });
-        // 已完成快照归有界缓存拥有；搜索、分页、补料与重新打开页面复用同一事实依据。
-        if (!fresh) for (InstanceDemandSelection value : selections) if (value.reusable(facts, progressRoot)) return value;
-        // 已完成轮次只保留有界缓存的失效监听，扫描用途额度只计算在途流。
-        int scanning = 0;
-        for (InstanceDemandSelection value : selections) if (value.scanning()) scanning++;
-        if (scanning >= 8) throw new IllegalArgumentException("实例材料观察用途已达上限");
-        MaterialDemandResolver.Snapshot fixed = resolver().snapshot();
-        InstanceDemandSelection value = facts.construction.tracking
-            == club.heiqi.qz_architect.core.construction.ConstructionConfig.Tracking.STATIC
-                ? new StaticInstanceDemandSelection(facts, progressRoot, fixed, resolver::revision, contentRevision::get, this::wake)
-                : new DynamicInstanceDemandSelection(facts, world, progressRoot, fixed, resolver::revision, contentRevision::get,
-                    this::wake);
-        selections.add(value);
-        return value;
+        return selections.acquire(facts, world, progressRoot, fresh);
     }
 
     private void wake() {
@@ -104,26 +86,14 @@ final class MaterialDemandService implements AutoCloseable {
         if (!ArchitectDiagnostics.debugEnabled()) timing = tracing = null;
         else if (tracing == null || !MaterialDemandProbe.enabled(tracing.revision)) timing = tracing = new MaterialDemandProbe.Window();
         long started = tracing == null ? 0 : System.nanoTime();
-        if (tracing != null) tracing.presence(observers.size(), scanningSelections());
+        if (tracing != null) tracing.presence(observers.size(), selections.scanning());
         observers.removeIf(MaterialPreparationQuery::closed);
         for (MaterialPreparationQuery observer : new ArrayList<>(observers)) observer.pump(deadline);
-        for (InstanceDemandSelection value : new ArrayList<>(selections)) value.pump(deadline);
-        selections.removeIf(value -> {
-            if (!value.closed()) return false;
-            // 后台可在 pump 返回后关闭快照；移出宿主列表之前始终完成宿主注销。
-            value.closeHost();
-            return true;
-        });
+        selections.pumpHost(deadline);
         if (tracing != null && MaterialDemandProbe.enabled(tracing.revision)) {
-            tracing.host(System.nanoTime() - started, observers.size(), scanningSelections());
+            tracing.host(System.nanoTime() - started, observers.size(), selections.scanning());
             if (tracing.full()) tracing.finish("window");
         }
-    }
-
-    private int scanningSelections() {
-        int count = 0;
-        for (InstanceDemandSelection value : selections) if (value.scanning()) count++;
-        return count;
     }
 
     MaterialDemandService(Path directory, SessionWorker worker, Consumer<Runnable> post, BooleanSupplier active) {
@@ -131,6 +101,7 @@ final class MaterialDemandService implements AutoCloseable {
         this.worker = worker;
         this.post = post;
         this.active = active;
+        selections = new InstanceDemandSelections(this::resolver, contentRevision::get, this::wake);
         blocks.refresh(resolver);
         InventoryMaterialDemand
             .register(resolver, club.heiqi.qz_architect.platform.forge.content.ForgeInventoryMaterialItems::resolve);
@@ -621,8 +592,7 @@ final class MaterialDemandService implements AutoCloseable {
         timing = null;
         for (MaterialPreparationQuery observer : new ArrayList<>(observers)) observer.close();
         observers.clear();
-        for (InstanceDemandSelection value : selections) value.closeHost();
-        selections.clear();
+        selections.closeHost();
         synchronized (lock) {
             if (closed) return;
             closed = true;

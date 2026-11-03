@@ -20,6 +20,7 @@ public final class ContentRegistry<T> {
         if (responsibility.isEmpty()) throw new IllegalArgumentException("注册责任不能为空");
     }
 
+    /** 替换方保留原身份的合法状态与入口；多个提供者通过显式委托组合能力。 */
     public synchronized void register(String identity, String provider, String replaces, T capability) {
         java.util.Objects.requireNonNull(identity);
         java.util.Objects.requireNonNull(provider);

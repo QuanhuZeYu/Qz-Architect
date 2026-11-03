@@ -46,13 +46,13 @@ final class StaticInstanceDemandSelection extends InstanceDemandSelection {
     protected Resolution select(ConstructionData.Target target, Resolution full) throws IOException {
         if (club.heiqi.qz_architect.core.content.ContentRecord.ENTITY.equals(target.ref.partition)) {
             if (entities == null) entities = CompletionPages.entities(CompletionPages.entitiesFile(progressPath), facts, entityRecords, false, () -> {});
-            BuildJob.Completion own = entities.pin(target);
+            BuildJob.Completion own = entities.pinEntity(target.ref, CompletionPages.EntityPhase.INSTALLATION);
             if (own == null) throw new IOException("实体完成页工作集不足");
             try {
                 club.heiqi.qz_architect.core.content.ContentRecord inventory = club.heiqi.qz_architect.content.vanilla.InventoryConstruction.inline(target);
                 int contentsState = 0;
                 if (inventory != null) {
-                    BuildJob.Completion content = entities.pin(club.heiqi.qz_architect.content.vanilla.InventoryConstruction.target(target, inventory));
+                    BuildJob.Completion content = entities.pinEntity(target.ref, CompletionPages.EntityPhase.CONTENTS);
                     if (content == null) throw new IOException("实体内容完成页工作集不足");
                     try { contentsState = content.done() ? 2 : content.uncertainState() ? 1 : 0; } finally { content.close(); }
                 }

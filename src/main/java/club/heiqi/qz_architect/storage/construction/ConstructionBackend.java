@@ -368,11 +368,11 @@ public final class ConstructionBackend implements BuildJob.Backend {
             entityCompletions = CompletionPages.entities(CompletionPages.entitiesFile(completionPath), facts, body.recordCount(), true,
                 () -> { completionBlocked = false; wake.run(); });
         completionBlocked = entityCompletions != null;
-        BuildJob.Completion completion = entityCompletions == null ? null : entityCompletions.pin(target);
+        BuildJob.Completion completion = entityCompletions == null ? null : entityCompletions.pinEntity(target.ref, CompletionPages.EntityPhase.INSTALLATION);
         if (entityCompletions != null && completion == null)
             return new BuildJob.Segment(Collections.emptyList(), 0, required, false, rows, skipped, references);
         BuildJob.Completion contents = entityCompletions == null || inventory == null ? null
-            : entityCompletions.pin(InventoryConstruction.target(target, inventory));
+            : entityCompletions.pinEntity(target.ref, CompletionPages.EntityPhase.CONTENTS);
         if (entityCompletions != null && inventory != null && contents == null) {
             if (completion != null) completion.close();
             return new BuildJob.Segment(Collections.emptyList(), 0, required, false, rows, skipped, references);
