@@ -16,16 +16,18 @@ final class BuildExecutor {
     private final RoundProgress progress;
     private final ConstructionMeasurement measurement;
     private final Listener listener;
-    long placedActions, satisfiedOnCheck, usedMaterials, returnedMaterials, uncertainMaterials;
+    final MaterialUsage materialUsage;
+    long placedActions, satisfiedOnCheck;
 
     BuildExecutor(ConstructionCapability.Source source, BuildJob.Materials materials, ConstructionExecution execution,
-        RoundProgress progress, ConstructionMeasurement measurement, Listener listener) {
+        RoundProgress progress, ConstructionMeasurement measurement, Listener listener, MaterialUsage materialUsage) {
         this.source = source;
         this.materials = materials;
         this.execution = execution;
         this.progress = progress;
         this.measurement = measurement;
         this.listener = listener;
+        this.materialUsage = materialUsage;
     }
 
     boolean advance(BuildJob.Work item, long deadline) {
@@ -65,11 +67,11 @@ final class BuildExecutor {
             listener.blocked(ConstructionData.Status.NEEDED, item, "材料不足");
             return true;
         }
-        long debit = quantity(plan.action.materials), started = measurement.stamp();
+        long started = measurement.stamp();
         boolean complete = false;
         try {
             materials.debit(plan.action);
-            uncertainMaterials = Math.addExact(uncertainMaterials, debit);
+            materialUsage.debited(plan.action.materials);
             ConstructionCapability.Outcome outcome;
             try { outcome = source.execute(plan.action); }
             catch (ConstructionFailure failure) { throw failure; }
@@ -82,11 +84,12 @@ final class BuildExecutor {
                 || outcome.disposition == ConstructionCapability.Disposition.APPLIED && !outcome.completed))
                 item.completion.uncertain();
             if (outcome.disposition == ConstructionCapability.Disposition.UNKNOWN) {
-                listener.problem(item, new IOException("安装动作回执不完整，保留预扣并继续后续项目：" + outcome.reason));
+                // UNKNOWN不结算预扣；保留宿主原因链，便于定位已受理动作的原生异常。
+                listener.problem(item, new IOException("安装动作回执不完整，保留预扣并继续后续项目：" + outcome.reason, outcome.problem));
                 return true;
             }
             materials.settle(plan.action, outcome);
-            account(plan.action, outcome);
+            materialUsage.settled(plan.action, outcome);
             complete = outcome.completed;
             if (complete) {
                 execution.executed(item);
@@ -99,19 +102,5 @@ final class BuildExecutor {
                 complete, plan.action.placements.size(), item.target);
         }
         return true;
-    }
-
-    private static long quantity(Iterable<ConstructionData.Material> items) {
-        long total = 0;
-        for (ConstructionData.Material item : items) total = Math.addExact(total, item.count);
-        return total;
-    }
-
-    private void account(ConstructionCapability.Action action, ConstructionCapability.Outcome outcome) {
-        long debit = quantity(action.materials), used = quantity(outcome.used);
-        uncertainMaterials = Math.subtractExact(uncertainMaterials, debit);
-        usedMaterials = Math.addExact(usedMaterials, used);
-        returnedMaterials = Math.addExact(returnedMaterials,
-            Math.addExact(Math.subtractExact(debit, used), quantity(outcome.returned)));
     }
 }

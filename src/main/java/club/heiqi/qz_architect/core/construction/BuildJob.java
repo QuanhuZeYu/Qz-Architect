@@ -188,15 +188,8 @@ public final class BuildJob implements JobScheduler.Job {
         this.source = Objects.requireNonNull(source);
         this.backend = Objects.requireNonNull(backend);
         backend.onReady(() -> scheduler.wake(this));
-        executor = new BuildExecutor(source, Objects.requireNonNull(materials), Objects.requireNonNull(execution),
-            progress, measurement, new BuildExecutor.Listener() {
-                @Override
-                public void blocked(ConstructionData.Status status, Work item, String reason) {
-                    BuildJob.this.blocked(status, item, reason);
-                }
-                @Override
-                public void problem(Work item, Throwable error) { BuildJob.this.problem(item, error); }
-            });
+        Objects.requireNonNull(materials);
+        Objects.requireNonNull(execution);
         this.progress = Objects.requireNonNull(progress);
         this.scheduler = Objects.requireNonNull(scheduler);
         this.budget = Objects.requireNonNull(budget);
@@ -210,6 +203,15 @@ public final class BuildJob implements JobScheduler.Job {
             if (closeReason == CloseReason.COMPLETED) closeReason = CloseReason.PARTIAL;
             dirty = true;
         });
+        MaterialUsage usage = new MaterialUsage(this.budget, this, this.readBudget.getAsLong());
+        executor = new BuildExecutor(source, materials, execution, progress, measurement, new BuildExecutor.Listener() {
+            @Override
+            public void blocked(ConstructionData.Status status, Work item, String reason) {
+                BuildJob.this.blocked(status, item, reason);
+            }
+            @Override
+            public void problem(Work item, Throwable error) { BuildJob.this.problem(item, error); }
+        }, usage);
     }
 
     public State state() {
@@ -238,9 +240,7 @@ public final class BuildJob implements JobScheduler.Job {
             unsupported,
             problems,
             references,
-            executor.usedMaterials,
-            executor.returnedMaterials,
-            executor.uncertainMaterials);
+            materialUsage());
         Stage stage = state == State.STOPPING ? Stage.CLOSING
             : state.busy() ? (opened ? Stage.BUILDING : Stage.PREPARING) : Stage.FINISHED;
         return new ConstructionStatus(
@@ -286,12 +286,14 @@ public final class BuildJob implements JobScheduler.Job {
             + problems
             + " references="
             + references
-            + " usedMaterials="
-            + executor.usedMaterials
-            + " returnedMaterials="
-            + executor.returnedMaterials
-            + " uncertainMaterials="
-            + executor.uncertainMaterials
+            + " materialUsageRows="
+            + materialUsage().rows
+            + " materialUsageLimited="
+            + materialUsage().limited
+            + " materialUsageOverflow="
+            + materialUsage().overflow
+            + " materialUsageRevision="
+            + materialUsage().revision
             + " closeReason="
             + closeReason;
     }
@@ -300,12 +302,24 @@ public final class BuildJob implements JobScheduler.Job {
         return closeReason;
     }
 
-    public long usedMaterials() {
-        return executor.usedMaterials;
+    public MaterialUsage.Snapshot materialUsage() {
+        return executor.materialUsage.snapshot();
     }
 
+    public boolean materialTotalsAvailable() {
+        return materialUsage().materialTotalsAvailable;
+    }
+
+    /** 兼容单完整材料身份的累计量；可用性为 false 时返回 0，不得当作混合总量。 */
+    public long usedMaterials() {
+        MaterialUsage.Snapshot usage = materialUsage();
+        return usage.materialTotalsAvailable ? usage.valueAt(0).used : 0;
+    }
+
+    /** 与 usedMaterials 相同，调用方须先检查 materialTotalsAvailable。 */
     public long returnedMaterials() {
-        return executor.returnedMaterials;
+        MaterialUsage.Snapshot usage = materialUsage();
+        return usage.materialTotalsAvailable ? usage.valueAt(0).returned : 0;
     }
 
     public void build() {
@@ -503,6 +517,9 @@ public final class BuildJob implements JobScheduler.Job {
         if (!backend.ready()) return;
         if (preparing == null) preparing = new Batch();
         if (preparing.reading != null || preparing.segment != null) return;
+        // 实际读取优先于观测；配置收缩或大目标需要统计预留时，先终止观测并归还额度。
+        if (preparing.minimum > budget.limit() - executor.materialUsage.reservedBytes())
+            executor.materialUsage.yieldBudget();
         if (preparing.minimum > budget.limit()) throw new IOException("单项生存建造资料超过当前快照额度");
         // 上一目标的下界只作温启动申请提示，真实硬门槛仍由当前目标声明。
         long maximum = Math.max(preparing.minimum,
@@ -512,6 +529,11 @@ public final class BuildJob implements JobScheduler.Job {
                 this,
                 preparing.minimum - preparing.held,
                 Math.max(preparing.minimum - preparing.held, maximum - preparing.held));
+            if (added == 0 && executor.materialUsage.reservedBytes() != 0) {
+                executor.materialUsage.yieldBudget();
+                added = budget.acquire(this, preparing.minimum - preparing.held,
+                    Math.max(preparing.minimum - preparing.held, maximum - preparing.held));
+            }
             if (added == 0) return;
             preparing.held = Math.addExact(preparing.held, added);
         }
@@ -729,6 +751,7 @@ public final class BuildJob implements JobScheduler.Job {
     private void closeSource() {
         if (sourceClosed) return;
         sourceClosed = true;
+        executor.materialUsage.close();
         try {
             source.shutdown();
         } catch (IOException | RuntimeException error) {
@@ -753,6 +776,7 @@ public final class BuildJob implements JobScheduler.Job {
     }
 
     private void finish() {
+        executor.materialUsage.close();
         budget.forget(this);
         budget.releaseSession(this);
         state = failure != null ? State.FAILED

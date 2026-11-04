@@ -59,8 +59,12 @@ public final class ConstructionStatus {
         public static final Statistics EMPTY = new Statistics(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         public final long completedRows, placedActions, satisfiedOnCheck, missing, conflicts, unsupported, errors,
             references;
+        /** 兼容字段：仅 materialTotalsAvailable 为 true 时可读取；其余情况为 0，不表示混合总数。 */
         public final long usedMaterials, returnedMaterials, uncertainMaterials;
+        public final boolean materialTotalsAvailable;
+        public final MaterialUsage.Snapshot materialUsage;
 
+        /** 旧调用者明确提供已有同口径件数，保留其数字及可用性，不反推材料身份。 */
         public Statistics(long completedRows, long placedActions, long satisfiedOnCheck, long missing, long conflicts,
             long unsupported, long errors, long references, long usedMaterials, long returnedMaterials,
             long uncertainMaterials) {
@@ -75,6 +79,26 @@ public final class ConstructionStatus {
             this.usedMaterials = usedMaterials;
             this.returnedMaterials = returnedMaterials;
             this.uncertainMaterials = uncertainMaterials;
+            materialTotalsAvailable = true;
+            materialUsage = MaterialUsage.Snapshot.EMPTY;
+        }
+
+        public Statistics(long completedRows, long placedActions, long satisfiedOnCheck, long missing, long conflicts,
+            long unsupported, long errors, long references, MaterialUsage.Snapshot materialUsage) {
+            this.completedRows = completedRows;
+            this.placedActions = placedActions;
+            this.satisfiedOnCheck = satisfiedOnCheck;
+            this.missing = missing;
+            this.conflicts = conflicts;
+            this.unsupported = unsupported;
+            this.errors = errors;
+            this.references = references;
+            this.materialUsage = Objects.requireNonNull(materialUsage);
+            materialTotalsAvailable = materialUsage.materialTotalsAvailable;
+            MaterialUsage.Row only = materialTotalsAvailable ? materialUsage.valueAt(0) : null;
+            usedMaterials = only == null ? 0 : only.used;
+            returnedMaterials = only == null ? 0 : only.returned;
+            uncertainMaterials = only == null ? 0 : only.uncertain;
         }
 
         public static Statistics creative(long errors) {
@@ -94,7 +118,9 @@ public final class ConstructionStatus {
                 && references == s.references
                 && usedMaterials == s.usedMaterials
                 && returnedMaterials == s.returnedMaterials
-                && uncertainMaterials == s.uncertainMaterials;
+                && uncertainMaterials == s.uncertainMaterials
+                && materialTotalsAvailable == s.materialTotalsAvailable
+                && materialUsage.equals(s.materialUsage);
         }
 
         @Override
@@ -110,7 +136,9 @@ public final class ConstructionStatus {
                 references,
                 usedMaterials,
                 returnedMaterials,
-                uncertainMaterials);
+                uncertainMaterials,
+                materialTotalsAvailable,
+                materialUsage);
         }
     }
 
