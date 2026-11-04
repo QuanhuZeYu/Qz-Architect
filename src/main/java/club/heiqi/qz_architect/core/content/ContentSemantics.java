@@ -96,11 +96,38 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
 
     public static synchronized void register(String identity, String provider, String replaces, Capability capability) {
         if (installingProviders) {
+            // 同一提供者连续刷新尚未发布的能力时，保留原替换前驱，避免虚假的并行贡献。
+            if (java.util.Objects.equals(provider, replaces)) {
+                List<Contribution<Capability>> declared = new ArrayList<>();
+                for (Contribution<Capability> contribution : pendingCapabilities)
+                    if (contribution.identity.equals(identity)) declared.add(contribution);
+                List<Contribution<Capability>> ordered = orderContributions(LIVE, declared);
+                if (!ordered.isEmpty()) {
+                    Contribution<Capability> previous = ordered.get(ordered.size() - 1);
+                    if (previous.provider.equals(provider)) {
+                        int index = pendingCapabilities.indexOf(previous);
+                        pendingCapabilities.set(index, new Contribution<>(identity, provider, previous.replaces, capability, installingProvider));
+                        return;
+                    }
+                }
+            }
             pendingCapabilities.add(new Contribution<>(identity, provider, replaces, capability, installingProvider));
         } else {
             LIVE.register(identity, provider, replaces, capability);
             NAMES.add(identity);
         }
+    }
+
+    /** 无装配副作用的所有者观察；首次装配期间仅预览该身份已声明的替换链。 */
+    public static synchronized String provider(String identity) {
+        if (!installingProviders) return LIVE.provider(identity);
+        List<Contribution<Capability>> declared = new ArrayList<>();
+        for (Contribution<Capability> contribution : pendingCapabilities)
+            if (contribution.identity.equals(identity)) declared.add(contribution);
+        ContentRegistry<Capability> preview = LIVE.snapshot();
+        for (Contribution<Capability> contribution : orderContributions(preview, declared))
+            preview.register(contribution.identity, contribution.provider, contribution.replaces, contribution.capability);
+        return preview.provider(identity);
     }
 
     public static synchronized void registerInput(String identity, String provider, String replaces,
@@ -258,6 +285,9 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     public Set<String> identities() {
         return names;
     }
+
+    /** 宿主只按所属业务快照组合能力，不回读实时注册表。 */
+    public Capability capability(String identity) { return registry.find(identity); }
 
     @Override
     public long maximumInterpretationBytes() {
