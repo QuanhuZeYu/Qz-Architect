@@ -1,2 +1,4 @@
-before_install:
-  - ./gradlew setupCIWorkspace
+jdk:
+  - openjdk25
+install:
+  - ./gradlew build publishToMavenLocal -ParchitectVersion=$VERSION

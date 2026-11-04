@@ -5,8 +5,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.ServiceLoader;
 import java.util.Set;
 
 import club.heiqi.qz_architect.core.construction.ConstructionData;
@@ -30,7 +33,7 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
 
         default SemanticValue transform(String identity, SemanticValue state, SpatialTransform transform)
             throws IOException {
-            return club.heiqi.qz_architect.content.vanilla.VanillaSpatialState.transform(state, transform);
+            return club.heiqi.qz_architect.core.space.SpatialState.transform(state, transform);
         }
 
         default SemanticValue transform(ContentSemantics context, String identity, SemanticValue state,
@@ -65,9 +68,13 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     private static final ContentRegistry<Capability> LIVE = new ContentRegistry<>("semantic-content");
     private static final ContentRegistry<InputMapper> INPUTS = new ContentRegistry<>("content-input");
     private static final Set<String> NAMES = new LinkedHashSet<>(), INPUT_NAMES = new LinkedHashSet<>();
-    static {
-        club.heiqi.qz_architect.content.BuiltinContentSemantics.install();
-    }
+    private static final Set<Class<?>> INSTALLED_PROVIDERS = new HashSet<>();
+    private static final Set<ClassLoader> INSTALLED_LOADERS = new HashSet<>();
+    private static IllegalStateException providerFailure;
+    private static boolean installingProviders;
+    private static String installingProvider;
+    private static List<Contribution<Capability>> pendingCapabilities;
+    private static List<Contribution<InputMapper>> pendingInputs;
     private final ContentRegistry<Capability> registry;
     private final List<InputMapper> inputs;
     private final Set<String> names;
@@ -88,21 +95,157 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     }
 
     public static synchronized void register(String identity, String provider, String replaces, Capability capability) {
-        LIVE.register(identity, provider, replaces, capability);
-        NAMES.add(identity);
+        if (installingProviders) {
+            pendingCapabilities.add(new Contribution<>(identity, provider, replaces, capability, installingProvider));
+        } else {
+            LIVE.register(identity, provider, replaces, capability);
+            NAMES.add(identity);
+        }
     }
 
     public static synchronized void registerInput(String identity, String provider, String replaces,
         InputMapper mapper) {
-        INPUTS.register(identity, provider, replaces, mapper);
-        INPUT_NAMES.add(identity);
+        if (installingProviders) {
+            pendingInputs.add(new Contribution<>(identity, provider, replaces, mapper, installingProvider));
+        } else {
+            INPUTS.register(identity, provider, replaces, mapper);
+            INPUT_NAMES.add(identity);
+        }
+    }
+
+    /** 默认使用宿主上下文 ClassLoader；须在首次快照前完成所有语义 Jar 的装配。 */
+    public static synchronized void installProviders() {
+        ClassLoader loader = Thread.currentThread().getContextClassLoader();
+        installProviders(loader == null ? ContentSemanticsProvider.class.getClassLoader() : loader);
+    }
+
+    /** 同一提供者类型只安装一次；装配失败锁存，后续快照不得发布部分注册结果。 */
+    public static synchronized void installProviders(ClassLoader loader) {
+        if (providerFailure != null) throw providerFailure;
+        if (installingProviders) {
+            providerFailure = new IllegalStateException("语义提供者装配期间请求快照或递归装配：" + installingProvider);
+            throw providerFailure;
+        }
+        java.util.Objects.requireNonNull(loader);
+        if (INSTALLED_LOADERS.contains(loader)) return;
+        installingProviders = true;
+        pendingCapabilities = new ArrayList<>();
+        pendingInputs = new ArrayList<>();
+        Set<Class<?>> discovered = new HashSet<>();
+        installingProvider = "ServiceLoader(" + loader + ")";
+        try {
+            for (ContentSemanticsProvider provider : ServiceLoader.load(ContentSemanticsProvider.class, loader)) {
+                installingProvider = provider.getClass().getName();
+                if (INSTALLED_PROVIDERS.contains(provider.getClass()) || !discovered.add(provider.getClass())) continue;
+                provider.install();
+                if (providerFailure != null) throw providerFailure;
+            }
+            // 两个职责先全部解析与验证，再统一更新正式注册表，发现顺序不决定替换前驱。
+            List<Contribution<Capability>> capabilities = orderContributions(LIVE, pendingCapabilities);
+            List<Contribution<InputMapper>> inputs = orderContributions(INPUTS, pendingInputs);
+            applyContributions(LIVE, NAMES, capabilities);
+            applyContributions(INPUTS, INPUT_NAMES, inputs);
+            INSTALLED_PROVIDERS.addAll(discovered);
+            INSTALLED_LOADERS.add(loader);
+        } catch (RuntimeException | Error failure) {
+            if (providerFailure == null) providerFailure = new IllegalStateException(
+                "语义提供者装配失败：" + installingProvider, failure);
+            throw providerFailure;
+        } finally {
+            pendingCapabilities = null;
+            pendingInputs = null;
+            installingProvider = null;
+            installingProviders = false;
+        }
+    }
+
+    /** 贡献队列只服务于本次装配；能力及版本的正式归属始终是 ContentRegistry。 */
+    private static final class Contribution<T> {
+
+        final String identity, provider, replaces, source;
+        final T capability;
+
+        Contribution(String identity, String provider, String replaces, T capability, String source) {
+            this.identity = java.util.Objects.requireNonNull(identity);
+            this.provider = java.util.Objects.requireNonNull(provider);
+            this.replaces = replaces;
+            this.capability = java.util.Objects.requireNonNull(capability);
+            this.source = source;
+        }
+
+        @Override
+        public String toString() {
+            return source + "[provider=" + provider + ", replaces=" + replaces + "]";
+        }
+    }
+
+    private static <T> List<Contribution<T>> orderContributions(ContentRegistry<T> registry,
+        List<Contribution<T>> contributions) {
+        ContentRegistry<T> preview = registry.snapshot();
+        Map<String, List<Contribution<T>>> groups = new LinkedHashMap<>();
+        for (Contribution<T> contribution : contributions)
+            groups.computeIfAbsent(contribution.identity, key -> new ArrayList<>()).add(contribution);
+        List<Contribution<T>> ordered = new ArrayList<>();
+        for (Map.Entry<String, List<Contribution<T>>> group : groups.entrySet()) {
+            String identity = group.getKey(), initial = preview.provider(identity);
+            List<Contribution<T>> remaining = new ArrayList<>(group.getValue());
+            Set<String> known = new HashSet<>(), applied = new HashSet<>();
+            if (initial != null) {
+                known.add(initial);
+                applied.add(initial);
+            }
+            for (Contribution<T> contribution : remaining) known.add(contribution.provider);
+            while (!remaining.isEmpty()) {
+                String current = preview.provider(identity);
+                Contribution<T> next = null;
+                for (Contribution<T> contribution : remaining)
+                    if (java.util.Objects.equals(current, contribution.replaces)) {
+                        if (next != null) throw contributionFailure(registry, identity,
+                            "同一替换前驱存在并行贡献，当前提供者=" + current, group.getValue());
+                        next = contribution;
+                    }
+                if (next == null) {
+                    String reason = "替换链成环";
+                    for (Contribution<T> contribution : remaining) {
+                        if (contribution.replaces != null && !known.contains(contribution.replaces)) {
+                            reason = "替换目标不存在：" + contribution.replaces;
+                            break;
+                        }
+                        if (contribution.replaces == null || applied.contains(contribution.replaces))
+                            reason = "替换前驱已由其他贡献接管，当前提供者=" + current;
+                    }
+                    throw contributionFailure(registry, identity, reason, group.getValue());
+                }
+                preview.register(next.identity, next.provider, next.replaces, next.capability);
+                ordered.add(next);
+                applied.add(next.provider);
+                remaining.remove(next);
+            }
+        }
+        return ordered;
+    }
+
+    private static IllegalArgumentException contributionFailure(ContentRegistry<?> registry, String identity,
+        String reason, List<?> contributions) {
+        return new IllegalArgumentException("语义贡献装配失败：" + registry.responsibility + "/" + identity
+            + "，" + reason + "，提供者=" + contributions);
+    }
+
+    private static <T> void applyContributions(ContentRegistry<T> registry, Set<String> names,
+        List<Contribution<T>> contributions) {
+        for (Contribution<T> contribution : contributions) {
+            registry.register(contribution.identity, contribution.provider, contribution.replaces, contribution.capability);
+            names.add(contribution.identity);
+        }
     }
 
     public static synchronized long currentRevision() {
+        installProviders();
         return Math.addExact(LIVE.revision(), INPUTS.revision());
     }
 
     public static synchronized ContentSemantics snapshot() {
+        installProviders();
         List<InputMapper> inputs = new ArrayList<>();
         for (String name : INPUT_NAMES) inputs.add(INPUTS.find(name));
         return new ContentSemantics(LIVE.snapshot(), inputs, NAMES, currentRevision());
@@ -131,6 +274,7 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
         return Math.addExact(maximumInterpretationBytes(), Math.multiplyExact(8L, source));
     }
 
+    @Override
     public ContentRecord project(ContentRecord record, ContentRecord sourceContext) throws IOException {
         for (InputMapper input : inputs) if (input.accepts(record)) return input.project(record, sourceContext);
         return record;
@@ -191,7 +335,6 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
         SemanticValue state = SemanticFields.with(record.value, "pose", pose),
             data = SemanticFields.get(record.value, "data");
         String gap = SemanticFields.text(data, "semantic_gap");
-        if (record.contract.equals("forge:entity_source")) gap = "旧实体来源尚未声明独立行为语义";
         return new Interpretation(
             record.contract,
             state,
@@ -306,7 +449,7 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
         }
         Capability capability = registry.find(identity);
         SemanticValue target = capability == null
-            ? club.heiqi.qz_architect.content.vanilla.VanillaSpatialState.transform(state, transform)
+            ? club.heiqi.qz_architect.core.space.SpatialState.transform(state, transform)
             : capability.transform(this, identity, state, transform);
         if (target == null) {
             List<SemanticValue> basis = new ArrayList<>();

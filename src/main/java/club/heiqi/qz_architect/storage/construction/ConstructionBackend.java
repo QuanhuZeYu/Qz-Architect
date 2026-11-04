@@ -10,8 +10,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
-import club.heiqi.qz_architect.content.vanilla.InventoryConstruction;
-import club.heiqi.qz_architect.content.vanilla.VanillaContracts;
+import club.heiqi.qz_architect.core.construction.InventoryConstruction;
 import club.heiqi.qz_architect.core.content.SemanticFields;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.construction.BuildJob;
@@ -298,8 +297,15 @@ public final class ConstructionBackend implements BuildJob.Backend {
             minimum = body.recordMemoryBytes(attachment);
             if (minimum > available) break;
             String contract = body.recordContract(attachment);
-            if (VanillaContracts.INVENTORY.equals(contract) && inventoryCapability() != null) {
-                ContentRecord annex = body.record(attachment);
+            ContentRecord annex = null;
+            if (inventoryCapability() != null) {
+                ContentRecord source = body.record(attachment);
+                long projectionBytes = interpreter == null ? 0 : interpreter.interpretationBytes(source);
+                minimum = Math.addExact(minimum, projectionBytes);
+                if (minimum > available) break;
+                annex = interpreter == null ? source : interpreter.project(source, null);
+            }
+            if (annex != null && InventoryConstruction.CONTRACT.equals(annex.contract)) {
                 long workspace = Math.addExact(Math.multiplyExact(cellBytes, 3L),
                     contentCompletions == null ? 0 : Math.multiplyExact(CompletionPages.CACHE_BYTES, 2L));
                 RecordRef ownerRef = body.cellReference(attachmentTarget.x, attachmentTarget.y, attachmentTarget.z);
@@ -317,9 +323,8 @@ public final class ConstructionBackend implements BuildJob.Backend {
                 }
                 ConstructionData.Target owner = atCandidate(prepared.targets.get(0), candidate);
                 String identity = owner.interpretation == null ? owner.content.contract : owner.interpretation.identity;
-                ContentRecord content = new ContentRecord(annex.ref, InventoryConstruction.CONTRACT, SemanticValue.properties(
-                    SemanticValue.property("owner", SemanticValue.text(identity)),
-                    SemanticValue.property("inventory", SemanticFields.get(annex.value, "data"))));
+                ContentRecord content = new ContentRecord(attachment, InventoryConstruction.CONTRACT,
+                    SemanticFields.with(annex.value, "owner", SemanticValue.text(identity)));
                 ConstructionData.Target target = InventoryConstruction.target(owner, content);
                 long progressBytes = contentCompletions == null ? 0 : CompletionPages.workBytes(target);
                 minimum = Math.addExact(minimum, progressBytes);

@@ -1,13 +1,13 @@
 # 维护入口
 
-代码承载实现与局部契约，按下列入口沿生产调用链阅读。跨模块保持三条原则：核心语义独立于宿主；预览、材料与施工共享目标解释；流式工作集有界，宿主操作遵守线程归属。
+核心语义独立于宿主；预览、材料与施工共享目标解释；流式工作集保持有界，宿主操作遵守所属线程。
 
 | 职责 | 源码入口 |
 | --- | --- |
-| 正式语义与扩展 | [ContentSemantics](../src/main/java/club/heiqi/qz_architect/core/content/ContentSemantics.java)、[ContentRegistry](../src/main/java/club/heiqi/qz_architect/core/content/ContentRegistry.java) |
-| 材料解算与有效结果 | [MaterialDemand](../src/main/java/club/heiqi/qz_architect/core/material/MaterialDemand.java)、[MaterialDemandResolver](../src/main/java/club/heiqi/qz_architect/core/material/MaterialDemandResolver.java)、[InstanceDemandSelections](../src/main/java/club/heiqi/qz_architect/platform/forge/InstanceDemandSelections.java) |
-| 安装回执、静态／动态执行与存储 | [ConstructionCapability](../src/main/java/club/heiqi/qz_architect/core/construction/ConstructionCapability.java)、[ConstructionExecution](../src/main/java/club/heiqi/qz_architect/core/construction/ConstructionExecution.java)、[CompletionPages](../src/main/java/club/heiqi/qz_architect/storage/construction/CompletionPages.java) |
-| 实例选择与显示隔离 | [ClientInstanceWorkspace](../src/main/java/club/heiqi/qz_architect/client/ClientInstanceWorkspace.java)、[InstanceView](../src/main/java/club/heiqi/qz_architect/client/InstanceView.java) |
-| 预览生命周期与原版交互 | [PreviewSession](../src/main/java/club/heiqi/qz_architect/client/PreviewSession.java)、[ClientPlacementInteraction](../src/main/java/club/heiqi/qz_architect/client/ClientPlacementInteraction.java) |
+| 正式语义与扩展 | [ContentSemantics](../src/main/java/club/heiqi/qz_architect/core/content/ContentSemantics.java)、[ContentSemanticsProvider](../src/main/java/club/heiqi/qz_architect/core/content/ContentSemanticsProvider.java)、[ContentRegistry](../src/main/java/club/heiqi/qz_architect/core/content/ContentRegistry.java) |
+| 方向与姿态 | [SpatialState](../src/main/java/club/heiqi/qz_architect/core/space/SpatialState.java)、[SpatialTransform](../src/main/java/club/heiqi/qz_architect/core/space/SpatialTransform.java) |
+| 材料与库存 | [MaterialDemandResolver](../src/main/java/club/heiqi/qz_architect/core/material/MaterialDemandResolver.java)、[InventoryMaterialDemand](../src/main/java/club/heiqi/qz_architect/core/material/InventoryMaterialDemand.java)、[InventoryConstruction](../src/main/java/club/heiqi/qz_architect/core/construction/InventoryConstruction.java) |
+| 静态／动态施工与进度 | [ConstructionCapability](../src/main/java/club/heiqi/qz_architect/core/construction/ConstructionCapability.java)、[ConstructionExecution](../src/main/java/club/heiqi/qz_architect/core/construction/ConstructionExecution.java)、[CompletionPages](../src/main/java/club/heiqi/qz_architect/storage/construction/CompletionPages.java) |
+| 二进制与 PNG 流式存储 | [BodyReader](../src/main/java/club/heiqi/qz_architect/storage/binary/BodyReader.java)、[BodyWriter](../src/main/java/club/heiqi/qz_architect/storage/binary/BodyWriter.java)、[PngCardReader](../src/main/java/club/heiqi/qz_architect/storage/png/PngCardReader.java) |
 
-使用、存储位置和构建见[项目入口](../README.md)；协作与验收边界见[AGENTS.md](../AGENTS.md)。
+构建与消费见[项目入口](../README.md)，协作边界见[AGENTS.md](../AGENTS.md)。

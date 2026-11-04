@@ -6,9 +6,9 @@
 # 保留的形态（工作站 发布流程.md §3 两条硬约束）：
 # 1) 发布必须显式手动触发：workflow_dispatch + 输入 tag + 确认短语 `PUBLISH <tag>`；
 #    不使用 tag push 之类隐式触发，误打 tag 不产生任何发布副作用（§1 阶段 4、§6）。
-# 2) 发布必须自证：与分支 CI 共用 ./.github/actions/verify（setupCIWorkspace / test / check / build / 版本注入校验），
+# 2) 发布必须自证：与分支 CI 共用 ./.github/actions/verify（build / publishWorkspace），
 #    不再要求 tag 提交恰好有一轮成功分支 CI（§3 D1），也不靠外部门禁背书。
-# tag 名即版本（无 v 前缀），与 GitVersion 的 tag 真值一致，故注入 VERSION = tag 名。被引用的 workflow 文件
+# tag 名即版本（无 v 前缀），通过 architectVersion 显式传入。被引用的 workflow 文件
 # 必须已包含在该 tag 指向的提交里。
 #
 # 待办（渠道与所有权确认后）：在 Verify 之后补真实发布步骤，并删除末尾「发布渠道未配置」守卫步骤。
@@ -83,7 +83,7 @@ jobs:
           发布渠道与仓库所有权尚未确认，本 workflow 不执行任何发布动作：
           - 不创建 / 不更新 Release
           - 不向任何分发渠道推送任何制品（渠道与凭据均未配置）
-          上面的 Verify 步骤已对 tag 指向的提交完成 setupCIWorkspace / test / check / build 与版本注入校验，
+          上面的 Verify 步骤已对 tag 指向的提交完成独立核心 build 与 publishWorkspace，
           该证据只能证明「该提交可构建」。
           MSG
           exit 1

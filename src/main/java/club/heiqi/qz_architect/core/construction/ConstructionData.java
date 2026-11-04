@@ -76,6 +76,11 @@ public final class ConstructionData {
     /** 内容提供者共同解释来源与正式记录；返回值只含语义，不含宿主编码或来源正文。 */
     public interface Interpreter {
 
+        /** 将外来记录映射为通用正式合同；存储与施工只消费映射结果。 */
+        default ContentRecord project(ContentRecord record, ContentRecord sourceContext) throws IOException {
+            return record;
+        }
+
         default Neighborhood neighborhood(Interpretation content) {
             return null;
         }
@@ -288,7 +293,7 @@ public final class ConstructionData {
         public final boolean solidSupport, replaceable;
         public final String problem;
 
-        /** state 为 null 表示正式解释缺失，现场变化仍由 sourceToken 标识。 */
+        /** state 为 null 表示正式解释缺失；宿主未声明 replaceable 时按不可替换处理。 */
         public Actual(Target target, String identity, SemanticValue state, int sourceToken, boolean tileEntity,
             boolean solidSupport, List<Actual> members) {
             this(
@@ -299,7 +304,7 @@ public final class ConstructionData {
                 tileEntity,
                 solidSupport,
                 members,
-                "minecraft:air".equals(identity) && !tileEntity);
+                false);
         }
 
         public Actual(Target target, String identity, SemanticValue state, int sourceToken, boolean tileEntity,
