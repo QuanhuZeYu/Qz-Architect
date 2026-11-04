@@ -150,6 +150,7 @@ public final class BuildJob implements JobScheduler.Job {
     private long batches, prefetchBatches, hostWhileBackgroundSteps;
     private long readHint = 512, maximumBatchRows, maximumBatchBytes;
     private long readTickets, readSlices, readContinuations, emptyReadSlices;
+    private String firstMaterialUsageYield = "";
     private volatile State state = State.RUNNING;
     private CloseReason closeReason = CloseReason.NONE;
     private volatile Throwable failure;
@@ -518,8 +519,10 @@ public final class BuildJob implements JobScheduler.Job {
         if (preparing == null) preparing = new Batch();
         if (preparing.reading != null || preparing.segment != null) return;
         // 实际读取优先于观测；配置收缩或大目标需要统计预留时，先终止观测并归还额度。
-        if (preparing.minimum > budget.limit() - executor.materialUsage.reservedBytes())
+        if (preparing.minimum > budget.limit() - executor.materialUsage.reservedBytes()) {
+            observeMaterialUsageYield("hard-fit");
             executor.materialUsage.yieldBudget();
+        }
         if (preparing.minimum > budget.limit()) throw new IOException("单项生存建造资料超过当前快照额度");
         // 上一目标的下界只作温启动申请提示，真实硬门槛仍由当前目标声明。
         long maximum = Math.max(preparing.minimum,
@@ -529,7 +532,9 @@ public final class BuildJob implements JobScheduler.Job {
                 this,
                 preparing.minimum - preparing.held,
                 Math.max(preparing.minimum - preparing.held, maximum - preparing.held));
-            if (added == 0 && executor.materialUsage.reservedBytes() != 0) {
+            // 预取与活动批次暂时争用额度时，先消费活动批次；释放其预留后再申请。
+            if (added == 0 && active == null && executor.materialUsage.reservedBytes() != 0) {
+                observeMaterialUsageYield("acquire-zero");
                 executor.materialUsage.yieldBudget();
                 added = budget.acquire(this, preparing.minimum - preparing.held,
                     Math.max(preparing.minimum - preparing.held, maximum - preparing.held));
@@ -568,6 +573,23 @@ public final class BuildJob implements JobScheduler.Job {
             return again;
         }, 1, false, false);
         if (active != null) prefetchBatches++;
+    }
+
+    /** 仅在既有效率采样开启时保留首个退让的标量事实；不影响原额度裁决或持有批次对象。 */
+    private void observeMaterialUsageYield(String reason) {
+        if (!firstMaterialUsageYield.isEmpty() || measurement.stamp() == 0) return;
+        firstMaterialUsageYield = "materialUsageYield=" + reason
+            + " yieldBudgetLimit=" + budget.limit()
+            + " yieldBudgetUsed=" + budget.used()
+            + " yieldUsageReserved=" + executor.materialUsage.reservedBytes()
+            + " yieldUsageRows=" + executor.materialUsage.snapshot().rows
+            + " yieldPreparingMinimum=" + preparing.minimum
+            + " yieldPreparingHeld=" + preparing.held
+            + " yieldActiveHeld=" + (active == null ? 0 : active.held)
+            + " yieldActiveCursor=" + (active == null ? 0 : active.cursor)
+            + " yieldActiveRows=" + (active == null || active.segment == null ? 0 : active.segment.rows.size())
+            + " yieldPreparingReading=" + (preparing.reading != null)
+            + " yieldReadHint=" + readHint;
     }
 
     private void blocked(ConstructionData.Status status, Work item, String reason) {
@@ -807,6 +829,7 @@ public final class BuildJob implements JobScheduler.Job {
             + " hostWhileBackgroundSteps="
             + hostWhileBackgroundSteps
             + " "
-            + resultSummary() + " " + source.diagnostics();
+            + resultSummary() + " " + source.diagnostics()
+            + (firstMaterialUsageYield.isEmpty() ? "" : " " + firstMaterialUsageYield);
     }
 }
