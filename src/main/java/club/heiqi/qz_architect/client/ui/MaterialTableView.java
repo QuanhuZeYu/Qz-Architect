@@ -7,6 +7,7 @@ import java.util.function.Consumer;
 import club.heiqi.qz_architect.core.material.MaterialPreparation;
 import club.heiqi.uilib.ui.reactive.ReadableSignal;
 import club.heiqi.uilib.ui.scene.control.SceneCommand;
+import club.heiqi.uilib.ui.scene.control.SceneControlMetrics;
 import club.heiqi.uilib.ui.scene.control.SceneDataTable;
 import club.heiqi.uilib.ui.scene.control.SceneTableAppearance;
 import club.heiqi.uilib.ui.scene.control.SceneTooltip;
@@ -56,6 +57,11 @@ final class MaterialTableView {
                 () -> text.text("materials_column_actions"), this::actions));
         table = appearance.create(item -> item.key, () -> columns);
         table.node().bind(NodeBinding.semantics(() -> SceneSemantics.builder().name(text.text("materials_table")).build()));
+        table.node().bind(NodeBinding.value(() -> {
+            SceneControlMetrics metrics = page.theme().get().metrics(SceneControlMetrics.Kind.TABLE);
+            // 为表头、两行材料与横向滚动条保留预算；数据仍由原分页和虚拟列表按需构建。
+            return metrics.rowHeightEstimate * 3 + metrics.scrollbarThickness;
+        }, (node, height) -> node.size(Size.fill(1), Size.fill(1).bounds(height, Integer.MAX_VALUE))));
     }
 
     SceneNode node() { return table.node(); }

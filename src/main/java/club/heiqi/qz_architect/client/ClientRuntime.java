@@ -205,29 +205,32 @@ public final class ClientRuntime {
         return preview == null ? null : PreviewPicking.cell(preview, eye, look);
     }
 
-    @SubscribeEvent(priority = cpw.mods.fml.common.eventhandler.EventPriority.LOWEST, receiveCanceled = false)
+    @SubscribeEvent(priority = cpw.mods.fml.common.eventhandler.EventPriority.LOWEST, receiveCanceled = true)
     public void moveMouse(net.minecraftforge.client.event.MouseEvent event) {
-        // 最低优先级只接纳尚未取消的鼠标事件；同步进入状态域后决定是否消费，避免跨域读 Signal。
+        // 先观察本方释放，再仅接纳未取消的新输入；同步进入状态域决定消费，避免跨域读 Signal。
         uiDomain.execute(() -> handleMouse(event));
     }
 
     private void handleMouse(net.minecraftforge.client.event.MouseEvent event) {
+        // 释放先于取消状态与滚轮早退归还本方按下；上游取消仍阻止一切新输入接纳。
+        if (event.button >= 0 && !event.buttonstate && placementAssist.mouseInput(event.button, false)) {
+            event.setCanceled(true);
+        }
+        if (event.isCanceled()) return;
         if (event.dwheel != 0 && toolController.moveScroll(event.dwheel)) {
             event.setCanceled(true);
             return;
         }
-        if (event.button == 1 && event.buttonstate && toolController.moveSubmit()) event.setCanceled(true);
-    }
-
-    @SubscribeEvent(priority = cpw.mods.fml.common.eventhandler.EventPriority.LOWEST)
-    public void assistMouse(cpw.mods.fml.common.gameevent.InputEvent.MouseInputEvent event) {
-        // FML 桥仅在 Forge MouseEvent 最终未取消且原版 KeyBinding 接纳后触发。
-        uiDomain.execute(placementAssist::mouseInput);
+        if (event.button == 1 && event.buttonstate && toolController.moveSubmit()) {
+            event.setCanceled(true);
+            return;
+        }
+        if (event.button >= 0 && event.buttonstate && placementAssist.mouseInput(event.button, true)) event.setCanceled(true);
     }
 
     @SubscribeEvent(priority = cpw.mods.fml.common.eventhandler.EventPriority.LOWEST)
     public void assistKey(cpw.mods.fml.common.gameevent.InputEvent.KeyInputEvent event) {
-        // 与鼠标共用已被原版 KeyBinding 接纳的 use 意图和单次放置生命周期。
+        // 键盘保留原版 KeyBinding 接纳后的入口，与 Forge 鼠标共用按下归属和单次意图生命周期。
         uiDomain.execute(placementAssist::keyInput);
     }
 

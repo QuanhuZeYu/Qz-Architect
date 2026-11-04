@@ -86,7 +86,7 @@ final class InstancePanel implements AutoCloseable {
                 .bind(NodeBinding.value(() -> PanelStyle.shortViewport(page) ? 6 : 12, SceneNode::padding)));
         footer(panel);
         root = SceneLayouts.overlay()
-            .add(PanelStyle.frame(page, panel));
+            .add(PanelStyle.frame(page, panel, () -> selected.get() == Section.MATERIALS));
         root.add(confirmation(false));
         root.add(confirmation(true));
         root.onEscape(() -> {

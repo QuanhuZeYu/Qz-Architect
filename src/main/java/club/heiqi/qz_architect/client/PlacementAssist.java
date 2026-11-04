@@ -5,6 +5,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.settings.KeyBinding;
 
 import club.heiqi.qz_architect.client.ui.ToolText;
 import club.heiqi.qz_architect.core.construction.ConstructionData;
@@ -19,49 +20,80 @@ final class PlacementAssist {
     private final Executor worker;
     private Intent pending, inFlight;
     private int cooldown;
-    private int acceptedKeyboard = Integer.MIN_VALUE;
+    private KeyBinding inputBinding;
+    private int inputCode = Integer.MIN_VALUE;
+    private long inputGeneration;
+    private boolean inputConsumed;
 
     PlacementAssist(ClientRuntime runtime, Executor worker) {
         this.runtime = runtime;
         this.worker = worker;
     }
 
-    void mouseInput() {
-        int button = org.lwjgl.input.Mouse.getEventButton();
-        if (button >= 0 && org.lwjgl.input.Mouse.getEventButtonState()) acceptInput(button - 100);
+    boolean mouseInput(int button, boolean down) {
+        KeyBinding use = useBinding();
+        int code = button - 100;
+        if (button < 0 || use.getKeyCode() != code) return false;
+        if (!down) {
+            if (!sameInput(use, code)) return false;
+            boolean consumed = inputConsumed;
+            clearInput();
+            return consumed;
+        }
+        // Forge 在原版写 KeyBinding 之前发布；已接纳时由调用方同步取消事件，阻止普通使用重播。
+        return acceptInput(use, code, false);
     }
 
     void keyInput() {
+        KeyBinding use = useBinding();
         int code = org.lwjgl.input.Keyboard.getEventKey();
-        if (!org.lwjgl.input.Keyboard.getEventKeyState()) {
-            if (acceptedKeyboard == code) acceptedKeyboard = Integer.MIN_VALUE;
-            return;
-        }
-        if (code != Minecraft.getMinecraft().gameSettings.keyBindUseItem.getKeyCode()) return;
-        if (org.lwjgl.input.Keyboard.isRepeatEvent()) {
-            // 已接纳的物理按压只启动一次；系统连发仍消费原版计数，直到释放。
-            if (acceptedKeyboard == code) consumeInput(code);
-            return;
-        }
-        acceptedKeyboard = acceptInput(code) ? code : Integer.MIN_VALUE;
-    }
-
-    private boolean acceptInput(int code) {
-        net.minecraft.client.settings.KeyBinding use = Minecraft.getMinecraft().gameSettings.keyBindUseItem;
-        if (use.getKeyCode() != code || !use.getIsKeyPressed() || !press()) return false;
-        consumeInput(code);
-        return true;
-    }
-
-    private void consumeInput(int code) {
-        net.minecraft.client.settings.KeyBinding use = Minecraft.getMinecraft().gameSettings.keyBindUseItem;
         if (use.getKeyCode() != code) return;
-        // 只消费本次已接纳的按下计数，并释放按住态，普通使用不会再执行或持续重播。
-        use.isPressed();
-        net.minecraft.client.settings.KeyBinding.setKeyBindState(code, false);
+        if (!org.lwjgl.input.Keyboard.getEventKeyState()) {
+            if (sameInput(use, code)) clearInput();
+            return;
+        }
+        if (org.lwjgl.input.Keyboard.isRepeatEvent()) {
+            if (sameInput(use, code) && inputConsumed) consumeInput(use, code);
+            return;
+        }
+        if (acceptInput(use, code, true)) consumeInput(use, code);
     }
 
-    private boolean press() {
+    private KeyBinding useBinding() {
+        KeyBinding use = Minecraft.getMinecraft().gameSettings.keyBindUseItem;
+        if (inputBinding != null && (inputBinding != use || inputCode != use.getKeyCode()
+            || inputGeneration != runtime.workspace().generation())) cancel();
+        return use;
+    }
+
+    private boolean sameInput(KeyBinding use, int code) {
+        return inputBinding == use && inputCode == code;
+    }
+
+    private boolean acceptInput(KeyBinding use, int code, boolean requiresFocus) {
+        if (sameInput(use, code)) return inputConsumed;
+        inputBinding = use;
+        inputCode = code;
+        inputGeneration = runtime.workspace().generation();
+        // 键盘仍在 FML 的原版接纳之后；鼠标仅由上游未取消的世界输入事件提供资格。
+        inputConsumed = (!requiresFocus || Minecraft.getMinecraft().inGameHasFocus && use.getIsKeyPressed())
+            && press(use, code, requiresFocus);
+        return inputConsumed;
+    }
+
+    private void consumeInput(KeyBinding use, int code) {
+        if (Minecraft.getMinecraft().gameSettings.keyBindUseItem != use || use.getKeyCode() != code) return;
+        use.isPressed();
+        KeyBinding.setKeyBindState(code, false);
+    }
+
+    private void clearInput() {
+        inputBinding = null;
+        inputCode = Integer.MIN_VALUE;
+        inputConsumed = false;
+    }
+
+    private boolean press(KeyBinding use, int code, boolean requiresFocus) {
         Minecraft mc = Minecraft.getMinecraft();
         ClientInstanceWorkspace workspace = runtime.workspace();
         if (!eligible(mc) || !workspace.assisting().get()) return false;
@@ -74,18 +106,24 @@ final class PlacementAssist {
         if (hit == null) return false;
         if (pending != null || inFlight != null || cooldown > 0) return true;
         pending = new Intent(mc, facts, preview, hit, workspace.generation(), ForgeBlockContent.snapshot(),
-            ClientPlacementCapabilities.revision(), runtime.resourcesRevision().get());
+            ClientPlacementCapabilities.revision(), runtime.resourcesRevision().get(), use, code, requiresFocus);
         // 单次动作仍遵循原版四 tick 使用间隔，不轮询按住状态或自动重试。
         cooldown = 4;
         return true;
     }
 
     void cancel() {
+        clearInput();
+        discardIntent();
+    }
+
+    private void discardIntent() {
         if (pending != null) pending.cancelled = true;
         pending = null;
     }
 
     void tick() {
+        useBinding();
         if (cooldown > 0) cooldown--;
         Intent intent = pending;
         if (intent == null) return;
@@ -98,7 +136,7 @@ final class PlacementAssist {
             worker.execute(() -> read(intent));
         } catch (RejectedExecutionException busy) {
             inFlight = null;
-            cancel();
+            discardIntent();
             feedback("assist_busy");
         }
     }
@@ -109,15 +147,15 @@ final class PlacementAssist {
                 reader, intent.facts, intent.hit.local, intent.content, () -> !intent.cancelled));
             runtime.post(() -> complete(intent, target));
         } catch (java.util.concurrent.CancellationException cancelled) {
-            runtime.post(() -> { if (pending == intent) cancel(); });
+            runtime.post(() -> { if (pending == intent) discardIntent(); });
         } catch (IOException error) {
             runtime.post(() -> {
                 if (pending != intent) return;
-                cancel();
+                discardIntent();
                 feedback(error instanceof ClientTargetReader.CapacityGap ? "assist_budget" : "assist_read_failed");
             });
         } catch (RuntimeException | Error error) {
-            runtime.post(() -> { if (pending == intent) cancel(); });
+            runtime.post(() -> { if (pending == intent) discardIntent(); });
             throw error;
         } finally {
             // 取消后在途槽继续占用，后台归还后才接受下一读取，避免过时意图积压。
@@ -128,8 +166,8 @@ final class PlacementAssist {
     private void complete(Intent intent, ConstructionData.Interpretation target) {
         if (pending != intent) return;
         if (!current(intent)) { cancel(); return; }
-        // 结束读取资格再发普通玩家交互；服务器回执与原版预测不阻塞下一次点击。
-        cancel();
+        // 结束读取资格再发普通玩家交互；按下归属保留到释放，异步完成不会变成第二次按下。
+        discardIntent();
         try {
             ClientPlacementCapabilities.Plan plan = ClientPlacementCapabilities.plan(target, intent.content);
             if (plan == null) { feedback("assist_unsupported"); return; }
@@ -146,7 +184,7 @@ final class PlacementAssist {
     private boolean eligible(Minecraft mc) {
         InstanceFacts facts = runtime.workspace().facts().get();
         return mc.isSingleplayer() && mc.theWorld != null && mc.thePlayer != null && mc.playerController != null
-            && mc.currentScreen == null && mc.inGameHasFocus && !mc.thePlayer.isUsingItem() && facts != null
+            && mc.currentScreen == null && !mc.thePlayer.isUsingItem() && facts != null
             && facts.dimension == mc.thePlayer.dimension && runtime.session() != null
             && runtime.session().ready() && !runtime.toolController().moving(facts.id);
     }
@@ -157,6 +195,8 @@ final class PlacementAssist {
         return latest != null && latest.revision == intent.facts.revision && latest.transform == intent.facts.transform
             && latest.content.equals(intent.facts.content)
             && eligible(mc) && runtime.workspace().assisting().get() && mc.theWorld == intent.world
+            && mc.gameSettings.keyBindUseItem == intent.binding && intent.binding.getKeyCode() == intent.bindingCode
+            && (!intent.requiresFocus || mc.inGameHasFocus)
             && mc.thePlayer == intent.player && runtime.workspace().generation() == intent.generation
             && runtime.instancePreview(intent.facts.id) == intent.preview && intent.preview.generation == intent.previewGeneration
             && intent.lease != null && intent.lease.valid() && intent.preview.lease == intent.lease
@@ -180,11 +220,15 @@ final class PlacementAssist {
         final ForgeBlockContent content;
         final long generation, previewGeneration, capabilityRevision;
         final int resources;
+        final KeyBinding binding;
+        final int bindingCode;
+        final boolean requiresFocus;
         boolean submitted;
         volatile boolean cancelled;
 
         Intent(Minecraft mc, InstanceFacts facts, PreviewSession preview, PreviewPicking.Hit hit, long generation,
-            ForgeBlockContent content, long capabilityRevision, int resources) {
+            ForgeBlockContent content, long capabilityRevision, int resources, KeyBinding binding, int bindingCode,
+            boolean requiresFocus) {
             world = mc.theWorld;
             player = mc.thePlayer;
             this.facts = facts;
@@ -196,6 +240,9 @@ final class PlacementAssist {
             this.content = content;
             this.capabilityRevision = capabilityRevision;
             this.resources = resources;
+            this.binding = binding;
+            this.bindingCode = bindingCode;
+            this.requiresFocus = requiresFocus;
         }
     }
 }

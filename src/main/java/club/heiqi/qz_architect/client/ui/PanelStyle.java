@@ -125,10 +125,18 @@ final class PanelStyle {
 
     /** 正常窗口固定操作栏；极短窗口保留可工作的正文高度，整页滚动保证所有操作可达。 */
     static SceneNode frame(ScenePageContext page, SceneNode content) {
+        return frame(page, content, () -> false);
+    }
+
+    static SceneNode frame(ScenePageContext page, SceneNode content, ReadableSignal<Boolean> naturalHeight) {
         content.bind(
             NodeBinding.value(
-                () -> Math.max(em(page) * 26, panelHeight(page) - 2),
-                (node, height) -> node.size(Size.fill(1), Size.fixed(height))));
+                () -> {
+                    int height = Math.max(em(page) * 26, panelHeight(page) - 2);
+                    // 材料区的工具栏与最小表格预算共同参与自然测量，超出窗口时交给既有整页滚动。
+                    return naturalHeight.get() ? Size.natural().bounds(height, Integer.MAX_VALUE) : Size.fixed(height);
+                },
+                (node, height) -> node.size(Size.fill(1), height)));
         SceneAppearance appearance = new SceneAppearance(page, page.theme());
         // 透明度由表面颜色表达，文字、图标和控件反馈沿用各自的绘制语义。
         SceneNode surface = PanelSurface.create(page, content, appearance.colors, SceneControlMetrics.Kind.PANEL, 0xF8)
