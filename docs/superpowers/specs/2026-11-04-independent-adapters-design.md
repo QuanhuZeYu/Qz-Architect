@@ -6,7 +6,7 @@ Qz-Architect 保留蓝图语义、流式捕获与施工调度、实例与材料�
 
 - `D:/Code/MC/Qz工作站/projects/Qz-Architect`：纯 Java 核心，独立 Maven 产物。
 - `D:/Code/MC/Qz工作站/projects/Qz-Architect-Minecraft`：Minecraft 1.7.10／Forge 宿主、原版内容、客户端与 UILib 工作台，沿用主 Mod 身份 `qz_architect`。
-- `D:/Code/MC/Qz工作站/projects/Qz-Architect-GTNH`：GTNH 2.9.0 内容适配，独立 Mod 身份 `qz_architect_gtnh`；迁入现有 GregTech、MalisisDoors、EtFuturum、Railcraft／Botania 规则。
+- `D:/Code/MC/Qz工作站/projects/Qz-Architect-GTNH`：GTNH 2.9.0 内容适配，独立 Mod 身份 `qz_architect_gtnh`；迁入现有 GregTech、MalisisDoors、EtFuturum 与 Railcraft 规则；Botania 沿用开发运行依赖身份。
 
 自有代码统一 MIT。构建使用 JDK25，生产制品保留 Java8 bytecode；桌面入口保留 Java21。各仓独立 Git 与构建，经明确版本的 Maven 制品消费上游，保留现有 UILib 依赖选择。Minecraft依赖核心；GTNH依赖核心与Minecraft公开宿主接口。核心及宿主均不反向依赖GTNH。
 
