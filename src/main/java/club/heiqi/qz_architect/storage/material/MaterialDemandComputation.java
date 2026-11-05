@@ -40,6 +40,12 @@ final class MaterialDemandComputation implements AutoCloseable {
     private ConstructionData.Target preparing;
     private ConstructionData.Interpreter preparingInterpreter;
     private Resolution selectingFull;
+    private ContentRecord selectingExtra;
+    private Resolution selectingExtraFull;
+    private Unit selectingExtraUnit;
+    private long selectingExtraBytes;
+    private final club.heiqi.qz_architect.storage.construction.EntityTargetPreparation entityPreparation =
+        new club.heiqi.qz_architect.storage.construction.EntityTargetPreparation(false);
     private long selectingX, selectingY, selectingZ;
     private final MaterialDemandRows rows;
     private final BooleanSupplier active;
@@ -192,13 +198,20 @@ final class MaterialDemandComputation implements AutoCloseable {
                 }
                 if (processedExtras < totalExtras) {
                     if (!work.take()) break;
-                    ContentRecord record = processedExtras < body.attachmentCount() ? body.attachment(processedExtras)
-                        : body.entity(processedExtras - body.attachmentCount());
-                    Resolution full = resolver.resolve(new Unit(record, Collections.emptyList()));
-                    Resolution selected = selection == null ? full : selection.extra(body, record, full);
-                    if (selected == null) break;
-                    accept(selected);
-                    processedExtras++;
+                    if (processedExtras >= body.attachmentCount()) {
+                        if (!advanceEntity(work.deadline())) break;
+                    } else {
+                        if (selectingExtra == null) {
+                            selectingExtra = body.attachment(processedExtras);
+                            selectingExtraFull = resolver.resolve(new Unit(selectingExtra, Collections.emptyList()));
+                        }
+                        Resolution selected = selection == null ? selectingExtraFull
+                            : selection.extra(body, selectingExtra, selectingExtraFull);
+                        if (selected == null) break;
+                        clearExtra();
+                        accept(selected);
+                        processedExtras++;
+                    }
                     continue;
                 }
                 if (selection != null && selection.pending()) break;
@@ -244,8 +257,68 @@ final class MaterialDemandComputation implements AutoCloseable {
         pendingIndex = 0;
     }
 
+    /** 总需在SOURCE坐标解释；实例现场目标由选择器按facts.transform另行有界准备，共享同一正文。 */
+    private boolean advanceEntity(long deadline) throws IOException {
+        long ordinal = processedExtras - body.attachmentCount();
+        if (selectingExtra == null) {
+            if (System.nanoTime() >= deadline) return false;
+            RecordRef ref = body.entityReference(ordinal);
+            if (body.recordMemoryBytes(ref) > MAX_GROUP_BYTES) return rejectEntity();
+            if (System.nanoTime() >= deadline) return false;
+            selectingExtra = body.entity(ordinal);
+        }
+        if (selectingExtraUnit == null) {
+            ConstructionData.Interpreter interpreter = resolver.interpreter(selectingExtra);
+            if (interpreter == null) interpreter = resolver.defaultInterpreter();
+            ConstructionData.Prepared prepared = entityPreparation.prepare(body, selectingExtra, MAX_GROUP_BYTES,
+                ConstructionPreparation.TARGET_BYTES, interpreter, SOURCE, deadline);
+            if (prepared.minimum > MAX_GROUP_BYTES) return rejectEntity();
+            if (prepared.targets.isEmpty()) return false;
+            ConstructionData.Target target = prepared.targets.get(0);
+            selectingExtraUnit = new Unit(selectingExtra, Collections.emptyList(), target);
+            selectingExtraBytes = prepared.bytes;
+        }
+        if (selectingExtraFull == null) {
+            long declared = resolver.resolutionBytes(selectingExtraUnit);
+            // 旧能力未细化声明时只租用本单元已实际取得的剩余额度，保持原resolve入口可用。
+            long workspace = declared < 0 ? MAX_GROUP_BYTES - selectingExtraBytes : declared;
+            if (workspace > MAX_GROUP_BYTES - selectingExtraBytes) return rejectEntity();
+            if (System.nanoTime() >= deadline) return false;
+            selectingExtraFull = resolver.resolve(selectingExtraUnit);
+            long bytes = selectingExtraFull.memoryBytes();
+            if (bytes > workspace) {
+                if (declared < 0) return rejectEntity();
+                throw new IllegalStateException("实体材料解算结果超过能力声明");
+            }
+            selectingExtraBytes = Math.addExact(selectingExtraBytes, bytes);
+        }
+        Resolution selected = selection == null ? selectingExtraFull
+            : selection.extra(body, selectingExtraUnit, selectingExtraFull, selectingExtraBytes);
+        if (selected == null) return false;
+        clearExtra();
+        accept(selected);
+        processedExtras++;
+        return true;
+    }
+
+    private boolean rejectEntity() {
+        clearExtra();
+        accept(Resolution.unresolved());
+        processedExtras++;
+        return true;
+    }
+
+    private void clearExtra() {
+        entityPreparation.clear();
+        selectingExtra = null;
+        selectingExtraFull = null;
+        selectingExtraUnit = null;
+        selectingExtraBytes = 0;
+    }
+
     private void closeBody() throws IOException {
         clearPreparation();
+        clearExtra();
         IOException failure = null;
         if (leaves != null) {
             leaves.close();

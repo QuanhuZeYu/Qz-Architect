@@ -29,6 +29,10 @@ public final class MaterialDemandResolver {
         default Resolution extra(ContentReader reader, ContentRecord record, Resolution full) throws IOException {
             return extra(full);
         }
+        /** 已准备的来源目标和当前保留量；旧选择器继续沿原记录回调，新选择器据此共享正文和预算。 */
+        default Resolution extra(ContentReader reader, Unit unit, Resolution full, long retainedBytes) throws IOException {
+            return extra(reader, unit.content, full);
+        }
         default boolean waiting() { return false; }
         default Resolution poll() { return null; }
         default boolean pending() { return false; }
@@ -48,6 +52,11 @@ public final class MaterialDemandResolver {
     public interface Capability {
 
         Resolution resolve(Unit unit) throws IOException;
+
+        /** 材料解算含结果、规范化临时值及复制；-1沿旧能力合同租用单元剩余工作区，结果仍校验实际持有量。 */
+        default long resolutionBytes(Unit unit) throws IOException {
+            return -1;
+        }
 
         /** 可选的当轮语义快照；声明后由有界准备方提供 Unit.target，能力直接消费解释结果。 */
         default Interpreter interpreter() {
@@ -155,6 +164,16 @@ public final class MaterialDemandResolver {
             this.resolved = resolved;
         }
 
+        /** rows和additional可共享同一Row，按值身份计一次；列表包装和引用分别计入。 */
+        public long memoryBytes() {
+            long bytes = 192L + 8L * (rows.size() + additional.size());
+            java.util.Set<MaterialDemand.Row> values = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            values.addAll(rows);
+            values.addAll(additional);
+            for (MaterialDemand.Row row : values) bytes = Math.addExact(bytes, row.memoryBytes());
+            return bytes;
+        }
+
         public Resolution afterPlacement() {
             if (!separated) return rows.isEmpty() ? this : new Resolution(rows, false);
             return new Resolution(additional, resolved && additional.isEmpty(), additional);
@@ -204,11 +223,16 @@ public final class MaterialDemandResolver {
 
         public final long revision;
         private final ContentRegistry<Capability> registry;
+        private final Interpreter defaultInterpreter;
 
         private Snapshot(ContentRegistry<Capability> registry) {
             this.registry = registry;
+            defaultInterpreter = ContentSemantics.snapshot();
             revision = registry.revision();
         }
+
+        /** 旧材料能力的通用解释与材料注册表在受理时共同固定，后台扫描直接消费同一快照。 */
+        public Interpreter defaultInterpreter() { return defaultInterpreter; }
 
         public Leaves leaves(ContentReader reader, ContentRecord root) {
             return new Leaves(reader, root);
@@ -238,6 +262,13 @@ public final class MaterialDemandResolver {
             Capability capability = registry.find(unit.content.ref.partition + "/" + unit.content.contract);
             return capability == null ? Resolution.unresolved()
                 : Objects.requireNonNull(capability.resolveAt(reader, x, y, z, unit));
+        }
+
+        public long resolutionBytes(Unit unit) throws IOException {
+            Capability capability = registry.find(unit.content.ref.partition + "/" + unit.content.contract);
+            long bytes = capability == null ? 192 : capability.resolutionBytes(unit);
+            if (bytes < -1) throw new IllegalStateException("材料解算报价只能为-1或非负值");
+            return bytes;
         }
 
         public Resolution resolve(Unit unit) throws IOException {

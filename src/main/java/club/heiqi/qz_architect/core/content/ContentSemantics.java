@@ -53,6 +53,12 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
 
     public interface InputMapper {
 
+        /** 固定本次用途可达的全部输入子能力；无可变子注册表的映射器可直接复用自身。 */
+        default InputMapper snapshot() { return this; }
+
+        /** 子能力变更时推进版本；固定视图返回取快照时的版本。 */
+        default long revision() { return 0; }
+
         boolean accepts(ContentRecord record);
 
         default String sourceContract(ContentRecord record) {
@@ -85,6 +91,8 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     private static String installingProvider;
     private static List<Contribution<Capability>> pendingCapabilities;
     private static List<Contribution<InputMapper>> pendingInputs;
+    private static long observedRegistrations = -1, publishedRevision;
+    private static List<Long> observedInputRevisions = Collections.emptyList();
     private final ContentRegistry<Capability> registry;
     private final List<InputMapper> inputs;
     private final Set<String> names;
@@ -278,14 +286,30 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
 
     public static synchronized long currentRevision() {
         installProviders();
-        return Math.addExact(LIVE.revision(), INPUTS.revision());
+        List<InputMapper> inputs = new ArrayList<>();
+        for (String name : INPUT_NAMES) inputs.add(INPUTS.find(name));
+        return revision(Math.addExact(LIVE.revision(), INPUTS.revision()), inputs);
+    }
+
+    private static long revision(long registrations, List<InputMapper> inputs) {
+        List<Long> revisions = new ArrayList<>();
+        for (InputMapper input : inputs) revisions.add(input.revision());
+        // 比较版本元组后发布序号，避免替换mapper时子版本归零与注册增量相抵。
+        if (registrations != observedRegistrations || !revisions.equals(observedInputRevisions)) {
+            publishedRevision = Math.incrementExact(publishedRevision);
+            observedRegistrations = registrations;
+            observedInputRevisions = revisions;
+        }
+        return publishedRevision;
     }
 
     public static synchronized ContentSemantics snapshot() {
         installProviders();
+        ContentRegistry<Capability> registry = LIVE.snapshot();
         List<InputMapper> inputs = new ArrayList<>();
-        for (String name : INPUT_NAMES) inputs.add(INPUTS.find(name));
-        return new ContentSemantics(LIVE.snapshot(), inputs, NAMES, currentRevision());
+        for (String name : INPUT_NAMES) inputs.add(java.util.Objects.requireNonNull(INPUTS.find(name).snapshot()));
+        long revision = revision(Math.addExact(registry.revision(), INPUTS.revision()), inputs);
+        return new ContentSemantics(registry, inputs, NAMES, revision);
     }
 
     public long revision() {

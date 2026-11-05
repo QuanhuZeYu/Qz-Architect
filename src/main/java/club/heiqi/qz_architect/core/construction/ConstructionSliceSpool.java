@@ -269,10 +269,35 @@ public final class ConstructionSliceSpool implements AutoCloseable {
         return payload;
     }
 
+    /** 沿既有固定读缓存校验并消费正文，拒绝条目时无需分配整条payload。 */
+    public void skip() throws IOException {
+        if (nextLength() < 0) throw new IOException("分层清单已耗尽");
+        readData(next - 1 + 12, null, pendingLength);
+        next = pendingNext;
+        pendingLength = 0;
+    }
+
+    /** 返回正文前四字节供调用方核对分片位置，其余正文沿固定读缓存消费。 */
+    public int skipWithIntPrefix() throws IOException {
+        if (nextLength() < Integer.BYTES) throw new IOException("分层正文缺少整数前缀");
+        long at = next - 1 + 12;
+        readData(at, header, Integer.BYTES);
+        int prefix = intAt(header, 0);
+        readData(at + Integer.BYTES, null, pendingLength - Integer.BYTES);
+        next = pendingNext;
+        pendingLength = 0;
+        return prefix;
+    }
+
     /** 封口正文不可变；两块固定缓冲消除逐记录头/正文的底层读取。 */
     private void readData(long at, byte[] target) throws IOException {
+        readData(at, target, target.length);
+    }
+
+    /** target为空时只触达并校验底层数据，保持读取、取消与截断错误边界一致。 */
+    private void readData(long at, byte[] target, int requested) throws IOException {
         int copied = 0;
-        while (copied < target.length) {
+        while (copied < requested) {
             check.run();
             long start = at - at % 65536;
             int slot = -1;
@@ -291,9 +316,9 @@ public final class ConstructionSliceSpool implements AutoCloseable {
                 readStarts[slot] = start;
                 readLengths[slot] = length;
             }
-            int offset = (int) (at - start), length = Math.min(target.length - copied, readLengths[slot] - offset);
+            int offset = (int) (at - start), length = Math.min(requested - copied, readLengths[slot] - offset);
             if (length <= 0) throw new IOException("分层读取越界");
-            System.arraycopy(readBuffers[slot], offset, target, copied, length);
+            if (target != null) System.arraycopy(readBuffers[slot], offset, target, copied, length);
             at += length;
             copied += length;
         }

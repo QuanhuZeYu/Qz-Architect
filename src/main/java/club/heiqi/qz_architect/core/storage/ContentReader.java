@@ -47,6 +47,48 @@ public interface ContentReader extends Closeable {
     boolean readEntitiesUntil(double minX, double minY, double minZ, double maxX, double maxY, double maxZ,
         long maxResults, long maxVisitedRows, EntityConsumer receiver) throws IOException;
 
+    /** 元信息扫描只使用固定小缓冲；调用方在正文报价和引用游标推进前统一预留。 */
+    long ENTITY_METADATA_BYTES = 128L * 1024;
+
+    /**
+     * 文件读取器交付可续行的索引引用，精确位置来自现有记录编码，期间不构造正文值树。
+     * 默认实现明确报告能力缺口，避免将旧的正文回调伪装成可事前准入的引用查询。
+     */
+    default EntityCursor entityReferences(double minX, double minY, double minZ,
+        double maxX, double maxY, double maxZ) throws IOException {
+        throw new IOException("内容读取器没有实体元信息游标");
+    }
+
+    interface EntityCursor extends Closeable {
+
+        /** 访问额度包括桶头与索引行；软期限在每个候选元信息扫描前检查。 */
+        boolean advance(long maxVisitedRows, long deadline, EntityReferenceConsumer receiver) throws IOException;
+
+        long retainedBytes();
+
+        /** 本次推进额外所需的元信息工作区；活跃流已计入 retainedBytes 时返回零。 */
+        default long workspaceBytes() { return ENTITY_METADATA_BYTES; }
+
+        @Override
+        default void close() {}
+    }
+
+    final class EntityReference {
+
+        public final club.heiqi.qz_architect.core.content.RecordRef ref;
+        public final double x, y, z;
+
+        public EntityReference(club.heiqi.qz_architect.core.content.RecordRef ref, double x, double y, double z) {
+            this.ref = java.util.Objects.requireNonNull(ref);
+            this.x = x; this.y = y; this.z = z;
+        }
+    }
+
+    interface EntityReferenceConsumer {
+
+        void accept(EntityReference reference) throws IOException;
+    }
+
     interface EntityConsumer {
 
         boolean accept(ContentRecord record) throws IOException;

@@ -167,6 +167,18 @@ public final class BodyReader implements ContentReader {
         return new RecordRef(ContentRecord.ENTITY, spatialRow(entityRows, entityCount, ordinal).id);
     }
 
+    /** 引用准入后核对顺序索引与已解码正文，保留 entity(ordinal) 的来源完整性合同。 */
+    public void validateEntityReference(long ordinal, ContentRecord content) throws IOException {
+        SpatialRow row = spatialRow(entityRows, entityCount, ordinal);
+        if (!ContentRecord.ENTITY.equals(content.ref.partition) || content.ref.id != row.id)
+            throw new IOException("实体索引与记录身份不一致");
+        double[] point = entityPosition(content.value);
+        if ((long) Math.floor(point[0] / entityBucketSize) != row.x
+            || (long) Math.floor(point[1] / entityBucketSize) != row.y
+            || (long) Math.floor(point[2] / entityBucketSize) != row.z)
+            throw new IOException("实体索引与实际位置不一致");
+    }
+
     public ContentRecord entity(long ordinal) throws IOException {
         if (ordinal < 0 || ordinal >= entityCount) throw new IOException("实体序号越界：" + ordinal);
         return spatialRecord(spatialRow(entityRows, entityCount, ordinal), ContentRecord.ENTITY);
@@ -267,10 +279,18 @@ public final class BodyReader implements ContentReader {
     /** 先用固定小缓冲扫描正式值编码，再准入正文；包含保留树、构造临时及压缩/原始缓冲。 */
     @Override
     public long recordMemoryBytes(RecordRef ref) throws IOException {
+        return recordMetadata(ref).bytes;
+    }
+
+    private RecordMetadata recordMetadata(RecordRef ref) throws IOException {
         long id = ref.id;
         if (id < 0 || id >= recordCount) throw new IOException("悬空记录引用");
         RecordMetadata estimated = memoryEstimates.get(id);
-        if (estimated != null) return estimated.bytes;
+        if (estimated != null) {
+            if (estimated.partition != null && !ref.partition.equals(estimated.partition))
+                throw new IOException("引用目标身份不匹配");
+            return estimated;
+        }
         DataInputStream index = input(recordIndex + id * BodyWriter.RECORD_INDEX_SIZE, BodyWriter.RECORD_INDEX_SIZE);
         long offset = index.readLong();
         int length = index.readInt();
@@ -285,6 +305,8 @@ public final class BodyReader implements ContentReader {
             ValueCodec.TextScan partition = ValueCodec.scanText(data, 256);
             if (data.readLong() != id) throw new IOException("记录索引身份不符");
             ValueCodec.TextScan contract = ValueCodec.scanText(data, 256);
+            if (partition.text != null && !ref.partition.equals(partition.text))
+                throw new IOException("引用目标身份不匹配");
             ValueCodec.MemorySize value = ValueCodec.scanMemory(data);
             if (data.read() != -1 || raw.remaining != 0
                 || packed.remaining != 0
@@ -293,8 +315,9 @@ public final class BodyReader implements ContentReader {
             long texts = Math.addExact(partition.bytes, contract.bytes);
             long bytes = Math.addExact(1024L + 2L * texts, Math.addExact(value.retainedBytes, value.temporaryBytes));
             bytes = Math.addExact(bytes, Math.addExact((long) header.rawLength + header.storedLength, 3L * texts));
-            metadata(id, new RecordMetadata(bytes, partition.text, contract.text));
-            return bytes;
+            RecordMetadata result = new RecordMetadata(bytes, partition.text, contract.text);
+            metadata(id, result);
+            return result;
         } finally {
             if (inflater != null) inflater.end();
         }
@@ -706,47 +729,250 @@ public final class BodyReader implements ContentReader {
         long maxResults, long maxVisitedRows, EntityConsumer receiver) throws IOException {
         if (maxResults < 0 || maxVisitedRows < 0) throw new IllegalArgumentException("实体查询上限不能为负");
         if (maxResults == 0 || maxVisitedRows == 0) return false;
-        if (!Double.isFinite(minX) || !Double.isFinite(minY)
-            || !Double.isFinite(minZ)
-            || !Double.isFinite(maxX)
-            || !Double.isFinite(maxY)
-            || !Double.isFinite(maxZ)
-            || minX < 0
-            || minY < 0
-            || minZ < 0
-            || maxX > sx
-            || maxY > sy
-            || maxZ > sz
-            || minX >= maxX
-            || minY >= maxY
-            || minZ >= maxZ) throw new IllegalArgumentException("实体查询半开范围越界或为空");
-        if (entityCount == 0) return true;
-        long bx0 = (long) Math.floor(minX / entityBucketSize), by0 = (long) Math.floor(minY / entityBucketSize),
+        EntityRegionCursor cursor = (EntityRegionCursor) entityReferences(minX, minY, minZ, maxX, maxY, maxZ);
+        long[] accepted = { 0 };
+        boolean[] continuing = { true };
+        while (cursor.visited < maxVisitedRows) {
+            boolean complete = cursor.advance(1, Long.MAX_VALUE, reference -> {
+                accepted[0]++;
+                continuing[0] = receiver.accept(record(reference.ref)) && accepted[0] < maxResults;
+            });
+            if (!continuing[0]) return false;
+            if (complete) return true;
+        }
+        return false;
+    }
+
+    @Override
+    public EntityCursor entityReferences(double minX, double minY, double minZ,
+        double maxX, double maxY, double maxZ) {
+        if (!Double.isFinite(minX) || !Double.isFinite(minY) || !Double.isFinite(minZ)
+            || !Double.isFinite(maxX) || !Double.isFinite(maxY) || !Double.isFinite(maxZ)
+            || minX < 0 || minY < 0 || minZ < 0 || maxX > sx || maxY > sy || maxZ > sz
+            || minX >= maxX || minY >= maxY || minZ >= maxZ)
+            throw new IllegalArgumentException("实体查询半开范围越界或为空");
+        return new EntityRegionCursor(minX, minY, minZ, maxX, maxY, maxZ);
+    }
+
+    /** 桶链、当前候选和精确位置扫描独立推进；正文由持有额度的消费者按引用读取。 */
+    private final class EntityRegionCursor implements EntityCursor {
+
+        private final double minX, minY, minZ, maxX, maxY, maxZ;
+        private final long bx0, by0, bz0, bx1, by1, bz1;
+        private long x, y, z, link, visited;
+        private boolean loaded, complete;
+        private SpatialRow pending;
+        private EntityPositionScan positionScan;
+
+        private EntityRegionCursor(double minX, double minY, double minZ,
+            double maxX, double maxY, double maxZ) {
+            this.minX = minX; this.minY = minY; this.minZ = minZ;
+            this.maxX = maxX; this.maxY = maxY; this.maxZ = maxZ;
+            bx0 = (long) Math.floor(minX / entityBucketSize);
+            by0 = (long) Math.floor(minY / entityBucketSize);
             bz0 = (long) Math.floor(minZ / entityBucketSize);
-        long bx1 = (long) Math.floor(Math.nextDown(maxX) / entityBucketSize),
-            by1 = (long) Math.floor(Math.nextDown(maxY) / entityBucketSize),
+            bx1 = (long) Math.floor(Math.nextDown(maxX) / entityBucketSize);
+            by1 = (long) Math.floor(Math.nextDown(maxY) / entityBucketSize);
             bz1 = (long) Math.floor(Math.nextDown(maxZ) / entityBucketSize);
-        long visited = 0, accepted = 0;
-        for (long x = bx0; x <= bx1; x++) for (long y = by0; y <= by1; y++) for (long z = bz0; z <= bz1; z++) {
-            long link = input(entityHeads + SpillSpatialIndex.bucket(x, y, z) * 8L, 8).readLong();
-            while (link != 0) {
-                if (visited >= maxVisitedRows) return false;
-                visited++;
-                SpatialRow row = spatialRow(entityRows, entityCount, link - 1);
-                if (SpillSpatialIndex.bucket(row.x, row.y, row.z) != SpillSpatialIndex.bucket(x, y, z))
-                    throw new IOException("实体索引桶归属错误");
-                if (row.x == x && row.y == y && row.z == z) {
-                    ContentRecord content = spatialRecord(row, ContentRecord.ENTITY);
-                    double[] p = entityPosition(content.value);
-                    if (p[0] >= minX && p[0] < maxX && p[1] >= minY && p[1] < maxY && p[2] >= minZ && p[2] < maxZ) {
-                        accepted++;
-                        if (!receiver.accept(content) || accepted >= maxResults) return false;
-                    }
+            x = bx0; y = by0; z = bz0;
+            complete = entityCount == 0;
+        }
+
+        @Override
+        public long retainedBytes() { return 384L + (positionScan == null ? 0 : ContentReader.ENTITY_METADATA_BYTES); }
+
+        @Override
+        public long workspaceBytes() { return positionScan == null ? ContentReader.ENTITY_METADATA_BYTES : 0; }
+
+        @Override
+        public boolean advance(long maximum, long deadline, EntityReferenceConsumer receiver) throws IOException {
+            if (maximum < 0) throw new IllegalArgumentException("实体索引访问上限不能为负");
+            java.util.Objects.requireNonNull(receiver);
+            long remaining = maximum;
+            while (!complete && System.nanoTime() < deadline) {
+                if (pending != null) {
+                    RecordRef ref = new RecordRef(ContentRecord.ENTITY, pending.id);
+                    if (positionScan == null) positionScan = new EntityPositionScan(ref);
+                    if (!positionScan.advance(deadline)) return false;
+                    double[] point = positionScan.position;
+                    positionScan.close();
+                    positionScan = null;
+                    if ((long) Math.floor(point[0] / entityBucketSize) != pending.x
+                        || (long) Math.floor(point[1] / entityBucketSize) != pending.y
+                        || (long) Math.floor(point[2] / entityBucketSize) != pending.z)
+                        throw new IOException("实体索引与实际位置不一致");
+                    pending = null;
+                    if (point[0] >= minX && point[0] < maxX && point[1] >= minY && point[1] < maxY
+                        && point[2] >= minZ && point[2] < maxZ)
+                        receiver.accept(new EntityReference(ref, point[0], point[1], point[2]));
+                    if (remaining == 0) return false;
+                } else if (!loaded) {
+                    if (remaining == 0) return false;
+                    remaining--; visited++;
+                    link = input(entityHeads + SpillSpatialIndex.bucket(x, y, z) * 8L, 8).readLong();
+                    if (link < 0 || link > entityCount) throw new IOException("实体索引桶引用越界");
+                    loaded = true;
+                } else if (link == 0) {
+                    loaded = false;
+                    if (z < bz1) z++;
+                    else if (y < by1) { y++; z = bz0; }
+                    else if (x < bx1) { x++; y = by0; z = bz0; }
+                    else complete = true;
+                } else {
+                    if (remaining == 0) return false;
+                    remaining--; visited++;
+                    SpatialRow row = spatialRow(entityRows, entityCount, link - 1);
+                    if (SpillSpatialIndex.bucket(row.x, row.y, row.z) != SpillSpatialIndex.bucket(x, y, z))
+                        throw new IOException("实体索引桶归属错误");
+                    link = row.next;
+                    if (row.x == x && row.y == y && row.z == z) pending = row;
                 }
-                link = row.next;
+            }
+            return complete;
+        }
+
+        @Override
+        public void close() {
+            if (positionScan != null) positionScan.close();
+            positionScan = null;
+            pending = null;
+            complete = true;
+        }
+    }
+    /**
+     * 位置精筛独立保留压缩流和遍历位置；每次跳过至多8KiB，期间只保存深度栈和三个坐标。
+     * 候选命中后，正式正文的完整编码校验、内存报价和解码继续走原有 recordMemoryBytes/record。
+     */
+    private final class EntityPositionScan implements AutoCloseable {
+
+        private final FrameBytes packed;
+        private final Inflater inflater;
+        private final DataInputStream data;
+        private final RecordRef ref;
+        private final double[] position = new double[3];
+        private final int[] remaining = new int[65];
+        private final boolean[] properties = new boolean[65];
+        private int stage, rootRemaining, axis, found, skip, depth = -1, treeMode;
+
+        private EntityPositionScan(RecordRef ref) throws IOException {
+            this.ref = ref;
+            if (ref.id < 0 || ref.id >= recordCount) throw new IOException("悬空实体记录引用");
+            DataInputStream index = input(recordIndex + ref.id * BodyWriter.RECORD_INDEX_SIZE, BodyWriter.RECORD_INDEX_SIZE);
+            long offset = index.readLong();
+            BodyFrameHeader header = frameHeader(offset, index.readInt());
+            packed = new FrameBytes(offset + BodyFrameHeader.BYTES, header.storedLength);
+            inflater = header.encoding == 0 ? null : new Inflater();
+            java.io.InputStream decoded = inflater == null ? packed
+                : new java.util.zip.InflaterInputStream(packed, inflater, 8192);
+            data = new DataInputStream(new java.io.BufferedInputStream(new RawBytes(decoded, header.rawLength), 8192));
+        }
+
+        private int length() throws IOException {
+            int value = data.readInt();
+            if (value < 0 || value > ValueCodec.MAX_BYTES) throw new IOException("非法值长度：" + value);
+            return value;
+        }
+
+        private boolean advance(long deadline) throws IOException {
+            try {
+                while (System.nanoTime() < deadline) {
+                    checkActive();
+                    if (skip != 0) {
+                        int count = data.skipBytes(Math.min(8192, skip));
+                        if (count == 0) { data.readByte(); count = 1; }
+                        skip -= count;
+                    } else if (stage == 0) {
+                        if (!ValueCodec.textEquals(data, ref.partition) || data.readLong() != ref.id)
+                            throw new IOException("实体引用目标身份不匹配");
+                        skip = length();
+                        stage = 1;
+                    } else if (stage == 1) {
+                        if (data.readUnsignedByte() != club.heiqi.qz_architect.core.content.SemanticValue.Type.PROPERTIES.ordinal())
+                            throw new IOException("实体记录需要属性结构");
+                        rootRemaining = length();
+                        stage = 2;
+                    } else if (stage == 2) {
+                        if (rootRemaining == 0) throw new IOException("实体位置属性缺失");
+                        int bytes = length();
+                        axis = -1;
+                        if (bytes == 1) {
+                            int key = data.readUnsignedByte();
+                            axis = key == 'x' ? 0 : key == 'y' ? 1 : key == 'z' ? 2 : -1;
+                        } else skip = bytes;
+                        stage = 3;
+                    } else if (stage == 3) {
+                        if (axis >= 0) {
+                            if ((found & 1 << axis) != 0
+                                || data.readUnsignedByte() != club.heiqi.qz_architect.core.content.SemanticValue.Type.DOUBLE.ordinal())
+                                throw new IOException("实体位置属性重复或类型错误");
+                            position[axis] = Double.longBitsToDouble(data.readLong());
+                            found |= 1 << axis;
+                            rootRemaining--;
+                            stage = 2;
+                            if (found == 7) {
+                                validatePosition(position);
+                                return true;
+                            }
+                        } else { treeMode = 0; stage = 4; }
+                    } else if (advanceTree()) { rootRemaining--; stage = 2; }
+                }
+                return false;
+            } catch (IOException | RuntimeException | Error failure) {
+                close();
+                throw failure;
             }
         }
-        return true;
+
+        // mode: 0读取值标签，1跳过属性名，2调度下一子值；跳过正文时保存此位置而不重读记录。
+        private boolean advanceTree() throws IOException {
+            if (treeMode == 1) {
+                skip = length();
+                treeMode = 0;
+            } else if (treeMode == 2) {
+                if (depth < 0) return true;
+                if (remaining[depth] == 0) depth--;
+                else { remaining[depth]--; treeMode = properties[depth] ? 1 : 0; }
+            } else {
+                int tag = data.readUnsignedByte();
+                club.heiqi.qz_architect.core.content.SemanticValue.Type[] types = POSITION_TYPES;
+                if (tag >= types.length) throw new IOException("未知值标签：" + tag);
+                treeMode = 2;
+                switch (types[tag]) {
+                    case NULL: break;
+                    case BOOLEAN:
+                    case BYTE: skip = 1; break;
+                    case SHORT: skip = 2; break;
+                    case INT:
+                    case FLOAT: skip = 4; break;
+                    case LONG:
+                    case DOUBLE: skip = 8; break;
+                    case TEXT:
+                    case BYTES: skip = length(); break;
+                    case LIST:
+                    case PROPERTIES:
+                        if (depth == remaining.length - 1) throw new IOException("语义嵌套过深");
+                        depth++;
+                        remaining[depth] = length();
+                        properties[depth] = types[tag] == club.heiqi.qz_architect.core.content.SemanticValue.Type.PROPERTIES;
+                        break;
+                    default: throw new IOException("未知值类型");
+                }
+            }
+            return false;
+        }
+
+        @Override
+        public void close() { if (inflater != null) inflater.end(); }
+    }
+
+    private static final club.heiqi.qz_architect.core.content.SemanticValue.Type[] POSITION_TYPES =
+        club.heiqi.qz_architect.core.content.SemanticValue.Type.values();
+
+    private void validatePosition(double[] position) throws IOException {
+        if (!Double.isFinite(position[0]) || !Double.isFinite(position[1]) || !Double.isFinite(position[2])
+            || position[0] < 0 || position[1] < 0 || position[2] < 0
+            || position[0] >= sx || position[1] >= sy || position[2] >= sz)
+            throw new IOException("实体记录位置越界");
     }
 
     /** 按存储行顺序枚举附加项和实体，每条记录交付一次。 */

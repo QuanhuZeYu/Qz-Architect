@@ -48,6 +48,7 @@ public final class ConstructionBackend implements BuildJob.Backend {
     private Path completionPath;
     private CompletionPages completions, contentCompletions, entityCompletions;
     private long entityCursor;
+    private final EntityTargetPreparation entityPreparation = new EntityTargetPreparation();
     private final ConstructionPreparation attachmentPreparation = new ConstructionPreparation(false);
     private ConstructionData.Target attachmentTarget;
     private BodyReader body;
@@ -359,47 +360,73 @@ public final class ConstructionBackend implements BuildJob.Backend {
             exhausted = true;
             return new BuildJob.Segment(Collections.emptyList(), 0, 0, true, rows, skipped, references);
         }
-        ContentRecord record = body.entity(entityCursor);
-        long required = Math.addExact(Math.multiplyExact(body.recordMemoryBytes(record.ref), 3L),
-            Math.addExact(cellBytes, completionPath == null ? 0 : CompletionPages.CACHE_BYTES + 256L));
-        if (required > available) return new BuildJob.Segment(Collections.emptyList(), 0, required, false, rows, skipped, references);
-        ConstructionData.Target target = EntityTargetPreparation.prepare(body, record, interpreter, facts.transform);
-        required = Math.max(required, Math.addExact(target.semanticBytes, cellBytes + 512L));
+        long workspace = Math.addExact(Math.multiplyExact(cellBytes, 3L),
+            completionPath == null ? 512L : Math.addExact(Math.multiplyExact(CompletionPages.CACHE_BYTES, 2L), 512L));
+        if (available < 512 || System.nanoTime() >= deadline)
+            return new BuildJob.Segment(Collections.emptyList(), entityPreparation.retainedBytes(),
+                Math.addExact(workspace, Math.max(512, entityPreparation.retainedBytes())), false, rows, skipped, references);
+        // 顺序索引只交引用；正文、解释和重复查询由同一准备器事前准入并跨片持有。
+        RecordRef ref = body.entityReference(entityCursor);
+        ConstructionData.Prepared prepared = entityPreparation.prepare(body, ref, Math.max(0, available - workspace),
+            ConstructionPreparation.TARGET_BYTES, interpreter, facts.transform, deadline);
+        long minimum = Math.addExact(workspace, prepared.minimum);
+        if (prepared.targets.isEmpty())
+            return new BuildJob.Segment(Collections.emptyList(), prepared.bytes, minimum, false, rows, skipped, references);
+        ConstructionData.Target target = prepared.targets.get(0);
+        body.validateEntityReference(entityCursor, target.content);
+        // 内嵌库存只复制小型包装，但其现场规范化工作区也在包装创建前取得额度。
+        long inventoryBound = entityInventoryBytes(target);
+        minimum = Math.addExact(Math.addExact(workspace, prepared.bytes), inventoryBound);
+        if (minimum > available || System.nanoTime() >= deadline)
+            return new BuildJob.Segment(Collections.emptyList(), prepared.bytes, minimum, false, rows, skipped, references);
         ContentRecord inventory = InventoryConstruction.inline(target);
         long contentBytes = inventory == null ? 0 : InventoryConstruction.workBytes(inventory);
-        required = Math.addExact(required, contentBytes);
-        if (required > available) return new BuildJob.Segment(Collections.emptyList(), 0, required, false, rows, skipped, references);
+        if (contentBytes > inventoryBound) throw new IllegalStateException("实体库存工作区超过事前报价");
+        long required = Math.addExact(Math.addExact(workspace, prepared.bytes), contentBytes);
         if (completionPath != null && entityCompletions == null)
             entityCompletions = CompletionPages.entities(CompletionPages.entitiesFile(completionPath), facts, body.recordCount(), true,
                 () -> { completionBlocked = false; wake.run(); });
         completionBlocked = entityCompletions != null;
         BuildJob.Completion completion = entityCompletions == null ? null : entityCompletions.pinEntity(target.ref, CompletionPages.EntityPhase.INSTALLATION);
         if (entityCompletions != null && completion == null)
-            return new BuildJob.Segment(Collections.emptyList(), 0, required, false, rows, skipped, references);
+            return new BuildJob.Segment(Collections.emptyList(), prepared.bytes, minimum, false, rows, skipped, references);
         BuildJob.Completion contents = entityCompletions == null || inventory == null ? null
             : entityCompletions.pinEntity(target.ref, CompletionPages.EntityPhase.CONTENTS);
         if (entityCompletions != null && inventory != null && contents == null) {
             if (completion != null) completion.close();
-            return new BuildJob.Segment(Collections.emptyList(), 0, required, false, rows, skipped, references);
+            return new BuildJob.Segment(Collections.emptyList(), prepared.bytes, minimum, false, rows, skipped, references);
         }
         completionBlocked = false;
         ConstructionData.Capability capability = registry.find(target.interpretation.identity);
         List<BuildJob.Work> work = new ArrayList<>();
-        work.add(new BuildJob.Work(ordinal++, target, record,
+        work.add(new BuildJob.Work(ordinal++, target, target.content,
             capability instanceof ConstructionCapability ? (ConstructionCapability) capability : null, required - contentBytes, completion));
         if (inventory != null) {
             work.add(new BuildJob.Work(ordinal++, InventoryConstruction.target(target, inventory), inventory, inventoryCapability(), contentBytes, contents));
             rows = Math.incrementExact(rows);
         }
+        // 批次接收目标后才转移所有权；等待额度或完成页期间保留同一目标，不重读正文。
+        entityPreparation.clear();
         entityCursor++;
         unchanged();
         return new BuildJob.Segment(work, required, required, false, rows, skipped, references);
+    }
+
+    private static long entityInventoryBytes(ConstructionData.Target target) {
+        SemanticValue state = target.interpretation.state;
+        SemanticValue inventory = InventoryConstruction.inventory(state), record = SemanticFields.get(state, "record_item");
+        if (inventory == null && record == null) return 0;
+        long value = 2048L + 2L * target.interpretation.identity.length();
+        if (inventory != null) value = Math.addExact(value, inventory.memoryBytes());
+        if (record != null) value = Math.addExact(value, record.memoryBytes());
+        return Math.addExact(4096L, Math.multiplyExact(value, 12L));
     }
 
     @Override
     public void close() throws IOException {
         preparation.clear();
         attachmentPreparation.clear();
+        entityPreparation.clear();
         candidates = Collections.emptyList();
         cursor = 0;
         try {

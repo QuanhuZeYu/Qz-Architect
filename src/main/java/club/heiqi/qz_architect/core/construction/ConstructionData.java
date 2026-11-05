@@ -43,6 +43,11 @@ public final class ConstructionData {
         }
 
         public byte[] data() { return data == null ? null : data.clone(); }
+
+        /** 持有成本在值拥有者内部计量，报价不复制私有物品资料。 */
+        public long memoryBytes() {
+            return 64L + identity.length() * 2L + (data == null ? 0 : 32L + data.length);
+        }
     }
 
     public static final class Result {
@@ -233,8 +238,8 @@ public final class ConstructionData {
             bytes = Math.addExact(bytes, relations.memoryBytes());
             for (club.heiqi.qz_architect.core.content.ContentComponent component : components) bytes = Math
                 .addExact(bytes, 64L + component.ref.partition.length() * 2L + component.role.length() * 2L);
-            for (Material material : materials) bytes = Math.addExact(bytes, 64L + material.identity.length() * 2L);
-            for (Material material : returned) bytes = Math.addExact(bytes, 64L + material.identity.length() * 2L);
+            for (Material material : materials) bytes = Math.addExact(bytes, material.memoryBytes());
+            for (Material material : returned) bytes = Math.addExact(bytes, material.memoryBytes());
             return bytes;
         }
     }
