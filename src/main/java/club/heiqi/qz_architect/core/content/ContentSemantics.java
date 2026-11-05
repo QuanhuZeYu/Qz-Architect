@@ -44,6 +44,11 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
         default long maximumInterpretationBytes() {
             return 65536;
         }
+
+        /** 提供者可按当前记录细化完整解释工作区；未声明的跨能力调用仍保留固定快照的全局上界。 */
+        default long interpretationWorkspaceBytes(ContentSemantics context, ContentRecord record) {
+            return context.maximumInterpretationBytes();
+        }
     }
 
     public interface InputMapper {
@@ -62,6 +67,11 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
 
         default long projectedBytes(ContentRecord record) throws IOException {
             return record.value.memoryBytes();
+        }
+
+        /** 映射方拥有投影及其正式解释链；未知输出或外部能力沿原全局上界，不由输入同名能力猜测。 */
+        default long interpretationWorkspaceBytes(ContentSemantics context, ContentRecord record) {
+            return context.maximumInterpretationBytes();
         }
     }
 
@@ -296,12 +306,55 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
 
     @Override
     public long interpretationBytes(ContentRecord record) throws IOException {
-        long source = record.value.memoryBytes();
-        for (InputMapper input : inputs) if (input.acceptsBudget(record)) {
-            source = Math.max(source, input.projectedBytes(record));
-            break;
+        InputMapper actual = inputMapper(record);
+        try {
+            long workspace = maximumInterpretationBytes();
+            // 组成解释会遍历多个能力；普通记录只由实际映射方或正式能力细化自己的调用链。
+            if (!ContentRecord.COMPOSITE.equals(record.ref.partition)) {
+                Capability capability = registry.find(record.contract);
+                if (actual != null) workspace = actual.interpretationWorkspaceBytes(this, record);
+                else if (capability != null) workspace = capability.interpretationWorkspaceBytes(this, record);
+            }
+            if (workspace < 0) throw new IllegalStateException("内容解释工作区声明不能为负：" + record.ref
+                + " contract=" + record.contract + " mapper=" + (actual == null ? "null" : actual.getClass().getName()));
+            return Math.addExact(workspace, projectedDataBytes(record, actual));
+        } catch (ArithmeticException overflow) {
+            throw new IllegalStateException("内容解释额度溢出：" + record.ref + " contract=" + record.contract, overflow);
         }
-        return Math.addExact(maximumInterpretationBytes(), Math.multiplyExact(8L, source));
+    }
+
+    /** 仅返回投影资料的8倍线性包络，不含固定工作区；供另行声明工作区的业务直接复用。 */
+    public long projectedDataBytes(ContentRecord record) throws IOException {
+        return projectedDataBytes(record, inputMapper(record));
+    }
+
+    private InputMapper inputMapper(ContentRecord record) {
+        for (InputMapper input : inputs) if (input.accepts(record)) return input;
+        return null;
+    }
+
+    private long projectedDataBytes(ContentRecord record, InputMapper actual) throws IOException {
+        try {
+            long source = record.value.memoryBytes();
+            InputMapper budget = null;
+            for (InputMapper input : inputs) if (input.acceptsBudget(record)) {
+                budget = input;
+                break;
+            }
+            if (budget != null) source = Math.max(source, projectedSourceBytes(record, budget));
+            // 预算广匹配可以先于实际映射方；两者各声明自己的投影包络，同一实例不重复扫描。
+            if (actual != null && actual != budget) source = Math.max(source, projectedSourceBytes(record, actual));
+            return Math.multiplyExact(8L, source);
+        } catch (ArithmeticException overflow) {
+            throw new IllegalStateException("内容投影资料额度溢出：" + record.ref + " contract=" + record.contract, overflow);
+        }
+    }
+
+    private static long projectedSourceBytes(ContentRecord record, InputMapper input) throws IOException {
+        long bytes = input.projectedBytes(record);
+        if (bytes < 0) throw new IllegalStateException("输入投影资料声明不能为负：" + record.ref
+            + " contract=" + record.contract + " mapper=" + input.getClass().getName());
+        return bytes;
     }
 
     @Override
