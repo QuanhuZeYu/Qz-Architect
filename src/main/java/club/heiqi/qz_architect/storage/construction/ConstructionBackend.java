@@ -217,7 +217,8 @@ public final class ConstructionBackend implements BuildJob.Backend {
             if (needed > available) break;
             worldBytes = nextWorldBytes;
             ConstructionData.Target contentOwner = atCandidate(target, candidate);
-            ContentRecord inventory = facts.construction.initialContents.inventory ? InventoryConstruction.inline(contentOwner) : null;
+            // 普通库存已由目标用途剔除；所属内容保留的滤芯等配置实物仍须沿共同阶段付料安装。
+            ContentRecord inventory = InventoryConstruction.inline(contentOwner);
             long contentBytes = inventory == null ? 0 : Math.addExact(InventoryConstruction.workBytes(inventory),
                 contentCompletions == null ? 0 : CompletionPages.workBytes(contentOwner));
             minimum = Math.addExact(minimum, contentBytes);
@@ -378,11 +379,11 @@ public final class ConstructionBackend implements BuildJob.Backend {
         ConstructionData.Target target = prepared.targets.get(0);
         body.validateEntityReference(entityCursor, target.content);
         // 内嵌库存只复制小型包装，但其现场规范化工作区也在包装创建前取得额度。
-        long inventoryBound = facts.construction.initialContents.inventory ? entityInventoryBytes(target) : 0;
+        long inventoryBound = entityInventoryBytes(target);
         minimum = Math.addExact(Math.addExact(workspace, prepared.bytes), inventoryBound);
         if (minimum > available || System.nanoTime() >= deadline)
             return new BuildJob.Segment(Collections.emptyList(), prepared.bytes, minimum, false, rows, skipped, references);
-        ContentRecord inventory = facts.construction.initialContents.inventory ? InventoryConstruction.inline(target) : null;
+        ContentRecord inventory = InventoryConstruction.inline(target);
         long contentBytes = inventory == null ? 0 : InventoryConstruction.workBytes(inventory);
         if (contentBytes > inventoryBound) throw new IllegalStateException("实体库存工作区超过事前报价");
         long required = Math.addExact(Math.addExact(workspace, prepared.bytes), contentBytes);
