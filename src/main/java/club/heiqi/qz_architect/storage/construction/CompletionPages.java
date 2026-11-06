@@ -99,7 +99,7 @@ public final class CompletionPages implements AutoCloseable {
     private final Map<Long, Page> pages = new LinkedHashMap<>(32, .75f, true);
 
     /**
-     * 排序、显示和 tracking 都不进入键；同一实际目标在切模式后继续使用同一执行文件。
+     * 初装选项改变实际目标内容，进入键；排序、显示和 tracking 不改变同一目标身份。
      * 旧位图曾合并现场已满足与自身执行，保留历史位；新版只由执行回执追加，避免隐式重做。
      */
     public static Path file(Path root, InstanceFacts facts) {
@@ -112,6 +112,9 @@ public final class CompletionPages implements AutoCloseable {
             for (int axis : facts.transform.basis()) target.putInt(axis);
             target.putInt(facts.dimension);
             hash.update(target.array());
+            hash.update((byte) (facts.construction.initialContents.inventory ? 1 : 0));
+            hash.update((byte) (facts.construction.initialContents.fluids ? 1 : 0));
+            hash.update((byte) (facts.construction.initialContents.energy ? 1 : 0));
             StringBuilder name = new StringBuilder();
             for (byte value : hash.digest()) name.append(String.format("%02x", value & 255));
             return root.resolve(facts.id.toString()).resolve(name + ".dat");

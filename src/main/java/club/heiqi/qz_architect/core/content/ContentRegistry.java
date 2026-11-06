@@ -1,7 +1,9 @@
 package club.heiqi.qz_architect.core.content;
 
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.function.UnaryOperator;
 
 /** 每个职责下的精确身份对应一个能力入口，替换时声明原提供者。 */
 public final class ContentRegistry<T> {
@@ -39,6 +41,23 @@ public final class ContentRegistry<T> {
         ContentRegistry<T> copy = new ContentRegistry<>(responsibility);
         copy.registrations.putAll(registrations);
         copy.revision = revision;
+        return copy;
+    }
+
+    /** 用途绑定沿同一注册版本复制；同一能力的多个身份只绑定一次。 */
+    public ContentRegistry<T> snapshot(UnaryOperator<T> bind) {
+        java.util.Objects.requireNonNull(bind);
+        ContentRegistry<T> copy = snapshot();
+        Map<T, T> bound = new IdentityHashMap<>();
+        for (Map.Entry<String, Registration<T>> entry : copy.registrations.entrySet()) {
+            Registration<T> registration = entry.getValue();
+            T capability = bound.get(registration.capability);
+            if (capability == null) {
+                capability = java.util.Objects.requireNonNull(bind.apply(registration.capability));
+                bound.put(registration.capability, capability);
+            }
+            entry.setValue(new Registration<>(registration.provider, capability));
+        }
         return copy;
     }
 

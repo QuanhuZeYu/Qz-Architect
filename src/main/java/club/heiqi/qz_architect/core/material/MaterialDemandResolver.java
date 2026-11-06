@@ -6,6 +6,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
+import club.heiqi.qz_architect.core.construction.ConstructionConfig.InitialContents;
 import club.heiqi.qz_architect.core.construction.ConstructionData.Interpreter;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.ContentRegistry;
@@ -50,6 +51,9 @@ public final class MaterialDemandResolver {
     }
 
     public interface Capability {
+
+        /** 用途在受理时固定，后续解算直接消费已绑定能力。 */
+        default Capability forConstruction(InitialContents contents) { return this; }
 
         Resolution resolve(Unit unit) throws IOException;
 
@@ -118,9 +122,8 @@ public final class MaterialDemandResolver {
 
         private final ContentSemantics.Cursor cursor;
 
-        private Leaves(ContentReader reader, ContentRecord root) {
-            cursor = ContentSemantics.snapshot()
-                .components(reader, root);
+        private Leaves(ContentReader reader, ContentRecord root, ContentSemantics semantics) {
+            cursor = semantics.components(reader, root);
         }
 
         public boolean advance(long deadline, int maximum, long availableBytes, LeafConsumer consumer)
@@ -216,26 +219,42 @@ public final class MaterialDemandResolver {
     }
 
     public Snapshot snapshot() {
-        return new Snapshot(registry.snapshot());
+        return new Snapshot(registry.snapshot(), ContentSemantics.snapshot(), null);
     }
 
     public static final class Snapshot {
 
         public final long revision;
         private final ContentRegistry<Capability> registry;
-        private final Interpreter defaultInterpreter;
+        private final ContentSemantics defaultInterpreter;
+        private final InitialContents contents;
+        private final String cacheBasis;
 
-        private Snapshot(ContentRegistry<Capability> registry) {
+        private Snapshot(ContentRegistry<Capability> registry, ContentSemantics defaultInterpreter,
+            InitialContents contents) {
             this.registry = registry;
-            defaultInterpreter = ContentSemantics.snapshot();
+            this.defaultInterpreter = Objects.requireNonNull(defaultInterpreter);
+            this.contents = contents;
             revision = registry.revision();
+            cacheBasis = revision + ":" + (contents == null ? "source" : "initial-contents=" + contents.key());
         }
+
+        /** 库预览保留原用途；施工只从本快照派生，不重新读取实时语义或材料注册表。 */
+        public Snapshot forConstruction(InitialContents contents) {
+            Objects.requireNonNull(contents);
+            if (contents.equals(this.contents)) return this;
+            return new Snapshot(registry.snapshot(capability -> capability.forConstruction(contents)),
+                defaultInterpreter.forConstruction(contents), contents);
+        }
+
+        /** 注册版本与初装选择共同标识材料口径，旧用途的身份保持固定。 */
+        public String cacheBasis() { return cacheBasis; }
 
         /** 旧材料能力的通用解释与材料注册表在受理时共同固定，后台扫描直接消费同一快照。 */
         public Interpreter defaultInterpreter() { return defaultInterpreter; }
 
         public Leaves leaves(ContentReader reader, ContentRecord root) {
-            return new Leaves(reader, root);
+            return new Leaves(reader, root, defaultInterpreter);
         }
 
         /** 旧的一层组调用不能把尚未递归的子组合交给空 materials 并宣称精确。 */

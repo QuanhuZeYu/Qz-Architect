@@ -57,6 +57,7 @@ public final class MaterialDemandCache implements AutoCloseable {
         Entry entry = null;
         if (next != null) for (Entry candidate : entries.values())
             if (candidate.id.equals(next.id) && candidate.identity.equals(identity)
+                && candidate.resolverBasis.equals(resolver.cacheBasis())
                 && (selection == null ? candidate.selection == null
                     : candidate.selection != null && selection.basis().equals(candidate.selection.basis()))) {
                 entry = candidate;
@@ -64,7 +65,8 @@ public final class MaterialDemandCache implements AutoCloseable {
             }
         if (entry == null) entry = entry(card, identity, resolver, next != null, selection);
         if (next != null && (!entry.done || entry.invalid || !entry.id.equals(next.id)
-            || entry.resolverRevision != resolver.revision || !entry.stamp.equals(Stamp.read(card))
+            || entry.resolverRevision != resolver.revision || !entry.resolverBasis.equals(resolver.cacheBasis())
+            || !entry.stamp.equals(Stamp.read(card))
             || entry.selection != null && entry.selection.invalid()
             || !next.proof.equals(digest(entry.secret + ":" + digest(query) + ":" + next.offset)))) throw stale();
         // 游标接管只归还尚未入缓存的新用途；另一份完成缓存可能仍被其他请求引用。
@@ -149,9 +151,11 @@ public final class MaterialDemandCache implements AutoCloseable {
         boolean requireExisting, MaterialDemandResolver.Selection selection, boolean retained) throws IOException {
         check(resolver.revision);
         Stamp stamp = Stamp.read(card);
-        String key = identity + ":" + (selection == null ? "total" : selection.key());
+        String basis = resolver.cacheBasis();
+        String key = identity + ":" + basis + ":" + (selection == null ? "total" : selection.key());
         Entry entry = retained ? entries.get(key) : null;
-        if (entry != null && (!entry.stamp.equals(stamp) || entry.resolverRevision != resolver.revision)) {
+        if (entry != null && (!entry.stamp.equals(stamp) || entry.resolverRevision != resolver.revision
+            || !entry.resolverBasis.equals(basis))) {
             entries.remove(key);
             entry.dispose();
             entry = null;
@@ -175,7 +179,7 @@ public final class MaterialDemandCache implements AutoCloseable {
                 directory,
                 resolver,
                 () -> active.getAsBoolean() && revision.getAsLong() == resolver.revision, selection);
-            entry = new Entry(card, identity, computation, resolver.revision, stamp, key, selection);
+            entry = new Entry(card, identity, computation, resolver.revision, basis, stamp, key, selection);
             entry.retained = retained;
             if (retained) entries.put(key, entry);
         }
@@ -338,19 +342,21 @@ public final class MaterialDemandCache implements AutoCloseable {
         final BlueprintIdentity identity;
         final MaterialDemandComputation computation;
         final long resolverRevision;
+        final String resolverBasis;
         final Stamp stamp;
         final Set<Query> users = new LinkedHashSet<>();
         Path rows;
         boolean done, invalid, retained = true;
 
         Entry(Path card, BlueprintIdentity identity, MaterialDemandComputation computation, long resolverRevision,
-            Stamp stamp, String key, MaterialDemandResolver.Selection selection) {
+            String resolverBasis, Stamp stamp, String key, MaterialDemandResolver.Selection selection) {
             this.key = key;
             this.selection = selection;
             this.card = card;
             this.identity = identity;
             this.computation = computation;
             this.resolverRevision = resolverRevision;
+            this.resolverBasis = resolverBasis;
             this.stamp = stamp;
         }
 

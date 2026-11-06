@@ -19,6 +19,7 @@ import club.heiqi.qz_architect.core.construction.ConstructionData;
 import club.heiqi.qz_architect.core.construction.ConstructionOrder;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.ContentRegistry;
+import club.heiqi.qz_architect.core.content.ContentSemantics;
 import club.heiqi.qz_architect.core.content.RecordRef;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.library.BlueprintLibrary;
@@ -71,7 +72,9 @@ public final class ConstructionBackend implements BuildJob.Backend {
     public ConstructionBackend(InstanceFacts facts, BlueprintLibrary library,
         ContentRegistry<ConstructionData.Capability> registry, long cellBytes, Set<String> supportingAttachments,
         ConstructionData.Interpreter interpreter, java.util.function.Consumer<String> contentLog) {
-        this.interpreter = interpreter;
+        // 旧入口也固定完整能力后派生目标视图，避免空解释器绕过初装选择。
+        ConstructionData.Interpreter fixed = interpreter == null ? ContentSemantics.snapshot() : interpreter;
+        this.interpreter = fixed.forConstruction(facts.construction.initialContents);
         this.contentLog = contentLog;
         if (cellBytes <= 0) throw new IllegalArgumentException("现场值的内存上界必须为正数");
         // 宿主逐项执行，现场峰值按本批实际最大成员数计算；普通格位不承担64成员的最坏成本。
@@ -214,7 +217,7 @@ public final class ConstructionBackend implements BuildJob.Backend {
             if (needed > available) break;
             worldBytes = nextWorldBytes;
             ConstructionData.Target contentOwner = atCandidate(target, candidate);
-            ContentRecord inventory = InventoryConstruction.inline(contentOwner);
+            ContentRecord inventory = facts.construction.initialContents.inventory ? InventoryConstruction.inline(contentOwner) : null;
             long contentBytes = inventory == null ? 0 : Math.addExact(InventoryConstruction.workBytes(inventory),
                 contentCompletions == null ? 0 : CompletionPages.workBytes(contentOwner));
             minimum = Math.addExact(minimum, contentBytes);
@@ -299,7 +302,7 @@ public final class ConstructionBackend implements BuildJob.Backend {
             if (minimum > available) break;
             String contract = body.recordContract(attachment);
             ContentRecord annex = null;
-            if (inventoryCapability() != null) {
+            if (facts.construction.initialContents.inventory && inventoryCapability() != null) {
                 ContentRecord source = body.record(attachment);
                 long projectionBytes = interpreter == null ? 0 : interpreter.interpretationBytes(source);
                 minimum = Math.addExact(minimum, projectionBytes);
@@ -375,11 +378,11 @@ public final class ConstructionBackend implements BuildJob.Backend {
         ConstructionData.Target target = prepared.targets.get(0);
         body.validateEntityReference(entityCursor, target.content);
         // 内嵌库存只复制小型包装，但其现场规范化工作区也在包装创建前取得额度。
-        long inventoryBound = entityInventoryBytes(target);
+        long inventoryBound = facts.construction.initialContents.inventory ? entityInventoryBytes(target) : 0;
         minimum = Math.addExact(Math.addExact(workspace, prepared.bytes), inventoryBound);
         if (minimum > available || System.nanoTime() >= deadline)
             return new BuildJob.Segment(Collections.emptyList(), prepared.bytes, minimum, false, rows, skipped, references);
-        ContentRecord inventory = InventoryConstruction.inline(target);
+        ContentRecord inventory = facts.construction.initialContents.inventory ? InventoryConstruction.inline(target) : null;
         long contentBytes = inventory == null ? 0 : InventoryConstruction.workBytes(inventory);
         if (contentBytes > inventoryBound) throw new IllegalStateException("实体库存工作区超过事前报价");
         long required = Math.addExact(Math.addExact(workspace, prepared.bytes), contentBytes);

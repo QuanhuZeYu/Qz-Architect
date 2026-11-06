@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.ServiceLoader;
 import java.util.Set;
 
+import club.heiqi.qz_architect.core.construction.ConstructionConfig.InitialContents;
 import club.heiqi.qz_architect.core.construction.ConstructionData;
 import club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
@@ -26,6 +27,12 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     public interface Capability {
 
         Interpretation interpret(ContentRecord record) throws IOException;
+
+        /** 输入映射后投影施工目标；重复投影须幂等，来源备份和现场值沿原合同保留。 */
+        default SemanticValue constructionState(ContentSemantics context, String identity, SemanticValue state,
+            InitialContents contents) throws IOException {
+            return initialInventory(state, contents);
+        }
 
         default ConstructionData.Neighborhood neighborhood(Interpretation content) {
             return null;
@@ -97,9 +104,16 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     private final List<InputMapper> inputs;
     private final Set<String> names;
     private final long revision, interpretationBound;
+    private final InitialContents initialContents;
 
     private ContentSemantics(ContentRegistry<Capability> registry, List<InputMapper> inputs, Set<String> names,
         long revision) {
+        this(registry, inputs, names, revision, null);
+    }
+
+    private ContentSemantics(ContentRegistry<Capability> registry, List<InputMapper> inputs, Set<String> names,
+        long revision, InitialContents initialContents) {
+        this.initialContents = initialContents;
         this.registry = registry;
         this.inputs = Collections.unmodifiableList(inputs);
         this.names = Collections.unmodifiableSet(new LinkedHashSet<>(names));
@@ -312,6 +326,11 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
         return new ContentSemantics(registry, inputs, NAMES, revision);
     }
 
+    @Override
+    public ContentSemantics forConstruction(InitialContents contents) {
+        return new ContentSemantics(registry, inputs, names, revision, java.util.Objects.requireNonNull(contents));
+    }
+
     public long revision() {
         return revision;
     }
@@ -383,8 +402,24 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
 
     @Override
     public ContentRecord project(ContentRecord record, ContentRecord sourceContext) throws IOException {
-        for (InputMapper input : inputs) if (input.accepts(record)) return input.project(record, sourceContext);
-        return record;
+        ContentRecord formal = record;
+        for (InputMapper input : inputs) if (input.accepts(record)) {
+            formal = input.project(record, sourceContext);
+            break;
+        }
+        if (initialContents == null) return formal;
+        Capability capability = registry.find(formal.contract);
+        SemanticValue state = capability == null ? initialInventory(formal.value, initialContents)
+            : capability.constructionState(this, formal.contract, formal.value, initialContents);
+        if (state == null) throw new IOException("施工目标投影没有交付正式状态：" + formal.contract);
+        return state == formal.value ? formal : new ContentRecord(formal.ref, formal.contract, state);
+    }
+
+    private static SemanticValue initialInventory(SemanticValue state, InitialContents contents) {
+        if (contents.inventory || state == null || state.type != SemanticValue.Type.PROPERTIES) return state;
+        if (SemanticFields.get(state, "inventory") == null && SemanticFields.get(state, "ordinary_inventory") == null
+            && SemanticFields.get(state, "record_item") == null) return state;
+        return SemanticFields.without(state, "inventory", "ordinary_inventory", "record_item");
     }
 
     @Override

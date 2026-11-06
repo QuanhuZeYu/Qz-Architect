@@ -12,9 +12,32 @@ public final class ConstructionConfig {
         DYNAMIC
     }
 
+    /** 新建目标可选的初装内容；配置和现场实物各沿所属职责保留。 */
+    public static final class InitialContents {
+        public final boolean inventory, fluids, energy;
+
+        public InitialContents(boolean inventory, boolean fluids, boolean energy) {
+            this.inventory = inventory;
+            this.fluids = fluids;
+            this.energy = energy;
+        }
+
+        /** 三个位固定对应库存、流体和能源，作为缓存用途身份。 */
+        public int key() { return (inventory ? 1 : 0) | (fluids ? 2 : 0) | (energy ? 4 : 0); }
+
+        @Override public boolean equals(Object other) {
+            return other instanceof InitialContents && key() == ((InitialContents) other).key();
+        }
+
+        @Override public int hashCode() { return key(); }
+
+        public static InitialContents defaults() { return new InitialContents(false, false, false); }
+    }
+
     public final SpatialTransform.Axis axis;
     public final boolean reverse, chunkSlices, force, retainConnections;
     public final Tracking tracking;
+    public final InitialContents initialContents;
 
     public ConstructionConfig(SpatialTransform.Axis axis, boolean reverse, boolean chunkSlices, boolean force,
         boolean retainConnections) {
@@ -23,6 +46,12 @@ public final class ConstructionConfig {
 
     public ConstructionConfig(SpatialTransform.Axis axis, boolean reverse, boolean chunkSlices, boolean force,
         boolean retainConnections, Tracking tracking) {
+        this(axis, reverse, chunkSlices, force, retainConnections, tracking, InitialContents.defaults());
+    }
+
+    public ConstructionConfig(SpatialTransform.Axis axis, boolean reverse, boolean chunkSlices, boolean force,
+        boolean retainConnections, Tracking tracking, InitialContents initialContents) {
+        this.initialContents = Objects.requireNonNull(initialContents);
         this.tracking = Objects.requireNonNull(tracking);
         this.axis = Objects.requireNonNull(axis);
         this.reverse = reverse;
@@ -31,8 +60,16 @@ public final class ConstructionConfig {
         this.retainConnections = retainConnections;
     }
 
+    public ConstructionConfig withOrder(SpatialTransform.Axis axis, boolean reverse) {
+        return new ConstructionConfig(axis, reverse, chunkSlices, force, retainConnections, tracking, initialContents);
+    }
+
     public ConstructionConfig withTracking(Tracking tracking) {
-        return new ConstructionConfig(axis, reverse, chunkSlices, force, retainConnections, tracking);
+        return new ConstructionConfig(axis, reverse, chunkSlices, force, retainConnections, tracking, initialContents);
+    }
+
+    public ConstructionConfig withInitialContents(InitialContents initialContents) {
+        return new ConstructionConfig(axis, reverse, chunkSlices, force, retainConnections, tracking, initialContents);
     }
 
     public static ConstructionConfig defaults() {

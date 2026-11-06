@@ -81,6 +81,9 @@ public final class ConstructionData {
     /** 内容提供者共同解释来源与正式记录；返回值只含语义，不含宿主编码或来源正文。 */
     public interface Interpreter {
 
+        /** 目标用途派生视图；现场解释继续使用原始完整快照。 */
+        default Interpreter forConstruction(ConstructionConfig.InitialContents initialContents) { return this; }
+
         /** 将外来记录映射为通用正式合同；存储与施工只消费映射结果。 */
         default ContentRecord project(ContentRecord record, ContentRecord sourceContext) throws IOException {
             return record;

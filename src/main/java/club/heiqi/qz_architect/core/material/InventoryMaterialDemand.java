@@ -8,6 +8,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 
+import club.heiqi.qz_architect.core.construction.ConstructionConfig.InitialContents;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.material.MaterialDemandResolver.Resolution;
@@ -35,7 +36,32 @@ public final class InventoryMaterialDemand {
             contract,
             provider,
             replaces,
-            unit -> resolve(unit, items));
+            new InventoryCapability(items));
+    }
+
+    private static final class InventoryCapability implements MaterialDemandResolver.Capability {
+        private final Items items;
+        private final MaterialDemandResolver.Capability zeroMaterials;
+
+        InventoryCapability(Items items) {
+            this.items = items;
+            zeroMaterials = new MaterialDemandResolver.Capability() {
+                @Override public Resolution resolve(Unit unit) { return Resolution.empty(); }
+                @Override public long resolutionBytes(Unit unit) { return 192; }
+                @Override public MaterialDemandResolver.Capability forConstruction(InitialContents contents) {
+                    return contents.inventory ? InventoryCapability.this : this;
+                }
+            };
+        }
+
+        @Override public Resolution resolve(Unit unit) throws IOException {
+            return InventoryMaterialDemand.resolve(unit, items);
+        }
+
+        /** 关闭普通库存时直接交付空需求，配置实物仍由各自能力处理。 */
+        @Override public MaterialDemandResolver.Capability forConstruction(InitialContents contents) {
+            return contents.inventory ? this : zeroMaterials;
+        }
     }
 
     private static Resolution resolve(Unit unit, Items itemResolver) throws IOException {
