@@ -90,7 +90,6 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
 
     private static final ContentRegistry<Capability> LIVE = new ContentRegistry<>("semantic-content");
     private static final ContentRegistry<InputMapper> INPUTS = new ContentRegistry<>("content-input");
-    private static final Set<String> NAMES = new LinkedHashSet<>(), INPUT_NAMES = new LinkedHashSet<>();
     private static final Set<Class<?>> INSTALLED_PROVIDERS = new HashSet<>();
     private static final Set<ClassLoader> INSTALLED_LOADERS = new HashSet<>();
     private static IllegalStateException providerFailure;
@@ -146,7 +145,6 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
             pendingCapabilities.add(new Contribution<>(identity, provider, replaces, capability, installingProvider));
         } else {
             LIVE.register(identity, provider, replaces, capability);
-            NAMES.add(identity);
         }
     }
 
@@ -156,10 +154,8 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
         List<Contribution<Capability>> declared = new ArrayList<>();
         for (Contribution<Capability> contribution : pendingCapabilities)
             if (contribution.identity.equals(identity)) declared.add(contribution);
-        ContentRegistry<Capability> preview = LIVE.snapshot();
-        for (Contribution<Capability> contribution : orderContributions(preview, declared))
-            preview.register(contribution.identity, contribution.provider, contribution.replaces, contribution.capability);
-        return preview.provider(identity);
+        List<Contribution<Capability>> ordered = orderContributions(LIVE, declared);
+        return ordered.isEmpty() ? LIVE.provider(identity) : ordered.get(ordered.size() - 1).provider;
     }
 
     public static synchronized void registerInput(String identity, String provider, String replaces,
@@ -168,7 +164,6 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
             pendingInputs.add(new Contribution<>(identity, provider, replaces, mapper, installingProvider));
         } else {
             INPUTS.register(identity, provider, replaces, mapper);
-            INPUT_NAMES.add(identity);
         }
     }
 
@@ -202,8 +197,8 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
             // 两个职责先全部解析与验证，再统一更新正式注册表，发现顺序不决定替换前驱。
             List<Contribution<Capability>> capabilities = orderContributions(LIVE, pendingCapabilities);
             List<Contribution<InputMapper>> inputs = orderContributions(INPUTS, pendingInputs);
-            applyContributions(LIVE, NAMES, capabilities);
-            applyContributions(INPUTS, INPUT_NAMES, inputs);
+            applyContributions(LIVE, capabilities);
+            applyContributions(INPUTS, inputs);
             INSTALLED_PROVIDERS.addAll(discovered);
             INSTALLED_LOADERS.add(loader);
         } catch (RuntimeException | Error failure) {
@@ -290,18 +285,15 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
             + "，" + reason + "，提供者=" + contributions);
     }
 
-    private static <T> void applyContributions(ContentRegistry<T> registry, Set<String> names,
-        List<Contribution<T>> contributions) {
-        for (Contribution<T> contribution : contributions) {
+    private static <T> void applyContributions(ContentRegistry<T> registry, List<Contribution<T>> contributions) {
+        for (Contribution<T> contribution : contributions)
             registry.register(contribution.identity, contribution.provider, contribution.replaces, contribution.capability);
-            names.add(contribution.identity);
-        }
     }
 
     public static synchronized long currentRevision() {
         installProviders();
         List<InputMapper> inputs = new ArrayList<>();
-        for (String name : INPUT_NAMES) inputs.add(INPUTS.find(name));
+        for (String name : INPUTS.identities()) inputs.add(INPUTS.find(name));
         return revision(Math.addExact(LIVE.revision(), INPUTS.revision()), inputs);
     }
 
@@ -321,9 +313,9 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
         installProviders();
         ContentRegistry<Capability> registry = LIVE.snapshot();
         List<InputMapper> inputs = new ArrayList<>();
-        for (String name : INPUT_NAMES) inputs.add(java.util.Objects.requireNonNull(INPUTS.find(name).snapshot()));
+        for (String name : INPUTS.identities()) inputs.add(java.util.Objects.requireNonNull(INPUTS.find(name).snapshot()));
         long revision = revision(Math.addExact(registry.revision(), INPUTS.revision()), inputs);
-        return new ContentSemantics(registry, inputs, NAMES, revision);
+        return new ContentSemantics(registry, inputs, registry.identities(), revision);
     }
 
     @Override

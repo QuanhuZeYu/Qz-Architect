@@ -1,15 +1,18 @@
 package club.heiqi.qz_architect.core.content;
 
-import java.util.HashMap;
+import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.UnaryOperator;
 
 /** 每个职责下的精确身份对应一个能力入口，替换时声明原提供者。 */
 public final class ContentRegistry<T> {
 
     public final String responsibility;
-    private final Map<String, Registration<T>> registrations = new HashMap<>();
+    private final Map<String, Registration<T>> registrations = new LinkedHashMap<>();
+    private final Set<String> identities = Collections.unmodifiableSet(registrations.keySet());
     private volatile long revision;
 
     public ContentRegistry() {
@@ -59,6 +62,11 @@ public final class ContentRegistry<T> {
             entry.setValue(new Registration<>(registration.provider, capability));
         }
         return copy;
+    }
+
+    /** 包内只读视图保留首次注册顺序；语义快照在构造时固定身份，版本观察直接遍历。 */
+    Set<String> identities() {
+        return identities;
     }
 
     public long revision() {
