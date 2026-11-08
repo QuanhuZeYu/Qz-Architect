@@ -302,15 +302,14 @@ public final class ConstructionBackend implements BuildJob.Backend {
             minimum = body.recordMemoryBytes(attachment);
             if (minimum > available) break;
             String contract = body.recordContract(attachment);
-            ContentRecord annex = null;
-            if (facts.construction.initialContents.inventory && inventoryCapability() != null) {
-                ContentRecord source = body.record(attachment);
-                long projectionBytes = interpreter == null ? 0 : interpreter.interpretationBytes(source);
-                minimum = Math.addExact(minimum, projectionBytes);
-                if (minimum > available) break;
-                annex = interpreter == null ? source : interpreter.project(source, null);
-            }
-            if (annex != null && InventoryConstruction.CONTRACT.equals(annex.contract)) {
+            // 先按固定输入语义识别正式附件；初装开关只决定是否安装，不决定附件是否受支持。
+            ContentRecord source = body.record(attachment);
+            long projectionBytes = interpreter == null ? 0 : interpreter.interpretationBytes(source);
+            minimum = Math.addExact(minimum, projectionBytes);
+            if (minimum > available) break;
+            ContentRecord annex = interpreter == null ? source : interpreter.project(source, null);
+            boolean inventory = annex != null && InventoryConstruction.CONTRACT.equals(annex.contract);
+            if (inventory && facts.construction.initialContents.inventory && inventoryCapability() != null) {
                 long workspace = Math.addExact(Math.multiplyExact(cellBytes, 3L),
                     contentCompletions == null ? 0 : Math.multiplyExact(CompletionPages.CACHE_BYTES, 2L));
                 RecordRef ownerRef = body.cellReference(attachmentTarget.x, attachmentTarget.y, attachmentTarget.z);
@@ -346,7 +345,8 @@ public final class ConstructionBackend implements BuildJob.Backend {
                 unchanged();
                 return new BuildJob.Segment(Collections.singletonList(item), held, minimum, false, rows, skipped, references);
             }
-            boolean supporting = ContentRecord.ANNEX.equals(attachment.partition) && supportingAttachments.contains(contract);
+            boolean supporting = inventory ? !facts.construction.initialContents.inventory
+                : ContentRecord.ANNEX.equals(attachment.partition) && supportingAttachments.contains(contract);
             attachment = null;
             attachmentTarget = null;
             if (supporting) references = Math.incrementExact(references);
