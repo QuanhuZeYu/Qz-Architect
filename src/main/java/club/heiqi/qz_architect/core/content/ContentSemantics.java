@@ -6,7 +6,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
@@ -105,17 +104,11 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     private final long revision, interpretationBound;
     private final InitialContents initialContents;
 
-    private ContentSemantics(ContentRegistry<Capability> registry, List<InputMapper> inputs, Set<String> names,
-        long revision) {
-        this(registry, inputs, names, revision, null);
-    }
-
-    private ContentSemantics(ContentRegistry<Capability> registry, List<InputMapper> inputs, Set<String> names,
-        long revision, InitialContents initialContents) {
-        this.initialContents = initialContents;
+    private ContentSemantics(ContentRegistry<Capability> registry, List<InputMapper> inputs, long revision) {
+        this.initialContents = null;
         this.registry = registry;
         this.inputs = Collections.unmodifiableList(inputs);
-        this.names = Collections.unmodifiableSet(new LinkedHashSet<>(names));
+        this.names = registry.identities();
         this.revision = revision;
         long maximum = 65536;
         for (String name : names) maximum = Math.max(
@@ -123,6 +116,16 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
             registry.find(name)
                 .maximumInterpretationBytes());
         this.interpretationBound = maximum;
+    }
+
+    /** 用途只改变目标投影策略，注册身份、输入链与解释上界沿用同一固定版本。 */
+    private ContentSemantics(ContentSemantics source, InitialContents contents) {
+        this.registry = source.registry;
+        this.inputs = source.inputs;
+        this.names = source.names;
+        this.revision = source.revision;
+        this.interpretationBound = source.interpretationBound;
+        this.initialContents = java.util.Objects.requireNonNull(contents);
     }
 
     public static synchronized void register(String identity, String provider, String replaces, Capability capability) {
@@ -315,12 +318,12 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
         List<InputMapper> inputs = new ArrayList<>();
         for (String name : INPUTS.identities()) inputs.add(java.util.Objects.requireNonNull(INPUTS.find(name).snapshot()));
         long revision = revision(Math.addExact(registry.revision(), INPUTS.revision()), inputs);
-        return new ContentSemantics(registry, inputs, registry.identities(), revision);
+        return new ContentSemantics(registry, inputs, revision);
     }
 
     @Override
     public ContentSemantics forConstruction(InitialContents contents) {
-        return new ContentSemantics(registry, inputs, names, revision, java.util.Objects.requireNonNull(contents));
+        return new ContentSemantics(this, contents);
     }
 
     public long revision() {
@@ -394,11 +397,8 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
 
     @Override
     public ContentRecord project(ContentRecord record, ContentRecord sourceContext) throws IOException {
-        ContentRecord formal = record;
-        for (InputMapper input : inputs) if (input.accepts(record)) {
-            formal = input.project(record, sourceContext);
-            break;
-        }
+        InputMapper input = inputMapper(record);
+        ContentRecord formal = input == null ? record : input.project(record, sourceContext);
         if (initialContents == null) return formal;
         Capability capability = registry.find(formal.contract);
         SemanticValue state = capability == null ? initialInventory(formal.value, initialContents)
@@ -416,8 +416,8 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
 
     @Override
     public String sourceContract(ContentRecord record) {
-        for (InputMapper input : inputs) if (input.accepts(record)) return input.sourceContract(record);
-        return null;
+        InputMapper input = inputMapper(record);
+        return input == null ? null : input.sourceContract(record);
     }
 
     @Override
@@ -435,9 +435,9 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     public Interpretation interpret(ContentRecord record, ContentRecord sourceContext, SpatialTransform transform)
         throws IOException {
         ContentRecord formal = project(record, sourceContext);
-        if (ContentRecord.ENTITY.equals(formal.ref.partition) && registry.find(formal.contract) == null) return entity(formal, transform);
         if (ContentRecord.COMPOSITE.equals(formal.ref.partition)) return transform(composite(formal), transform);
         Capability capability = registry.find(formal.contract);
+        if (ContentRecord.ENTITY.equals(formal.ref.partition) && capability == null) return entity(formal, transform);
         SemanticValue savedBasis = SemanticFields.get(formal.value, "local_basis");
         int[] basis = savedBasis == null ? new int[] { 1, 2, 3 } : readBasis(savedBasis);
         if (savedBasis != null) formal = new ContentRecord(
