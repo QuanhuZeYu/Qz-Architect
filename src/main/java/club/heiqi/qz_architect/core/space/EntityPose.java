@@ -83,6 +83,18 @@ public final class EntityPose {
         return new float[] { yaw, pitch };
     }
 
+    /** 水平车辆共同编码：严格拒绝任意非零倾斜与反射，水平yaw沿既有浮点编码。
+     * 旧记录的等价yaw可能具有不同三角函数尾数，不能用三轴逐double相等判定可编码性。 */
+    public static float horizontalHeading(SemanticValue pose) throws IOException {
+        double[] right = right(pose), up = up(pose), forward = forward(pose);
+        if (right[1] != 0 || forward[1] != 0 || up[0] != 0 || up[1] != 1 || up[2] != 0
+            || forward[0] != -right[2] || forward[2] != right[0])
+            throw new IOException("车辆仅支持可精确表达的水平静止姿态");
+        float[] angles = yawPitch(pose);
+        if (angles == null || angles[1] != 0) throw new IOException("车辆仅支持可精确表达的水平静止姿态");
+        return angles[0];
+    }
+
     private static void validate(SemanticValue pose) throws IOException {
         position(pose);
         double[] a = right(pose), b = up(pose), c = forward(pose);
