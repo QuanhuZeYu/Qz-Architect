@@ -21,16 +21,44 @@ public final class InventoryConstruction {
     }
 
     public static ContentRecord inline(Target target) {
+        InlineContents contents = selectInline(target);
+        return contents == null ? null : contents.record();
+    }
+
+    /** 只选取既有字段引用；需要事前准入的调用方先报价，再生成施工记录。 */
+    public static InlineContents selectInline(Target target) {
         if (target.interpretation == null) return null;
         SemanticValue state = target.interpretation.state, inventory = inventory(state);
-        SemanticValue record = SemanticFields.get(state, "record_item");
-        if (inventory == null && record == null) return null;
-        SemanticValue value = SemanticValue.properties(
-            SemanticValue.property("owner", SemanticValue.text(target.interpretation.identity)));
-        if (inventory != null) value = SemanticFields.with(value, "inventory", inventory);
-        if (record != null) value = SemanticFields.with(value, "record_item", record);
-        return new ContentRecord(ContentRecord.ENTITY.equals(target.ref.partition) ? target.ref
-            : new RecordRef(ContentRecord.ANNEX, target.ref.id), CONTRACT, value);
+        SemanticValue recordItem = SemanticFields.get(state, "record_item");
+        return inventory == null && recordItem == null ? null : new InlineContents(target, inventory, recordItem);
+    }
+
+    public static final class InlineContents {
+        private final Target owner;
+        private final SemanticValue inventory, recordItem;
+
+        private InlineContents(Target owner, SemanticValue inventory, SemanticValue recordItem) {
+            this.owner = owner;
+            this.inventory = inventory;
+            this.recordItem = recordItem;
+        }
+
+        /** 事前准入沿用保守包装上界；准入后的计账以实际记录为准。 */
+        public long workBound() {
+            long value = 2048L + 2L * owner.interpretation.identity.length();
+            if (inventory != null) value = Math.addExact(value, inventory.memoryBytes());
+            if (recordItem != null) value = Math.addExact(value, recordItem.memoryBytes());
+            return workBytes(value);
+        }
+
+        public ContentRecord record() {
+            SemanticValue value = SemanticValue.properties(
+                SemanticValue.property("owner", SemanticValue.text(owner.interpretation.identity)));
+            if (inventory != null) value = SemanticFields.with(value, "inventory", inventory);
+            if (recordItem != null) value = SemanticFields.with(value, "record_item", recordItem);
+            return new ContentRecord(ContentRecord.ENTITY.equals(owner.ref.partition) ? owner.ref
+                : new RecordRef(ContentRecord.ANNEX, owner.ref.id), CONTRACT, value);
+        }
     }
 
     public static Target target(Target owner, ContentRecord record) {
@@ -40,6 +68,10 @@ public final class InventoryConstruction {
 
     /** 一格库存工作集包括目标、两次现场快照、规范化物品及动作回执。 */
     public static long workBytes(ContentRecord record) {
-        return Math.addExact(4096L, Math.multiplyExact(record.value.memoryBytes(), 12L));
+        return workBytes(record.value.memoryBytes());
+    }
+
+    private static long workBytes(long valueBytes) {
+        return Math.addExact(4096L, Math.multiplyExact(valueBytes, 12L));
     }
 }

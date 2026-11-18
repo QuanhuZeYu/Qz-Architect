@@ -172,11 +172,7 @@ public final class BodyReader implements ContentReader {
         SpatialRow row = spatialRow(entityRows, entityCount, ordinal);
         if (!ContentRecord.ENTITY.equals(content.ref.partition) || content.ref.id != row.id)
             throw new IOException("实体索引与记录身份不一致");
-        double[] point = entityPosition(content.value);
-        if ((long) Math.floor(point[0] / entityBucketSize) != row.x
-            || (long) Math.floor(point[1] / entityBucketSize) != row.y
-            || (long) Math.floor(point[2] / entityBucketSize) != row.z)
-            throw new IOException("实体索引与实际位置不一致");
+        validateEntityBucket(row, entityPosition(content.value));
     }
 
     public ContentRecord entity(long ordinal) throws IOException {
@@ -768,12 +764,12 @@ public final class BodyReader implements ContentReader {
             double maxX, double maxY, double maxZ) {
             this.minX = minX; this.minY = minY; this.minZ = minZ;
             this.maxX = maxX; this.maxY = maxY; this.maxZ = maxZ;
-            bx0 = (long) Math.floor(minX / entityBucketSize);
-            by0 = (long) Math.floor(minY / entityBucketSize);
-            bz0 = (long) Math.floor(minZ / entityBucketSize);
-            bx1 = (long) Math.floor(Math.nextDown(maxX) / entityBucketSize);
-            by1 = (long) Math.floor(Math.nextDown(maxY) / entityBucketSize);
-            bz1 = (long) Math.floor(Math.nextDown(maxZ) / entityBucketSize);
+            bx0 = entityBucketCoordinate(minX);
+            by0 = entityBucketCoordinate(minY);
+            bz0 = entityBucketCoordinate(minZ);
+            bx1 = entityBucketCoordinate(Math.nextDown(maxX));
+            by1 = entityBucketCoordinate(Math.nextDown(maxY));
+            bz1 = entityBucketCoordinate(Math.nextDown(maxZ));
             x = bx0; y = by0; z = bz0;
             complete = entityCount == 0;
         }
@@ -797,10 +793,7 @@ public final class BodyReader implements ContentReader {
                     double[] point = positionScan.position;
                     positionScan.close();
                     positionScan = null;
-                    if ((long) Math.floor(point[0] / entityBucketSize) != pending.x
-                        || (long) Math.floor(point[1] / entityBucketSize) != pending.y
-                        || (long) Math.floor(point[2] / entityBucketSize) != pending.z)
-                        throw new IOException("实体索引与实际位置不一致");
+                    validateEntityBucket(pending, point);
                     pending = null;
                     if (point[0] >= minX && point[0] < maxX && point[1] >= minY && point[1] < maxY
                         && point[2] >= minZ && point[2] < maxZ)
@@ -1014,12 +1007,18 @@ public final class BodyReader implements ContentReader {
             long[] p = position(content.value);
             if (p[0] != row.x || p[1] != row.y || p[2] != row.z) throw new IOException("附加索引与记录归属不一致");
         } else {
-            double[] p = entityPosition(content.value);
-            if ((long) Math.floor(p[0] / entityBucketSize) != row.x
-                || (long) Math.floor(p[1] / entityBucketSize) != row.y
-                || (long) Math.floor(p[2] / entityBucketSize) != row.z) throw new IOException("实体索引与实际位置不一致");
+            validateEntityBucket(row, entityPosition(content.value));
         }
         return content;
+    }
+
+    private long entityBucketCoordinate(double coordinate) {
+        return (long) Math.floor(coordinate / entityBucketSize);
+    }
+
+    private void validateEntityBucket(SpatialRow row, double[] position) throws IOException {
+        if (entityBucketCoordinate(position[0]) != row.x || entityBucketCoordinate(position[1]) != row.y
+            || entityBucketCoordinate(position[2]) != row.z) throw new IOException("实体索引与实际位置不一致");
     }
 
     private Page page(long ordinal) throws IOException {
