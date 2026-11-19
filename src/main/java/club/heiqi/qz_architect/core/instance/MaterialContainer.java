@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.core.instance;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -27,6 +28,11 @@ public final class MaterialContainer {
             this.identity = Objects.requireNonNull(identity);
             this.damage = damage;
             this.tag = tag == null ? null : tag.clone();
+        }
+
+        /** 按精确键查找后，核对物品身份、损伤值和标签。 */
+        public boolean sameIdentity(Key other) {
+            return identity.equals(other.identity) && damage == other.damage && Arrays.equals(tag, other.tag);
         }
 
         public byte[] tag() {
@@ -103,8 +109,7 @@ public final class MaterialContainer {
 
     public void checkAdd(Key item, long count) {
         Entry old = entries.get(item.key);
-        if (old != null && (!old.item.identity.equals(item.identity) || old.item.damage != item.damage
-            || !java.util.Arrays.equals(old.item.tag(), item.tag()))) throw new IllegalArgumentException("精确物品身份冲突");
+        if (old != null && !old.item.sameIdentity(item)) throw new IllegalArgumentException("精确物品身份冲突");
         if (count <= 0) throw new IllegalArgumentException("数量无效");
         Math.addExact(old == null ? 0 : old.count, count);
         Math.incrementExact(revision);

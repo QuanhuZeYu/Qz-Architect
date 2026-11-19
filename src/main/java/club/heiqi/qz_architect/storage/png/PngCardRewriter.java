@@ -1,7 +1,5 @@
 package club.heiqi.qz_architect.storage.png;
 
-import java.io.ByteArrayInputStream;
-import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -215,7 +213,7 @@ public final class PngCardRewriter {
                                 PngCardWriter.chunk(output, "qzHd", changed, changed.length);
                             } else {
                                 output.writeInt(stored);
-                                if (type.equals("IHDR")) state.readImageHeader(chunkMetadata);
+                                if (type.equals("IHDR")) state.colorType = PngCardReader.readImageColorType(chunkMetadata);
                             }
                             copied += 4;
                             type = null;
@@ -413,20 +411,6 @@ public final class PngCardRewriter {
                 default:
                     if ((typeBytes[0] & 32) == 0) throw new IOException("未知 PNG 关键块：" + type);
             }
-        }
-
-        void readImageHeader(byte[] metadata) throws IOException {
-            DataInputStream in = new DataInputStream(new ByteArrayInputStream(metadata));
-            int width = in.readInt(), height = in.readInt();
-            if (width <= 0 || height <= 0 || width > 8192 || height > 8192) throw new IOException("封面尺寸超过读取限额");
-            int depth = in.readUnsignedByte();
-            colorType = in.readUnsignedByte();
-            boolean validDepth = (colorType == 0
-                && (depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16))
-                || (colorType == 3 && (depth == 1 || depth == 2 || depth == 4 || depth == 8))
-                || ((colorType == 2 || colorType == 4 || colorType == 6) && (depth == 8 || depth == 16));
-            if (!validDepth || in.readUnsignedByte() != 0 || in.readUnsignedByte() != 0 || in.readUnsignedByte() > 1)
-                throw new IOException("非法 PNG 图像描述");
         }
     }
 }

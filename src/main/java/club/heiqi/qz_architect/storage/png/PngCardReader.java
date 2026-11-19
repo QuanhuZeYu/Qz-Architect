@@ -171,19 +171,24 @@ public final class PngCardReader implements BodyByteSource {
                 readHeader(metadata);
                 return;
             }
-            DataInputStream header = new DataInputStream(new ByteArrayInputStream(metadata));
-            int width = header.readInt(), height = header.readInt();
-            if (width <= 0 || height <= 0 || width > 8192 || height > 8192) throw new IOException("封面尺寸超过读取限额");
-            int depth = header.readUnsignedByte();
-            colorType = header.readUnsignedByte();
-            boolean validDepth = (colorType == 0
-                && (depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16))
-                || (colorType == 3 && (depth == 1 || depth == 2 || depth == 4 || depth == 8))
-                || ((colorType == 2 || colorType == 4 || colorType == 6) && (depth == 8 || depth == 16));
-            if (!validDepth || header.readUnsignedByte() != 0
-                || header.readUnsignedByte() != 0
-                || header.readUnsignedByte() > 1) throw new IOException("非法 PNG 图像描述");
+            colorType = readImageColorType(metadata);
         }
+    }
+
+    /** 校验已通过长度和 CRC 检查的 IHDR 内容，返回后续块校验所需的颜色类型。 */
+    static int readImageColorType(byte[] metadata) throws IOException {
+        DataInputStream header = new DataInputStream(new ByteArrayInputStream(metadata));
+        int width = header.readInt(), height = header.readInt();
+        if (width <= 0 || height <= 0 || width > 8192 || height > 8192) throw new IOException("封面尺寸超过读取限额");
+        int depth = header.readUnsignedByte();
+        int colorType = header.readUnsignedByte();
+        boolean validDepth = (colorType == 0 && (depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16))
+            || (colorType == 3 && (depth == 1 || depth == 2 || depth == 4 || depth == 8))
+            || ((colorType == 2 || colorType == 4 || colorType == 6) && (depth == 8 || depth == 16));
+        if (!validDepth || header.readUnsignedByte() != 0
+            || header.readUnsignedByte() != 0
+            || header.readUnsignedByte() > 1) throw new IOException("非法 PNG 图像描述");
+        return colorType;
     }
 
     /** 定位头与按需本体段共用 CRC 校验；分步读取以保留取消响应。 */

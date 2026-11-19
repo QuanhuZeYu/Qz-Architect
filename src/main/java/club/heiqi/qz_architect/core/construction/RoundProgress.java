@@ -122,6 +122,15 @@ public final class RoundProgress {
         return true;
     }
 
+    // 计数读取与快照都由调用方保证线程归属和交接。
+    long rows() {
+        return rows;
+    }
+
+    long completed() {
+        return completed;
+    }
+
     public Snapshot snapshot() {
         return new Snapshot(round, rows, revision, completed, pages);
     }

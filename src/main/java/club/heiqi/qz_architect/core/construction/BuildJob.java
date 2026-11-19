@@ -228,12 +228,12 @@ public final class BuildJob implements JobScheduler.Job {
     }
 
     public ConstructionStatus status() {
-        RoundProgress.Snapshot current = progress.snapshot();
+        long rows = progress.rows(), completed = progress.completed();
         List<Diagnostic> diagnostics = new ArrayList<>(2);
         if (firstProblem != null) diagnostics.add(firstProblem);
         if (failure != null) diagnostics.add(Diagnostic.exception(Diagnostic.Kind.FAILURE, "", failure));
         ConstructionStatus.Statistics statistics = new ConstructionStatus.Statistics(
-            current.completed,
+            completed,
             executor.placedActions,
             executor.satisfiedOnCheck,
             missing,
@@ -250,7 +250,7 @@ public final class BuildJob implements JobScheduler.Job {
             state,
             stage,
             processed,
-            current.rows,
+            rows,
             statistics,
             diagnostics);
     }
@@ -272,7 +272,7 @@ public final class BuildJob implements JobScheduler.Job {
     public String resultSummary() {
         return "processed=" + processed
             + " total="
-            + progress.snapshot().rows
+            + progress.rows()
             + " placedActions="
             + executor.placedActions
             + " satisfiedOnCheck="
@@ -493,8 +493,7 @@ public final class BuildJob implements JobScheduler.Job {
                 return JobStep.CONTINUE;
             }
             if (exhausted) {
-                RoundProgress.Snapshot completion = progress.snapshot();
-                closeReason = completion.completed == completion.rows && problems == 0
+                closeReason = progress.rows() == progress.completed() && problems == 0
                     ? CloseReason.COMPLETED : CloseReason.PARTIAL;
                 stop();
                 return JobStep.CONTINUE;

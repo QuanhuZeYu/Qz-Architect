@@ -24,8 +24,7 @@ public final class ConstructionMaterials implements BuildJob.Materials {
         for (ConstructionData.Material item : items) {
             MaterialContainer.Key key = identities.apply(item);
             MaterialContainer.Entry prior = totals.get(key.key);
-            if (prior != null && (!prior.item.identity.equals(key.identity) || prior.item.damage != key.damage
-                || !java.util.Arrays.equals(prior.item.tag(), key.tag())))
+            if (prior != null && !prior.item.sameIdentity(key))
                 throw new IllegalArgumentException("材料精确身份冲突");
             totals.put(
                 key.key,
@@ -41,8 +40,7 @@ public final class ConstructionMaterials implements BuildJob.Materials {
         for (MaterialContainer.Entry entry : need.values()) {
             MaterialContainer.Entry stored = container.entry(entry.item.key);
             if (stored == null || stored.count < entry.count) return false;
-            if (!stored.item.identity.equals(entry.item.identity) || stored.item.damage != entry.item.damage
-                || !java.util.Arrays.equals(stored.item.tag(), entry.item.tag()))
+            if (!stored.item.sameIdentity(entry.item))
                 throw new IllegalArgumentException("材料容器身份冲突");
         }
         return true;
@@ -63,10 +61,7 @@ public final class ConstructionMaterials implements BuildJob.Materials {
             refund = collect(outcome.returned);
         for (MaterialContainer.Entry usage : used.values()) {
             MaterialContainer.Entry debit = debited.get(usage.item.key);
-            if (debit == null || usage.count > debit.count
-                || !debit.item.identity.equals(usage.item.identity)
-                || debit.item.damage != usage.item.damage
-                || !java.util.Arrays.equals(debit.item.tag(), usage.item.tag()))
+            if (debit == null || usage.count > debit.count || !debit.item.sameIdentity(usage.item))
                 throw new IllegalArgumentException("实际用量超出预扣");
         }
         for (MaterialContainer.Entry debit : debited.values()) {
