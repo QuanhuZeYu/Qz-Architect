@@ -92,10 +92,7 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     private static final Set<Class<?>> INSTALLED_PROVIDERS = new HashSet<>();
     private static final Set<ClassLoader> INSTALLED_LOADERS = new HashSet<>();
     private static IllegalStateException providerFailure;
-    private static boolean installingProviders;
-    private static String installingProvider;
-    private static List<Contribution<Capability>> pendingCapabilities;
-    private static List<Contribution<InputMapper>> pendingInputs;
+    private static ProviderInstallation installation;
     private static long observedRegistrations = -1, publishedRevision;
     private static List<Long> observedInputRevisions = Collections.emptyList();
     private final ContentRegistry<Capability> registry;
@@ -129,44 +126,25 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     }
 
     public static synchronized void register(String identity, String provider, String replaces, Capability capability) {
-        if (installingProviders) {
-            // 同一提供者连续刷新尚未发布的能力时，保留原替换前驱，避免虚假的并行贡献。
-            if (java.util.Objects.equals(provider, replaces)) {
-                List<Contribution<Capability>> declared = new ArrayList<>();
-                for (Contribution<Capability> contribution : pendingCapabilities)
-                    if (contribution.identity.equals(identity)) declared.add(contribution);
-                List<Contribution<Capability>> ordered = orderContributions(LIVE, declared);
-                if (!ordered.isEmpty()) {
-                    Contribution<Capability> previous = ordered.get(ordered.size() - 1);
-                    if (previous.provider.equals(provider)) {
-                        int index = pendingCapabilities.indexOf(previous);
-                        pendingCapabilities.set(index, new Contribution<>(identity, provider, previous.replaces, capability, installingProvider));
-                        return;
-                    }
-                }
-            }
-            pendingCapabilities.add(new Contribution<>(identity, provider, replaces, capability, installingProvider));
-        } else {
+        if (installation == null) {
             LIVE.register(identity, provider, replaces, capability);
+        } else {
+            installation.registerCapability(identity, provider, replaces, capability);
         }
     }
 
     /** 无装配副作用的所有者观察；首次装配期间仅预览该身份已声明的替换链。 */
     public static synchronized String provider(String identity) {
-        if (!installingProviders) return LIVE.provider(identity);
-        List<Contribution<Capability>> declared = new ArrayList<>();
-        for (Contribution<Capability> contribution : pendingCapabilities)
-            if (contribution.identity.equals(identity)) declared.add(contribution);
-        List<Contribution<Capability>> ordered = orderContributions(LIVE, declared);
-        return ordered.isEmpty() ? LIVE.provider(identity) : ordered.get(ordered.size() - 1).provider;
+        Contribution<Capability> latest = installation == null ? null : installation.latestCapability(identity);
+        return latest == null ? LIVE.provider(identity) : latest.provider;
     }
 
     public static synchronized void registerInput(String identity, String provider, String replaces,
         InputMapper mapper) {
-        if (installingProviders) {
-            pendingInputs.add(new Contribution<>(identity, provider, replaces, mapper, installingProvider));
-        } else {
+        if (installation == null) {
             INPUTS.register(identity, provider, replaces, mapper);
+        } else {
+            installation.inputs.add(new Contribution<>(identity, provider, replaces, mapper, installation.source));
         }
     }
 
@@ -179,40 +157,68 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     /** 同一提供者类型只安装一次；装配失败锁存，后续快照不得发布部分注册结果。 */
     public static synchronized void installProviders(ClassLoader loader) {
         if (providerFailure != null) throw providerFailure;
-        if (installingProviders) {
-            providerFailure = new IllegalStateException("语义提供者装配期间请求快照或递归装配：" + installingProvider);
+        if (installation != null) {
+            providerFailure = new IllegalStateException("语义提供者装配期间请求快照或递归装配：" + installation.source);
             throw providerFailure;
         }
         java.util.Objects.requireNonNull(loader);
         if (INSTALLED_LOADERS.contains(loader)) return;
-        installingProviders = true;
-        pendingCapabilities = new ArrayList<>();
-        pendingInputs = new ArrayList<>();
+        ProviderInstallation pending = new ProviderInstallation();
+        installation = pending;
         Set<Class<?>> discovered = new HashSet<>();
-        installingProvider = "ServiceLoader(" + loader + ")";
+        pending.source = "ServiceLoader(" + loader + ")";
         try {
             for (ContentSemanticsProvider provider : ServiceLoader.load(ContentSemanticsProvider.class, loader)) {
-                installingProvider = provider.getClass().getName();
+                pending.source = provider.getClass().getName();
                 if (INSTALLED_PROVIDERS.contains(provider.getClass()) || !discovered.add(provider.getClass())) continue;
                 provider.install();
                 if (providerFailure != null) throw providerFailure;
             }
-            // 两个职责先全部解析与验证，再统一更新正式注册表，发现顺序不决定替换前驱。
-            List<Contribution<Capability>> capabilities = orderContributions(LIVE, pendingCapabilities);
-            List<Contribution<InputMapper>> inputs = orderContributions(INPUTS, pendingInputs);
-            applyContributions(LIVE, capabilities);
-            applyContributions(INPUTS, inputs);
+            pending.publish();
             INSTALLED_PROVIDERS.addAll(discovered);
             INSTALLED_LOADERS.add(loader);
         } catch (RuntimeException | Error failure) {
             if (providerFailure == null) providerFailure = new IllegalStateException(
-                "语义提供者装配失败：" + installingProvider, failure);
+                "语义提供者装配失败：" + pending.source, failure);
             throw providerFailure;
         } finally {
-            pendingCapabilities = null;
-            pendingInputs = null;
-            installingProvider = null;
-            installingProviders = false;
+            installation = null;
+        }
+    }
+
+    /** 一次服务装配共同持有来源与两种待发布贡献，正式注册仍归各自注册表。 */
+    private static final class ProviderInstallation {
+        private final List<Contribution<Capability>> capabilities = new ArrayList<>();
+        private final List<Contribution<InputMapper>> inputs = new ArrayList<>();
+        private String source;
+
+        Contribution<Capability> latestCapability(String identity) {
+            List<Contribution<Capability>> declared = new ArrayList<>();
+            for (Contribution<Capability> contribution : capabilities)
+                if (contribution.identity.equals(identity)) declared.add(contribution);
+            List<Contribution<Capability>> ordered = orderContributions(LIVE, declared);
+            return ordered.isEmpty() ? null : ordered.get(ordered.size() - 1);
+        }
+
+        void registerCapability(String identity, String provider, String replaces, Capability capability) {
+            // 刷新尚未发布的贡献时保留原替换前驱。
+            if (java.util.Objects.equals(provider, replaces)) {
+                Contribution<Capability> latest = latestCapability(identity);
+                if (latest != null && latest.provider.equals(provider)) {
+                    capabilities.set(capabilities.indexOf(latest),
+                        new Contribution<>(identity, provider, latest.replaces, capability, source));
+                    return;
+                }
+            }
+            capabilities.add(new Contribution<>(identity, provider, replaces, capability, source));
+        }
+
+        void publish() {
+            // 两种职责均先验证，再更新正式注册表。
+            List<Contribution<Capability>> orderedCapabilities = orderContributions(LIVE, capabilities);
+            List<Contribution<InputMapper>> orderedInputs = orderContributions(INPUTS, inputs);
+            applyContributions(LIVE, orderedCapabilities);
+            applyContributions(INPUTS, orderedInputs);
         }
     }
 
