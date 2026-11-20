@@ -27,4 +27,32 @@ implementation("asia.quanhuzeyu.architect:core:<版本>")
 
 通用方向与姿态使用 [SpatialState](src/main/java/club/heiqi/qz_architect/core/space/SpatialState.java)。库存施工使用 [InventoryConstruction](src/main/java/club/heiqi/qz_architect/core/construction/InventoryConstruction.java) 的 `qz:construction_inventory`；外来库存附件由适配器通过 `registerInput` 映射，值树中的 `inventory` 表达库存，施工准备按实际主体补充 `owner`。通用库存材料解算见 [InventoryMaterialDemand](src/main/java/club/heiqi/qz_architect/core/material/InventoryMaterialDemand.java)。宿主自行声明现场 `replaceable` 和来源语义缺口。
 
-正式记录身份、字段、PNG 格式和存储布局沿用已有数据。源码入口见[维护入口](docs/README.md)，跨仓合同见[独立适配规格](docs/superpowers/specs/2026-11-04-independent-adapters-design.md)。
+## 跨仓合同
+
+| 仓库 | 职责与依赖 |
+| --- | --- |
+| Qz-Architect | 纯 Java 核心，独立 Maven 制品，仅依赖 Java 标准库 |
+| [Qz-Architect-Minecraft](../Qz-Architect-Minecraft/) | Minecraft 1.7.10／Forge 宿主、原版内容、客户端与 UILib 工作台，主 Mod 身份 `qz_architect`，依赖核心 |
+| [Qz-Architect-GTNH](../Qz-Architect-GTNH/) | GTNH 2.9.0 内容适配，Mod 身份 `qz_architect_gtnh`，依赖核心与 Minecraft 公开宿主接口 |
+
+各仓独立 Git 与构建，经明确版本的 Maven 制品消费上游；核心和宿主保持上述单向依赖，UILib 版本由宿主选择。自有代码统一 MIT，保留第三方许可；生产制品为 Java8 bytecode，桌面入口使用 Java21。
+
+ContentRegistry 保留职责、精确身份、provider／replaces、revision 与不可变快照。纯语义扩展独立于目标 Mod 的安装状态；宿主扩展由 Minecraft 生命周期发现，分别向捕获、宿主编码、材料、施工与外观入口贡献能力。第三方检测、版本约束及反射归 GTNH，客户端能力只在客户端阶段加载。宿主统一消费扩展结果，复用既有安装回执、批量更新、外观网格与 UILib 能力；注册冲突和非预期初始化错误携带提供者上下文上抛，目标缺席与能力不足沿所属职责反馈。
+
+保留现有公开类型中无需更名的包名、主 Mod 身份、蓝图记录身份与字段、合同字符串、PNG 格式和存档布局。适配器负责内容身份、宿主数值编码与具体安装规则；各内容族按实际支持能力反馈覆盖范围。
+
+按核心 → Minecraft → GTNH 顺序构建。核对核心制品依赖、纯语义在缺少 Minecraft 与目标 Mod 时的装载，以及宿主独立完成原版装配；实机结论对应当前制品和游戏组合。
+
+## 维护入口
+
+核心语义独立于宿主；预览、材料与施工共享目标解释；流式工作集保持有界，宿主操作遵守所属线程。
+
+| 职责 | 源码入口 |
+| --- | --- |
+| 正式语义与扩展 | [ContentSemantics](src/main/java/club/heiqi/qz_architect/core/content/ContentSemantics.java)、[ContentSemanticsProvider](src/main/java/club/heiqi/qz_architect/core/content/ContentSemanticsProvider.java)、[ContentRegistry](src/main/java/club/heiqi/qz_architect/core/content/ContentRegistry.java) |
+| 方向与姿态 | [SpatialState](src/main/java/club/heiqi/qz_architect/core/space/SpatialState.java)、[SpatialTransform](src/main/java/club/heiqi/qz_architect/core/space/SpatialTransform.java) |
+| 材料与库存 | [MaterialDemandResolver](src/main/java/club/heiqi/qz_architect/core/material/MaterialDemandResolver.java)、[InventoryMaterialDemand](src/main/java/club/heiqi/qz_architect/core/material/InventoryMaterialDemand.java)、[InventoryConstruction](src/main/java/club/heiqi/qz_architect/core/construction/InventoryConstruction.java) |
+| 静态／动态施工与进度 | [ConstructionCapability](src/main/java/club/heiqi/qz_architect/core/construction/ConstructionCapability.java)、[ConstructionExecution](src/main/java/club/heiqi/qz_architect/core/construction/ConstructionExecution.java)、[CompletionPages](src/main/java/club/heiqi/qz_architect/storage/construction/CompletionPages.java) |
+| 二进制与 PNG 流式存储 | [BodyReader](src/main/java/club/heiqi/qz_architect/storage/binary/BodyReader.java)、[BodyWriter](src/main/java/club/heiqi/qz_architect/storage/binary/BodyWriter.java)、[PngCardReader](src/main/java/club/heiqi/qz_architect/storage/png/PngCardReader.java) |
+
+协作边界见 [AGENTS.md](AGENTS.md)。
