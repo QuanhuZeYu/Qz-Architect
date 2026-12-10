@@ -19,7 +19,7 @@ jobs:
     steps:
       - name: Checkout core
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - name: Verify
         uses: ./.github/actions/verify
-        with:
-          version: 0.0.0-ci+${{ github.sha }}

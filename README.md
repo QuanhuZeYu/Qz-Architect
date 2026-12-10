@@ -6,11 +6,12 @@ Minecraft 1.7.10／Forge 宿主与客户端位于 [Qz-Architect-Minecraft](../Qz
 
 ## 构建与消费
 
-版本由显式 `-ParchitectVersion=<版本>` 指定，缺省取当前 Git 提交的 12 位短哈希。开发中改变制品内容时使用新的显式版本；完成提交后可使用对应提交版本。
+自身版本统一由 Git 派生：精确数字 tag 使用 tag 名，后续提交带距离与哈希，dirty 构建附内容指纹；无数字 tag 使用 `0.0.0-dev-g<sha>`。`versionInfo` 显示实际值，`architectVersion` 与环境版本覆盖已废除。正式发布先执行 `verifyReleaseVersion -PreleaseTag=<tag>`，要求 clean、精确 annotated 数字 tag。上游依赖版本由各消费仓独立声明。
 
 ```text
 ./gradlew build
-./gradlew publishWorkspace -ParchitectVersion=<版本> -ParchitectPublicationRepository=<Maven URI>
+./gradlew versionInfo
+./gradlew publishWorkspace -ParchitectPublicationRepository=<Maven URI>
 ```
 
 发布坐标为 `asia.quanhuzeyu.architect:core:<版本>`，包含生产 Jar、sources Jar 与 POM；缺省发布目录为 `build/maven`。Gradle 消费方添加相同 Maven URI，并声明：

@@ -1,4 +1,4 @@
 jdk:
   - openjdk25
 install:
-  - ./gradlew build publishToMavenLocal -ParchitectVersion=$VERSION
+  - ./gradlew build publishToMavenLocal

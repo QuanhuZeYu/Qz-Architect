@@ -4,11 +4,7 @@ plugins {
 }
 
 group = "asia.quanhuzeyu.architect"
-version = providers.gradleProperty("architectVersion").orElse(providers.provider {
-    providers.exec {
-        commandLine("git", "rev-parse", "--short=12", "HEAD")
-    }.standardOutput.asText.get().trim()
-}).get()
+apply(from = "gradle/git-version.gradle")
 
 base { archivesName.set("core") }
 
@@ -48,8 +44,9 @@ publishing {
     repositories {
         maven {
             name = "Workspace"
-            url = uri(providers.gradleProperty("architectPublicationRepository")
-                .orElse(layout.buildDirectory.dir("maven").map { it.asFile.toURI().toString() }).get())
+            // 工作站通过 init 注入项目属性，发布目录也读取同一入口。
+            url = uri(findProperty("architectPublicationRepository")?.toString()
+                ?: layout.buildDirectory.dir("maven").get().asFile.toURI().toString())
         }
     }
 }

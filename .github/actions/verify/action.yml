@@ -1,10 +1,16 @@
 name: Verify
-description: 构建独立核心并验证工作区 Maven 发布
+description: 使用 Gradle Git 版本构建独立核心并验证工作区 Maven 发布
 
 inputs:
+  release-tag:
+    description: 正式发布目标 tag；提供时先执行 verifyReleaseVersion
+    required: false
+    default: ''
+
+outputs:
   version:
-    description: 本次核心制品的明确版本
-    required: true
+    description: Gradle versionInfo 返回的实际构建版本
+    value: ${{ steps.build-version.outputs.version }}
 
 runs:
   using: composite
@@ -21,8 +27,22 @@ runs:
     - name: Grant execute permission for gradlew
       shell: bash
       run: chmod +x gradlew
-    - name: Build and publish core
+    - name: 读取 Gradle 实际版本并预检发布
+      id: build-version
       shell: bash
       env:
-        ARCHITECT_VERSION: ${{ inputs.version }}
-      run: ./gradlew --build-cache --stacktrace build publishWorkspace "-ParchitectVersion=${ARCHITECT_VERSION}"
+        RELEASE_TAG: ${{ inputs.release-tag }}
+      run: |
+        set -euo pipefail
+        if [[ -n "${RELEASE_TAG}" ]]; then
+          ./gradlew --console=plain --stacktrace verifyReleaseVersion "-PreleaseTag=${RELEASE_TAG}"
+        fi
+        GIT_VERSION="$(./gradlew --console=plain --quiet versionInfo | sed -n 's/^QZ_VERSION=//p')"
+        test -n "${GIT_VERSION}"
+        printf 'GIT_VERSION=%s\n' "${GIT_VERSION}" >> "${GITHUB_ENV}"
+        printf 'version=%s\n' "${GIT_VERSION}" >> "${GITHUB_OUTPUT}"
+        printf '构建版本：%s\n' "${GIT_VERSION}"
+
+    - name: Build and publish core
+      shell: bash
+      run: ./gradlew --build-cache --stacktrace build publishWorkspace

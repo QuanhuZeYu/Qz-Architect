@@ -1,17 +1,4 @@
-# 发布 workflow（当前为形态占位，不可用于真实发布）。
-#
-# 现状：本仓无 remote、无 Actions 运行史、未发布，发布渠道与仓库所有权均未确认 —— 因此这里不实现任何发布步骤，
-# 也不写任何 secret / 仓库名 / 渠道凭据（臆造的发布逻辑无法验证，只会冒充「已发布」）。
-#
-# 保留的形态（工作站 发布流程.md §3 两条硬约束）：
-# 1) 发布必须显式手动触发：workflow_dispatch + 输入 tag + 确认短语 `PUBLISH <tag>`；
-#    不使用 tag push 之类隐式触发，误打 tag 不产生任何发布副作用（§1 阶段 4、§6）。
-# 2) 发布必须自证：与分支 CI 共用 ./.github/actions/verify（build / publishWorkspace），
-#    不再要求 tag 提交恰好有一轮成功分支 CI（§3 D1），也不靠外部门禁背书。
-# tag 名即版本（无 v 前缀），通过 architectVersion 显式传入。被引用的 workflow 文件
-# 必须已包含在该 tag 指向的提交里。
-#
-# 待办（渠道与所有权确认后）：在 Verify 之后补真实发布步骤，并删除末尾「发布渠道未配置」守卫步骤。
+# 发布渠道尚未配置；共用 verify action 先验证精确 annotated tag，再构建。
 name: Release (not configured)
 
 on:
@@ -38,17 +25,13 @@ jobs:
     env:
       TAG: ${{ inputs.tag }}
     steps:
-      - name: 校验确认短语与 tag 格式
+      - name: 校验确认短语
         shell: bash
         env:
           CONFIRMATION: ${{ inputs.confirmation }}
         run: |
           set -euo pipefail
           test "${CONFIRMATION}" = "PUBLISH ${TAG}"
-          if [[ ! "${TAG}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
-            echo "invalid tag format: ${TAG}" >&2
-            exit 1
-          fi
 
       - name: Checkout 指定 tag 的不可变代码
         uses: actions/checkout@v5
@@ -57,21 +40,10 @@ jobs:
           fetch-depth: 0
           submodules: recursive
 
-      - name: 校验 tag 为 annotated 且指向本次 checkout 的提交
-        shell: bash
-        run: |
-          set -euo pipefail
-          TAG_OBJECT="$(git rev-parse "refs/tags/${TAG}")"
-          TAG_COMMIT="$(git rev-parse "refs/tags/${TAG}^{}")"
-          test "$(git cat-file -t "${TAG_OBJECT}")" = "tag"
-          test "$(git rev-parse HEAD)" = "${TAG_COMMIT}"
-          echo "TAG_OBJECT=${TAG_OBJECT}" >> "${GITHUB_ENV}"
-          echo "TAG_COMMIT=${TAG_COMMIT}" >> "${GITHUB_ENV}"
-
       - name: Verify
         uses: ./.github/actions/verify
         with:
-          version: ${{ inputs.tag }}
+          release-tag: ${{ inputs.tag }}
 
       - name: 发布渠道未配置（守卫步骤）
         # 刻意失败：本 run 只产出「该 tag 提交可构建」的验证证据，不代表已发布；
