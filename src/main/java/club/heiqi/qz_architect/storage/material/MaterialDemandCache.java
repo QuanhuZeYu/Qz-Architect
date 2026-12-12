@@ -478,7 +478,7 @@ public final class MaterialDemandCache implements AutoCloseable {
         }
     }
 
-    private static final class Stamp {
+    static final class Stamp {
 
         final Object key;
         final long size;

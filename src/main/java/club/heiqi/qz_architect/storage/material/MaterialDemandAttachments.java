@@ -105,6 +105,11 @@ final class MaterialDemandAttachments {
         return selected;
     }
 
+    /** advance 返回结果后仍保留该条索引坐标；即使能力不要求投影，正文也已核对归属。 */
+    void locate(MaterialUseScan.Match scan) {
+        scan.at(x, y, z);
+    }
+
     private static long recordBytes(ContentRecord value) {
         return 256L + 2L * (value.contract.length() + value.ref.partition.length()) + value.value.memoryBytes();
     }

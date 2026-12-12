@@ -49,6 +49,7 @@ final class MaterialDemandComputation implements AutoCloseable {
         new club.heiqi.qz_architect.storage.construction.EntityTargetPreparation(false);
     private long selectingX, selectingY, selectingZ;
     private final MaterialDemandRows rows;
+    private final MaterialUseScan.Match use;
     private final BooleanSupplier active;
     private final Map<RecordRef, Resolution> entries = new LinkedHashMap<>();
     final long totalCells, totalExtras;
@@ -60,7 +61,9 @@ final class MaterialDemandComputation implements AutoCloseable {
     private boolean bodyClosed, complete;
 
     private MaterialDemandComputation(BodyReader body, MaterialDemandResolver.Snapshot resolver,
-        MaterialDemandRows rows, BooleanSupplier active, Path directory, MaterialDemandResolver.Selection selection) {
+        MaterialDemandRows rows, BooleanSupplier active, Path directory, MaterialDemandResolver.Selection selection,
+        MaterialUseScan.Match use) {
+        this.use = use;
         this.selection = selection;
         this.directory = directory;
         this.body = body;
@@ -74,10 +77,16 @@ final class MaterialDemandComputation implements AutoCloseable {
 
     static MaterialDemandComputation open(Path card, BlueprintIdentity identity, Path directory,
         MaterialDemandResolver.Snapshot resolver, BooleanSupplier active, MaterialDemandResolver.Selection selection) throws IOException {
+        return open(card, identity, directory, resolver, active, selection, null);
+    }
+
+    static MaterialDemandComputation open(Path card, BlueprintIdentity identity, Path directory,
+        MaterialDemandResolver.Snapshot resolver, BooleanSupplier active, MaterialDemandResolver.Selection selection,
+        MaterialUseScan.Match use) throws IOException {
         BodyReader body = PngCardReader.openBody(card, identity, active, 0);
-        MaterialDemandRows rows = new MaterialDemandRows(directory, active);
+        MaterialDemandRows rows = use == null ? new MaterialDemandRows(directory, active) : null;
         try {
-            return new MaterialDemandComputation(body, resolver, rows, active, directory, selection);
+            return new MaterialDemandComputation(body, resolver, rows, active, directory, selection, use);
         } catch (RuntimeException | Error failure) {
             try {
                 body.close();
@@ -85,7 +94,7 @@ final class MaterialDemandComputation implements AutoCloseable {
                 failure.addSuppressed(cleanup);
             }
             try {
-                rows.close();
+                if (rows != null) rows.close();
             } catch (IOException cleanup) {
                 failure.addSuppressed(cleanup);
             }
@@ -118,7 +127,7 @@ final class MaterialDemandComputation implements AutoCloseable {
         try {
             while (!complete && work.available()) {
                 check();
-                if (rows.hasWork()) {
+                if (rows != null && rows.hasWork()) {
                     rows.advance(work);
                     complete = rows.finished();
                     if (rows.hasWork()) break;
@@ -143,11 +152,16 @@ final class MaterialDemandComputation implements AutoCloseable {
 
     private boolean emitRow(MaterialDemandWork work) throws IOException {
         if (pendingIndex == pendingRows.size()) {
+            if (use != null) use.endUnit();
             pendingRows = null;
             pendingIndex = 0;
             return true;
         }
         if (!work.take()) return false;
+        if (use != null) {
+            complete = use.accept(pendingRows.get(pendingIndex++));
+            return true;
+        }
         // 缓冲已满时 add 仅申请归并；当前行仍由本单元持有。
         if (rows.add(pendingRows.get(pendingIndex))) pendingIndex++;
         return true;
@@ -168,7 +182,8 @@ final class MaterialDemandComputation implements AutoCloseable {
         closeBody();
         entries.clear();
         cacheBytes = 0;
-        rows.finish();
+        if (use != null) complete = true;
+        else rows.finish();
         return true;
     }
 
@@ -222,6 +237,7 @@ final class MaterialDemandComputation implements AutoCloseable {
         if (processedExtras >= body.attachmentCount()) return advanceEntity(deadline);
         Resolution selected = attachmentPreparation.advance(body, MAX_GROUP_BYTES, deadline);
         if (selected == null) return false;
+        if (use != null) attachmentPreparation.locate(use);
         accept(selected);
         processedExtras++;
         return true;
@@ -276,6 +292,7 @@ final class MaterialDemandComputation implements AutoCloseable {
             if (prepared.minimum > MAX_GROUP_BYTES) return rejectEntity();
             if (prepared.targets.isEmpty()) return false;
             ConstructionData.Target target = prepared.targets.get(0);
+            if (use != null) use.at(target.x, target.y, target.z);
             selectingExtraUnit = new Unit(selectingExtra, Collections.emptyList(), target);
             selectingExtraBytes = prepared.bytes;
         }
@@ -356,7 +373,7 @@ final class MaterialDemandComputation implements AutoCloseable {
             failure = error;
         }
         try {
-            rows.close();
+            if (rows != null) rows.close();
         } catch (IOException error) {
             if (failure == null) failure = error;
             else failure.addSuppressed(error);
@@ -390,6 +407,8 @@ final class MaterialDemandComputation implements AutoCloseable {
     }
 
     private void entry(long x, long y, long z, RecordRef ref, ContentRecord decoded) throws IOException {
+        // 总需单元的全部行消费完才读取下一格；命中缓存、跨片准备和组合叶均保留实际格位。
+        if (use != null) use.at(x, y, z);
         Resolution cached = selection == null ? entries.get(ref) : null;
         if (cached != null) {
             accept(cached);
