@@ -39,7 +39,7 @@ public final class PngCardRewriter {
         }
     }
 
-    private static void atomicReplace(Path staged, Path target) throws IOException {
+    public static void atomicReplace(Path staged, Path target) throws IOException {
         try {
             Files.move(staged, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException | RuntimeException error) {

@@ -3,7 +3,8 @@ package club.heiqi.qz_architect.storage.png;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
-import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Iterator;
@@ -20,7 +21,10 @@ import club.heiqi.qz_architect.storage.binary.ValueCodec;
 /** 根据定位头按需读取本体，逐段校验边界与 CRC。 */
 public final class PngCardReader implements BodyByteSource {
 
-    private final RandomAccessFile file;
+    private final Path path;
+    private FileChannel file;
+    private boolean intermittent;
+    private final ByteBuffer header = ByteBuffer.allocate(8);
     private final java.util.function.BooleanSupplier active;
     private BlueprintIdentity identity;
     private String name, world;
@@ -47,7 +51,8 @@ public final class PngCardReader implements BodyByteSource {
 
     public PngCardReader(Path path, java.util.function.BooleanSupplier active) throws IOException {
         this.active = java.util.Objects.requireNonNull(active);
-        file = new RandomAccessFile(path.toFile(), "r");
+        this.path = path;
+        file = FileChannel.open(path);
         try {
             scan();
         } catch (IOException | RuntimeException | Error e) {
@@ -66,6 +71,17 @@ public final class PngCardReader implements BodyByteSource {
      */
     public static PngCardReader openStreaming(Path path, java.util.function.BooleanSupplier active) throws IOException {
         return new PngCardReader(path, active);
+    }
+
+    /**
+     * 长寿命预览由 SharedContentAccess 在每次读取前后核验版本。Windows 不允许替换仍有打开句柄的文件，
+     * 因此只在段缓存未命中时重新打开；普通连续消费仍使用同一只读通道。
+     */
+    public static PngCardReader openShared(Path path, java.util.function.BooleanSupplier active) throws IOException {
+        PngCardReader card = new PngCardReader(path, active);
+        card.file.close();
+        card.intermittent = true;
+        return card;
     }
 
     /** 核对头部身份后交出本体读取权；目录或身份失败时由此释放文件。 */
@@ -129,19 +145,33 @@ public final class PngCardReader implements BodyByteSource {
         }
     }
 
+    private void readFully(ByteBuffer target) throws IOException {
+        while (target.hasRemaining()) {
+            if (file.read(target) < 0) throw new java.io.EOFException("卡片数据提前结束");
+        }
+    }
+
+    private ByteBuffer header(int bytes) throws IOException {
+        header.clear();
+        header.limit(bytes);
+        readFully(header);
+        header.flip();
+        return header;
+    }
+
     private void scan() throws IOException {
-        if (file.readLong() != PngCardWriter.PNG_SIGNATURE) throw new IOException("不是 PNG 文件");
+        if (header(8).getLong() != PngCardWriter.PNG_SIGNATURE) throw new IOException("不是 PNG 文件");
         boolean imageData = false, imageDataEnded = false, paletteSeen = false;
         long imageBytes = 0;
         while (true) {
             checkActive();
-            int length = file.readInt();
+            int length = header(8).getInt();
             byte[] typeBytes = new byte[4];
-            file.readFully(typeBytes);
+            header.get(typeBytes);
             String type = new String(typeBytes, StandardCharsets.US_ASCII);
             for (byte c : typeBytes)
                 if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) throw new IOException("非法 PNG 块类型");
-            if ((typeBytes[2] & 32) != 0 || length < 0 || length > file.length() - file.getFilePointer() - 4)
+            if ((typeBytes[2] & 32) != 0 || length < 0 || length > file.size() - file.position() - 4)
                 throw new IOException("非法 PNG 块边界");
             if (image == null && !type.equals("IHDR")) throw new IOException("IHDR 必须为首块");
             if (imageData && !type.equals("IDAT")) imageDataEnded = true;
@@ -169,7 +199,7 @@ public final class PngCardReader implements BodyByteSource {
                 throw new OrdinaryPngException();
             } else if ((typeBytes[0] & 32) == 0) throw new IOException("未知 PNG 关键块：" + type);
             if (!type.equals("qzHd") && !type.equals("IHDR")) {
-                file.seek(file.getFilePointer() + length + 4L);
+                file.position(file.position() + length + 4L);
                 continue;
             }
             byte[] metadata = new byte[length];
@@ -213,11 +243,11 @@ public final class PngCardReader implements BodyByteSource {
         while (used < length) {
             checkActive();
             int n = Math.min(64 * 1024, length - used);
-            file.readFully(bytes, used, n);
+            readFully(ByteBuffer.wrap(bytes, used, n));
             crc.update(bytes, used, n);
             used += n;
         }
-        if (file.readInt() != (int) crc.getValue())
+        if (header(4).getInt() != (int) crc.getValue())
             throw new IOException("PNG CRC 错误：" + new String(typeBytes, StandardCharsets.US_ASCII));
     }
 
@@ -234,9 +264,9 @@ public final class PngCardReader implements BodyByteSource {
         name = ValueCodec.readText(in);
         world = ValueCodec.readText(in);
         if (in.available() != 0 || bodyLength < 64
-            || bodyLength > file.length()
+            || bodyLength > file.size()
             || blockSize != PngCardWriter.BLOCK_SIZE
-            || bodyOffset != file.getFilePointer()) throw new IOException("非法卡片定位头");
+            || bodyOffset != file.position()) throw new IOException("非法卡片定位头");
     }
 
     private void checkActive() throws IOException {
@@ -275,7 +305,12 @@ public final class PngCardReader implements BodyByteSource {
             cached.failure = null;
         } else cached = new CachedSegment();
         try {
-            readSegment(segment, cached);
+            if (intermittent) {
+                try (FileChannel input = FileChannel.open(path)) {
+                    file = input;
+                    readSegment(segment, cached);
+                }
+            } else readSegment(segment, cached);
         } catch (IOException e) {
             // 先处理取消；活动读取中的损坏段缓存错误，后续访问复用同一结果。
             checkActive();
@@ -296,11 +331,11 @@ public final class PngCardReader implements BodyByteSource {
             throw new IOException("本体段定位溢出", e);
         }
         int length = (int) Math.min(blockSize, bodyLength - offset);
-        if (position < 0 || position > file.length() - length - 12L) throw new IOException("本体段边界错误：" + segment);
-        file.seek(position);
-        int storedLength = file.readInt();
+        if (position < 0 || position > file.size() - length - 12L) throw new IOException("本体段边界错误：" + segment);
+        file.position(position);
+        int storedLength = header(8).getInt();
         byte[] typeBytes = new byte[4];
-        file.readFully(typeBytes);
+        header.get(typeBytes);
         if (storedLength != length || typeBytes[0] != 'q'
             || typeBytes[1] != 'z'
             || typeBytes[2] != 'B'
@@ -312,6 +347,7 @@ public final class PngCardReader implements BodyByteSource {
 
     @Override
     public void close() throws IOException {
+        intermittent = false;
         segments.clear();
         file.close();
     }

@@ -13,15 +13,25 @@ import club.heiqi.qz_architect.storage.png.PngCardWriter;
 /** 正式文件只在完整卡片封口后公开；打包过程由捕获工作者按响应片推进。 */
 public final class BlueprintLibrary {
 
+    private final BlueprintIndex index;
     private final Path directory;
 
+    /** 独立使用同步打开；游戏会话用共享索引在后台分片完成首次发现。 */
     public BlueprintLibrary(Path directory) throws IOException {
-        this.directory = directory;
+        this(new BlueprintIndex(directory));
+        try (BlueprintIndex.Scan scan = index.scan()) {
+            while (!scan.advance(Long.MAX_VALUE, () -> true)) {}
+        }
+    }
+
+    public BlueprintLibrary(BlueprintIndex index) throws IOException {
+        this.index = index;
+        directory = index.directory();
         Files.createDirectories(directory);
     }
 
     public Path file(UUID id) {
-        return directory.resolve(id + ".png");
+        return index.file(id);
     }
 
     public Publication beginPublish(Path body, CaptureRequest request) throws IOException {
@@ -43,12 +53,14 @@ public final class BlueprintLibrary {
     public final class Publication implements java.io.Closeable {
 
         private final Path staged;
+        private final String name;
         private final PngCardWriter.WriteSession writer;
         private BlueprintIdentity published;
         private boolean closed;
 
         private Publication(Path body, CaptureRequest request) throws IOException {
-            staged = Files.createTempFile(directory, ".capture-", ".png");
+            name = request.name;
+            staged = Files.createTempFile(directory, ".capture-", ".tmp");
             try {
                 writer = new PngCardWriter.WriteSession(body, staged, request);
             } catch (IOException | RuntimeException error) {
@@ -81,15 +93,19 @@ public final class BlueprintLibrary {
                     .isInterrupted())
                 return null;
             BlueprintIdentity identity = writer.identity();
-            synchronized (BlueprintLibrary.this) {
+            synchronized (index) {
                 if (!active.getAsBoolean()) return null;
-                Path target = file(identity.id);
-                if (Files.exists(target)) {
-                    try (PngCardReader existing = PngCardReader.openStreaming(target, active)) {
-                        if (!existing.identity()
-                            .equals(identity)) throw new IOException("同 UUID 不同本体，拒绝覆盖");
+                BlueprintIndex.Entry entry = index.find(identity.id);
+                if (entry != null) {
+                    if (!identity.equals(entry.identity)) throw new IOException("同 UUID 不同本体，拒绝覆盖");
+                    try (PngCardReader existing = PngCardReader.openStreaming(entry.file, active)) {
+                        if (!existing.identity().equals(identity)) throw new IOException("蓝图身份已变化，请刷新列表");
                     }
-                } else Files.move(staged, target);
+                } else {
+                    Path target = BlueprintFileName.available(directory, name, identity.id, null);
+                    Files.move(staged, target);
+                    index.published(identity, target, name);
+                }
                 // 重命名之后发布事实已确定；取消不能把已公开文件伪报为取消。
                 published = identity;
             }

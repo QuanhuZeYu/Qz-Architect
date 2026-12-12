@@ -13,6 +13,7 @@ import club.heiqi.qz_architect.core.construction.ConstructionStatus;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
+import club.heiqi.qz_architect.core.library.BlueprintIndex;
 import club.heiqi.qz_architect.core.library.BlueprintSummary;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.qz_architect.core.material.MaterialPreparation;
@@ -167,7 +168,7 @@ public final class SingleplayerSession {
 
     private final Backend backend;
     private final Consumer<Runnable> serverPost, releasePost;
-    private final Path cards;
+    private final BlueprintIndex cards;
     private volatile boolean active = true, ready;
     private volatile String problem = "";
     private volatile club.heiqi.qz_architect.core.instance.InstanceSnapshot instances = club.heiqi.qz_architect.core.instance.InstanceSnapshot
@@ -175,6 +176,11 @@ public final class SingleplayerSession {
     private volatile List<CaptureStatus> captures = Collections.emptyList();
 
     public SingleplayerSession(Path cards, Consumer<Runnable> serverPost, Consumer<Runnable> releasePost,
+        Backend backend) {
+        this(new BlueprintIndex(cards), serverPost, releasePost, backend);
+    }
+
+    public SingleplayerSession(BlueprintIndex cards, Consumer<Runnable> serverPost, Consumer<Runnable> releasePost,
         Backend backend) {
         this.cards = cards;
         this.serverPost = serverPost;
@@ -208,7 +214,7 @@ public final class SingleplayerSession {
     }
 
     public Path cardFile(BlueprintIdentity identity) {
-        return cards.resolve(identity.id + ".png");
+        return cards.file(identity.id);
     }
 
     public void publishInstances(club.heiqi.qz_architect.core.instance.InstanceSnapshot values) {

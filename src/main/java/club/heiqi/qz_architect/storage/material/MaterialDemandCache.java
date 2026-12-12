@@ -154,7 +154,8 @@ public final class MaterialDemandCache implements AutoCloseable {
         String basis = resolver.cacheBasis();
         String key = identity + ":" + basis + ":" + (selection == null ? "total" : selection.key());
         Entry entry = retained ? entries.get(key) : null;
-        if (entry != null && (!entry.stamp.equals(stamp) || entry.resolverRevision != resolver.revision
+        if (entry != null && (!entry.card.equals(card) || !entry.stamp.equals(stamp)
+            || entry.resolverRevision != resolver.revision
             || !entry.resolverBasis.equals(basis))) {
             entries.remove(key);
             entry.dispose();

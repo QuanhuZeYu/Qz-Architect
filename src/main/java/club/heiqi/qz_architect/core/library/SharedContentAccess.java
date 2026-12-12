@@ -108,7 +108,7 @@ public final class SharedContentAccess implements Closeable {
             }
             // 首批局部按需读取，沿用 PNG 的有界段缓存和访问时 CRC；整卡哈希及全量遍历由完整校验负责。
             Generation generation = new Generation();
-            PngCardReader png = PngCardReader.openStreaming(source, () -> !closed && !generation.invalid);
+            PngCardReader png = PngCardReader.openShared(source, () -> !closed && !generation.invalid);
             try {
                 BlueprintIdentity identity = png.identity();
                 BodyReader reader = new BodyReader(png, 256, () -> !closed && !generation.invalid);
