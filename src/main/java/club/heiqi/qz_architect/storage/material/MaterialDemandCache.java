@@ -427,8 +427,18 @@ public final class MaterialDemandCache implements AutoCloseable {
             .toLowerCase(Locale.ROOT);
     }
 
-    private static IllegalArgumentException stale() {
-        return new IllegalArgumentException("材料分页已失效，请重新读取首页");
+    /** 只表示分页所属快照失效；调用方可撤销旧窗口，不能将一般读取失败当作失效重试。 */
+    public static final class StalePage extends IllegalArgumentException {
+
+        private static final long serialVersionUID = 1L;
+
+        private StalePage() {
+            super("材料分页已失效，请重新读取首页");
+        }
+    }
+
+    private static StalePage stale() {
+        return new StalePage();
     }
 
     private static String digest(String query) {
