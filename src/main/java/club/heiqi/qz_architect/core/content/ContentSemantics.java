@@ -458,7 +458,7 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
         Capability capability = registry.find(formal.contract);
         if (ContentRecord.ENTITY.equals(formal.ref.partition) && capability == null) return entity(formal, transform);
         SemanticValue savedBasis = SemanticFields.get(formal.value, "local_basis");
-        int[] basis = savedBasis == null ? new int[] { 1, 2, 3 } : readBasis(savedBasis);
+        int[] basis = savedBasis == null ? null : readBasis(savedBasis);
         if (savedBasis != null) formal = new ContentRecord(
             formal.ref,
             formal.contract,
@@ -526,10 +526,11 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
 
     public Interpretation transform(Interpretation source, SpatialTransform transform) throws IOException {
         if (source.state == null) return source;
-        if (SemanticFields.get(source.state, "pose") != null) {
+        SemanticValue pose = SemanticFields.get(source.state, "pose");
+        if (pose != null) {
             Capability capability = registry.find(source.identity);
             SemanticValue state = capability == null ? SemanticFields.with(source.state, "pose",
-                club.heiqi.qz_architect.core.space.EntityPose.transform(SemanticFields.get(source.state, "pose"), transform))
+                club.heiqi.qz_architect.core.space.EntityPose.transform(pose, transform))
                 : capability.transform(this, source.identity, source.state, transform);
             boolean encoded = state != null;
             if (!encoded) state = SemanticFields.with(source.state, "semantic_gap",
@@ -550,25 +551,35 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
                 source.relations,
                 source.semanticComplete && encoded);
         }
-        int[] old = source.localBasis(), outer = transform.basis(), basis = new int[3];
-        for (int world = 0; world < 3; world++) {
-            int index = Math.abs(outer[world]) - 1;
-            basis[world] = (outer[world] < 0 ? -1 : 1) * old[index];
+        int[] old = source.localBasis();
+        int[] basis;
+        SpatialTransform orientation;
+        if (old[0] == 1 && old[1] == 2 && old[2] == 3) {
+            orientation = transform.orientation();
+            basis = orientation.isTranslation() && old.length == 3 ? old : orientation.basis();
+        } else {
+            basis = transform.basis();
+            for (int world = 0; world < 3; world++) {
+                int axis = basis[world];
+                basis[world] = (axis < 0 ? -1 : 1) * old[Math.abs(axis) - 1];
+            }
+            orientation = SpatialTransform.restore(1, 1, 1, 0, 0, 0, basis);
         }
-        SpatialTransform orientation = SpatialTransform.restore(1, 1, 1, 0, 0, 0, basis);
         SemanticValue state = transformState(source.identity, source.localState, orientation);
-        SemanticValue targetRelations = transformRelations(source.relations, transform),
-            stateRelations = SemanticFields.get(state, "relations");
-        SemanticValue main = SemanticFields.get(stateRelations, "main"),
-            targetMain = SemanticFields.get(targetRelations, "main");
-        if (main != null && targetMain != null && SemanticFields.get(main, "state") != null)
-            targetRelations = SemanticFields.with(
-                targetRelations,
-                "main",
-                SemanticFields.with(targetMain, "state", SemanticFields.get(main, "state")));
-        if (!targetRelations.propertyValues()
-            .isEmpty()) state = SemanticFields.with(state, "relations", targetRelations);
-        List<ContentComponent> components = new ArrayList<>(source.components.size());
+        SemanticValue targetRelations = transformRelations(source.relations, transform);
+        if (!targetRelations.propertyValues().isEmpty()) {
+            SemanticValue main = SemanticFields.get(SemanticFields.get(state, "relations"), "main");
+            SemanticValue mainState = SemanticFields.get(main, "state");
+            SemanticValue targetMain = SemanticFields.get(targetRelations, "main");
+            if (targetMain != null && mainState != null) targetRelations = SemanticFields.with(
+                targetRelations, "main", SemanticFields.with(targetMain, "state", mainState));
+            state = SemanticFields.with(state, "relations", targetRelations);
+        }
+        // 即使姿态恒等，也须先执行所属能力；只有完整结果未变才复用原解释。
+        if (basis == old && state == source.state && targetRelations == source.relations
+            && source.components.isEmpty()) return source;
+        List<ContentComponent> components = source.components.isEmpty() ? Collections.emptyList()
+            : new ArrayList<>(source.components.size());
         for (ContentComponent component : source.components) {
             long[] point = transform.cell(component.x, component.y, component.z);
             components.add(new ContentComponent(component.ref, point[0], point[1], point[2], component.role));
@@ -619,6 +630,7 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
             return SemanticValue.list(children);
         }
         if (value.type != SemanticValue.Type.PROPERTIES) return value;
+        if (value.propertyValues().isEmpty()) return value;
         java.util.Map<String, SemanticValue> fields = new java.util.TreeMap<>(value.propertyValues());
         SemanticValue x = fields.get("x"), y = fields.get("y"), z = fields.get("z");
         if (x != null || y != null || z != null) {

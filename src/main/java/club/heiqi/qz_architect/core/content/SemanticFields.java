@@ -1,7 +1,7 @@
 package club.heiqi.qz_architect.core.content;
 
-import java.util.ArrayList;
 import java.util.Map;
+import java.util.Objects;
 import java.util.TreeMap;
 
 /** 正式语义字段的不可变更新；来源格式解析留在输入适配器。 */
@@ -30,22 +30,25 @@ public final class SemanticFields {
     }
 
     public static SemanticValue with(SemanticValue value, String key, SemanticValue field) {
-        Map<String, SemanticValue> fields = new TreeMap<>();
+        TreeMap<String, SemanticValue> fields = new TreeMap<>();
         if (value != null && value.type == SemanticValue.Type.PROPERTIES) fields.putAll(value.propertyValues());
-        fields.put(key, field);
-        return value(fields);
+        fields.put(key, Objects.requireNonNull(field));
+        return SemanticValue.ownedProperties(fields);
     }
 
     public static SemanticValue without(SemanticValue value, String... names) {
-        Map<String, SemanticValue> fields = new TreeMap<>(value.propertyValues());
+        TreeMap<String, SemanticValue> fields = new TreeMap<>(value.propertyValues());
         for (String name : names) fields.remove(name);
-        return value(fields);
+        return SemanticValue.ownedProperties(fields);
     }
 
     public static SemanticValue value(Map<String, SemanticValue> fields) {
-        ArrayList<SemanticValue.Property> values = new ArrayList<>();
-        for (Map.Entry<String, SemanticValue> field : fields.entrySet())
-            values.add(SemanticValue.property(field.getKey(), field.getValue()));
-        return SemanticValue.properties(values.toArray(new SemanticValue.Property[0]));
+        TreeMap<String, SemanticValue> copy = new TreeMap<>();
+        for (Map.Entry<String, SemanticValue> field : fields.entrySet()) {
+            String name = Objects.requireNonNull(field.getKey());
+            if (copy.put(name, Objects.requireNonNull(field.getValue())) != null)
+                throw new IllegalArgumentException("重复属性：" + name);
+        }
+        return SemanticValue.ownedProperties(copy);
     }
 }

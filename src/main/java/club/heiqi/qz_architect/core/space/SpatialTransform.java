@@ -18,6 +18,7 @@ public final class SpatialTransform {
     }
 
     private final long[] localAnchor, worldAnchor;
+    private static final long[] ORIGIN = { 0, 0, 0 };
     // 每个世界轴指向一个局部轴，符号表示朝向；恒为带符号的置换。
     private final int[] axes, signs;
 
@@ -29,9 +30,13 @@ public final class SpatialTransform {
     }
 
     public static SpatialTransform identity(long sx, long sy, long sz) {
-        if (sx <= 0 || sy <= 0 || sz <= 0) throw new IllegalArgumentException("非法蓝图尺寸");
-        long[] anchor = { sx / 2, sy / 2, sz / 2 };
+        long[] anchor = center(sx, sy, sz);
         return new SpatialTransform(anchor, anchor.clone(), new int[] { 0, 1, 2 }, new int[] { 1, 1, 1 });
+    }
+
+    private static long[] center(long sx, long sy, long sz) {
+        if (sx <= 0 || sy <= 0 || sz <= 0) throw new IllegalArgumentException("非法蓝图尺寸");
+        return new long[] { sx / 2, sy / 2, sz / 2 };
     }
 
     /** 持久化表示以独立数组返回，每个世界轴映射为 signed(局部轴序号 + 1)。 */
@@ -42,7 +47,7 @@ public final class SpatialTransform {
     public static SpatialTransform restore(long sx, long sy, long sz, long worldX, long worldY, long worldZ,
         int[] basis) {
         if (basis == null || basis.length != 3) throw new IllegalArgumentException("非法轴映射");
-        SpatialTransform base = identity(sx, sy, sz).move(worldX, worldY, worldZ);
+        long[] local = center(sx, sy, sz);
         int[] axes = new int[3], signs = new int[3];
         boolean[] seen = new boolean[3];
         for (int i = 0; i < 3; i++) {
@@ -54,7 +59,20 @@ public final class SpatialTransform {
             axes[i] = axis;
             signs[i] = value > 0 ? 1 : -1;
         }
-        return new SpatialTransform(base.localAnchor, base.worldAnchor, axes, signs);
+        return new SpatialTransform(local, new long[] { worldX, worldY, worldZ }, axes, signs);
+    }
+
+    /** 共同属性只消费绕原点的姿态，位置与组成关系仍使用完整变换。 */
+    public SpatialTransform orientation() {
+        if (localAnchor[0] == 0 && localAnchor[1] == 0 && localAnchor[2] == 0
+            && worldAnchor[0] == 0 && worldAnchor[1] == 0 && worldAnchor[2] == 0) return this;
+        return new SpatialTransform(ORIGIN, ORIGIN, axes, signs);
+    }
+
+    /** 局部正轴在世界中的带符号轴号，编码与 basis 一致，映射方向相反。 */
+    int worldAxis(int local) {
+        int world = axes[0] == local ? 0 : axes[1] == local ? 1 : 2;
+        return signs[world] * (world + 1);
     }
 
     /** 朝向保持来源基底时只包含平移，原始快照复原沿用这一能力边界。 */

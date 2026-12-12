@@ -98,11 +98,23 @@ public final class SemanticValue {
     }
 
     public static SemanticValue properties(Property... values) {
+        if (values.length == 0) return emptyProperties();
         TreeMap<String, SemanticValue> copy = new TreeMap<>();
         for (Property value : values) {
             if (copy.put(value.name, value.value) != null) throw new IllegalArgumentException("重复属性：" + value.name);
         }
-        return new SemanticValue(Type.PROPERTIES, 0, null, null, null, Collections.unmodifiableMap(copy));
+        return ownedProperties(copy);
+    }
+
+    /** 仅接收包内新建且已校验的属性表，交付后不得再持有可写引用。 */
+    static SemanticValue ownedProperties(TreeMap<String, SemanticValue> fields) {
+        if (fields.isEmpty()) return emptyProperties();
+        return new SemanticValue(Type.PROPERTIES, 0, null, null, null, Collections.unmodifiableMap(fields));
+    }
+
+    // 允许共享空表；值对象仍是独立快照，扩展可据此区分新建与沿用的配置。
+    private static SemanticValue emptyProperties() {
+        return new SemanticValue(Type.PROPERTIES, 0, null, null, null, Collections.emptyMap());
     }
 
     public long bits() {

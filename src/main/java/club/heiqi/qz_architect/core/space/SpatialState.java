@@ -15,19 +15,18 @@ import club.heiqi.qz_architect.core.content.SemanticValue;
  */
 public final class SpatialState {
 
-    private static final String[] DIRECTIONS = { "down", "up", "north", "south", "west", "east" };
-    private static final int[][] VECTORS = { { 0, -1, 0 }, { 0, 1, 0 }, { 0, 0, -1 }, { 0, 0, 1 }, { -1, 0, 0 },
-        { 1, 0, 0 } };
+    private static final String[] POSITIVE = { "east", "up", "south" };
+    private static final String[] NEGATIVE = { "west", "down", "north" };
 
     private SpatialState() {}
 
     public static String direction(String name, SpatialTransform transform) {
-        for (int i = 0; i < DIRECTIONS.length; i++) if (DIRECTIONS[i].equals(name)) {
-            int[] v = VECTORS[i];
-            double[] next = transform.direction(v[0], v[1], v[2]);
-            for (int j = 0; j < VECTORS.length; j++)
-                if (next[0] == VECTORS[j][0] && next[1] == VECTORS[j][1] && next[2] == VECTORS[j][2])
-                    return DIRECTIONS[j];
+        for (int axis = 0; axis < POSITIVE.length; axis++) {
+            int world;
+            if (POSITIVE[axis].equals(name)) world = transform.worldAxis(axis);
+            else if (NEGATIVE[axis].equals(name)) world = -transform.worldAxis(axis);
+            else continue;
+            return world > 0 ? POSITIVE[world - 1] : NEGATIVE[-world - 1];
         }
         return null;
     }
@@ -61,56 +60,65 @@ public final class SpatialState {
 
     public static SemanticValue transform(SemanticValue state, SpatialTransform transform) {
         if (state == null || state.type != SemanticValue.Type.PROPERTIES) return null;
-        TreeMap<String, SemanticValue> fields = new TreeMap<>(state.propertyValues());
-        for (String key : new String[] { "facing", "up", "attachment", "rise", "tangent" }) {
-            String value = SemanticFields.text(state, key);
-            if (value != null) {
-                String next = direction(value, transform);
-                if (next == null) return null;
-                fields.put(key, SemanticValue.text(next));
+        // 恒等姿态也要校验方向、规范化面集合与角度；只有实际变更时才复制属性。
+        Map<String, SemanticValue> fields = state.propertyValues();
+        TreeMap<String, SemanticValue> changed = null;
+        for (Map.Entry<String, SemanticValue> field : fields.entrySet()) {
+            String key = field.getKey();
+            SemanticValue value = field.getValue();
+            String text = value.type == SemanticValue.Type.TEXT ? value.text() : null;
+            String next;
+            switch (key) {
+                case "facing":
+                case "up":
+                case "attachment":
+                case "rise":
+                case "tangent":
+                    if (text == null) continue;
+                    next = direction(text, transform);
+                    break;
+                case "axis":
+                case "lever_axis":
+                    if (text == null) continue;
+                    next = axis(text, transform);
+                    break;
+                case "connections":
+                case "caps":
+                case "stem_faces":
+                    if (text == null) continue;
+                    next = faces(text, transform);
+                    break;
+                case "half":
+                    if (text == null) continue;
+                    String vertical = direction("up", transform);
+                    if ("up".equals(vertical)) continue;
+                    if (!"down".equals(vertical)) return null;
+                    next = "top".equals(text) ? "bottom" : "top";
+                    break;
+                case "hinge":
+                    // 铰链是相对直立门面的手性；两半共享直立约束，反射时同时翻转铰链与朝向。
+                    if (!"up".equals(direction("up", transform))) return null;
+                    double[] x = transform.direction(1, 0, 0), z = transform.direction(0, 0, 1);
+                    if (x[0] * z[2] - x[2] * z[0] >= 0) continue;
+                    next = "left".equals(text) ? "right" : "left";
+                    break;
+                case "heading_half_degrees":
+                    if (value.type != SemanticValue.Type.INT || !"up".equals(direction("up", transform))) return null;
+                    double radians = value.bits() * Math.PI / 360;
+                    double[] vector = transform.direction(-Math.sin(radians), 0, Math.cos(radians));
+                    int angle = Math.floorMod((int) Math.round(Math.atan2(-vector[0], vector[2]) * 360 / Math.PI), 720);
+                    if (angle == value.bits()) continue;
+                    if (changed == null) changed = new TreeMap<>(fields);
+                    changed.put(key, SemanticValue.intValue(angle));
+                    continue;
+                default:
+                    continue;
             }
+            if (next == null) return null;
+            if (next.equals(text)) continue;
+            if (changed == null) changed = new TreeMap<>(fields);
+            changed.put(key, SemanticValue.text(next));
         }
-        for (String key : new String[] { "axis", "lever_axis" }) {
-            String value = SemanticFields.text(state, key);
-            if (value != null) {
-                String next = axis(value, transform);
-                if (next == null) return null;
-                fields.put(key, SemanticValue.text(next));
-            }
-        }
-        for (String key : new String[] { "connections", "caps", "stem_faces" }) {
-            String value = SemanticFields.text(state, key);
-            if (value != null) {
-                String next = faces(value, transform);
-                if (next == null) return null;
-                fields.put(key, SemanticValue.text(next));
-            }
-        }
-        String half = SemanticFields.text(state, "half");
-        if (half != null) {
-            String vertical = direction("up", transform);
-            if (!"up".equals(vertical) && !"down".equals(vertical)) return null;
-            if ("down".equals(vertical)) fields.put("half", SemanticValue.text("top".equals(half) ? "bottom" : "top"));
-        }
-        if (fields.containsKey("hinge")) {
-            // 铰链是相对直立门面的手性；两半共享直立约束，反射时同时翻转铰链与朝向。
-            if (!"up".equals(direction("up", transform))) return null;
-            double[] x = transform.direction(1, 0, 0), z = transform.direction(0, 0, 1);
-            if (x[0] * z[2] - x[2] * z[0] < 0) fields.put(
-                "hinge",
-                SemanticValue.text("left".equals(SemanticFields.text(state, "hinge")) ? "right" : "left"));
-        }
-        SemanticValue heading = fields.get("heading_half_degrees");
-        if (heading != null) {
-            if (heading.type != SemanticValue.Type.INT || !"up".equals(direction("up", transform))) return null;
-            double radians = heading.bits() * Math.PI / 360;
-            double[] vector = transform.direction(-Math.sin(radians), 0, Math.cos(radians));
-            int angle = Math.floorMod((int) Math.round(Math.atan2(-vector[0], vector[2]) * 360 / Math.PI), 720);
-            fields.put("heading_half_degrees", SemanticValue.intValue(angle));
-        }
-        ArrayList<SemanticValue.Property> result = new ArrayList<>();
-        for (Map.Entry<String, SemanticValue> field : fields.entrySet())
-            result.add(SemanticValue.property(field.getKey(), field.getValue()));
-        return SemanticValue.properties(result.toArray(new SemanticValue.Property[0]));
+        return changed == null ? state : SemanticFields.value(changed);
     }
 }
