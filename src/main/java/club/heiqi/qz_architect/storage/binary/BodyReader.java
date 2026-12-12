@@ -254,10 +254,18 @@ public final class BodyReader implements ContentReader {
 
         final long bytes, weight;
         final String partition, contract;
+        final boolean validatedPosition;
+        final long x, y, z;
 
-        RecordMetadata(long bytes, String partition, String contract) {
-            this.bytes = bytes; this.partition = partition; this.contract = contract;
-            weight = 192L + 2L * ((partition == null ? 0 : partition.length())
+        RecordMetadata(long bytes, String partition, String contract, ValueCodec.MemorySize value) {
+            this.bytes = bytes;
+            this.partition = partition;
+            this.contract = contract;
+            validatedPosition = value.hasPosition();
+            x = value.x;
+            y = value.y;
+            z = value.z;
+            weight = 224L + 2L * ((partition == null ? 0 : partition.length())
                 + (contract == null ? 0 : contract.length()));
         }
     }
@@ -275,10 +283,16 @@ public final class BodyReader implements ContentReader {
     /** 先用固定小缓冲扫描正式值编码，再准入正文；包含保留树、构造临时及压缩/原始缓冲。 */
     @Override
     public long recordMemoryBytes(RecordRef ref) throws IOException {
-        return recordMetadata(ref).bytes;
+        return recordMetadata(ref, null).bytes;
     }
 
-    private RecordMetadata recordMetadata(RecordRef ref) throws IOException {
+    /** 只在本用途能消费校验结果时验证附件短文本；其他读取仍只扫描计费。 */
+    public long attachmentMemoryBytes(RecordRef ref, java.util.function.Predicate<String> validate) throws IOException {
+        return recordMetadata(ref, validate).bytes;
+    }
+
+    private RecordMetadata recordMetadata(RecordRef ref, java.util.function.Predicate<String> validate)
+        throws IOException {
         long id = ref.id;
         if (id < 0 || id >= recordCount) throw new IOException("悬空记录引用");
         RecordMetadata estimated = memoryEstimates.get(id);
@@ -303,7 +317,9 @@ public final class BodyReader implements ContentReader {
             ValueCodec.TextScan contract = ValueCodec.scanText(data, 256);
             if (partition.text != null && !ref.partition.equals(partition.text))
                 throw new IOException("引用目标身份不匹配");
-            ValueCodec.MemorySize value = ValueCodec.scanMemory(data);
+            boolean verify = validate != null && contract.text != null && ContentRecord.ANNEX.equals(partition.text)
+                && validate.test(contract.text);
+            ValueCodec.MemorySize value = ValueCodec.scanMemory(data, verify);
             if (data.read() != -1 || raw.remaining != 0
                 || packed.remaining != 0
                 || (inflater != null && (!inflater.finished() || inflater.getRemaining() != 0)))
@@ -311,7 +327,7 @@ public final class BodyReader implements ContentReader {
             long texts = Math.addExact(partition.bytes, contract.bytes);
             long bytes = Math.addExact(1024L + 2L * texts, Math.addExact(value.retainedBytes, value.temporaryBytes));
             bytes = Math.addExact(bytes, Math.addExact((long) header.rawLength + header.storedLength, 3L * texts));
-            RecordMetadata result = new RecordMetadata(bytes, partition.text, contract.text);
+            RecordMetadata result = new RecordMetadata(bytes, partition.text, contract.text, value);
             metadata(id, result);
             return result;
         } finally {
@@ -533,6 +549,20 @@ public final class BodyReader implements ContentReader {
         long[] at = position(content.value);
         if (at[0] != x || at[1] != y || at[2] != z) throw new IOException("附件索引坐标与正文归属不符");
         return content;
+    }
+
+    /** 只复用正式报价已完整校验的值和归属；不完整的扫描仍交回 attachmentRecord。 */
+    public boolean validatedAttachment(RecordRef ref, long x, long y, long z) throws IOException {
+        checkActive();
+        RecordMetadata verified = recordMetadata(ref, null);
+        if (!ContentRecord.ANNEX.equals(verified.partition) || verified.contract == null
+            || !verified.contract.contains(":") || !verified.validatedPosition) return false;
+        if (verified.x < 0 || verified.y < 0 || verified.z < 0
+            || verified.x >= sx || verified.y >= sy || verified.z >= sz)
+            throw new IOException("分类归属位置越界");
+        if (verified.x != x || verified.y != y || verified.z != z)
+            throw new IOException("附件索引坐标与正文归属不符");
+        return true;
     }
 
     /** 同一桶只由拥有者懒整理一次；调用方可在第一个所需桶完成后交付局部结果。 */

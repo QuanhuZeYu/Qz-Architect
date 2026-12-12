@@ -23,8 +23,21 @@ final class MaterialDemandAttachments {
     private Resolution full;
     private long bytes;
 
-    Resolution advance(BodyReader body, MaterialDemandResolver.Snapshot resolver,
-        MaterialDemandResolver.Selection selection, long available, long deadline) throws IOException {
+    private final MaterialDemandResolver.Snapshot resolver;
+    private final MaterialDemandResolver.Selection selection;
+    private final java.util.function.Predicate<String> verify = this::acceptsEmpty;
+
+    MaterialDemandAttachments(MaterialDemandResolver.Snapshot resolver, MaterialDemandResolver.Selection selection) {
+        this.resolver = resolver;
+        this.selection = selection;
+    }
+
+    private boolean acceptsEmpty(String contract) {
+        return (selection == null || selection.acceptsEmptyAttachment(contract))
+            && resolver.emptyWithoutContent(ContentRecord.ANNEX, contract);
+    }
+
+    Resolution advance(BodyReader body, long available, long deadline) throws IOException {
         if (available < STATE_BYTES || System.nanoTime() >= deadline) return null;
         if (cursor == null) cursor = body.scanAttachments();
         if (ref == null) {
@@ -38,12 +51,17 @@ final class MaterialDemandAttachments {
             bytes = STATE_BYTES;
         }
         if (record == null) {
-            long bound = body.recordMemoryBytes(ref);
+            long bound = body.attachmentMemoryBytes(ref, verify);
             if (bound > available - bytes) return reject();
             if (System.nanoTime() >= deadline) return null;
             String contract = body.recordContract(ref);
             if (!resolver.supports(ContentRecord.ANNEX, contract)) return reject();
             if (System.nanoTime() >= deadline) return null;
+            if (acceptsEmpty(contract) && body.validatedAttachment(ref, x, y, z)) {
+                // 报价准入、完整值校验和索引归属仍走正式读取边界。
+                clearCurrent();
+                return Resolution.empty();
+            }
             record = body.attachmentRecord(ref.id, x, y, z);
             long held = recordBytes(record);
             if (held > bound) throw new IllegalStateException("附件正文超过声明上界");

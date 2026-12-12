@@ -37,7 +37,7 @@ final class MaterialDemandComputation implements AutoCloseable {
     private final MaterialDemandResolver.Selection selection;
     private MaterialDemandResolver.Unit selecting;
     private final ConstructionPreparation preparation = new ConstructionPreparation(false);
-    private final MaterialDemandAttachments attachmentPreparation = new MaterialDemandAttachments();
+    private final MaterialDemandAttachments attachmentPreparation;
     private ConstructionData.Target preparing;
     private ConstructionData.Interpreter preparingInterpreter;
     private Resolution selectingFull;
@@ -65,6 +65,7 @@ final class MaterialDemandComputation implements AutoCloseable {
         this.directory = directory;
         this.body = body;
         this.resolver = resolver;
+        this.attachmentPreparation = new MaterialDemandAttachments(resolver, selection);
         this.rows = rows;
         this.active = active;
         totalCells = Math.multiplyExact(Math.multiplyExact(body.sizeX(), body.sizeY()), body.sizeZ());
@@ -219,7 +220,7 @@ final class MaterialDemandComputation implements AutoCloseable {
 
     private boolean advanceExtra(long deadline) throws IOException {
         if (processedExtras >= body.attachmentCount()) return advanceEntity(deadline);
-        Resolution selected = attachmentPreparation.advance(body, resolver, selection, MAX_GROUP_BYTES, deadline);
+        Resolution selected = attachmentPreparation.advance(body, MAX_GROUP_BYTES, deadline);
         if (selected == null) return false;
         accept(selected);
         processedExtras++;

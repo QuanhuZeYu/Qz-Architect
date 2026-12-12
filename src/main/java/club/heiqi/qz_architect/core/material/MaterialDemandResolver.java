@@ -34,6 +34,8 @@ public final class MaterialDemandResolver {
         default Resolution extra(ContentReader reader, Unit unit, Resolution full, long retainedBytes) throws IOException {
             return extra(reader, unit.content, full);
         }
+        /** 显式允许完整校验后的恒空附件不构造正文；默认保留旧选择回调。 */
+        default boolean acceptsEmptyAttachment(String contract) { return false; }
         default boolean waiting() { return false; }
         default Resolution poll() { return null; }
         default boolean pending() { return false; }
@@ -59,6 +61,20 @@ public final class MaterialDemandResolver {
 
         /** 附件能力显式声明消费正式输入投影；来源格式映射继续归 InputMapper。 */
         default boolean requiresProjection() { return false; }
+
+        /** 对所有合法正文均精确恒空，且不依赖解释、位置或正文校验之外的业务判断。 */
+        default boolean alwaysEmpty() { return false; }
+
+        static Capability empty() {
+            return new Capability() {
+                @Override
+                public Resolution resolve(Unit unit) { return Resolution.empty(); }
+                @Override
+                public long resolutionBytes(Unit unit) { return 192; }
+                @Override
+                public boolean alwaysEmpty() { return true; }
+            };
+        }
 
         /** 材料解算含结果、规范化临时值及复制；-1沿旧能力合同租用单元剩余工作区，结果仍校验实际持有量。 */
         default long resolutionBytes(Unit unit) throws IOException {
@@ -282,6 +298,11 @@ public final class MaterialDemandResolver {
         /** 附件索引先判断能力归属，未声明的来源资料无需解码正文。 */
         public boolean supports(String partition, String contract) {
             return registry.find(partition + "/" + contract) != null;
+        }
+
+        public boolean emptyWithoutContent(String partition, String contract) {
+            Capability capability = registry.find(partition + "/" + contract);
+            return capability != null && capability.alwaysEmpty() && !capability.requiresProjection();
         }
 
         public boolean requiresProjection(ContentRecord record) {

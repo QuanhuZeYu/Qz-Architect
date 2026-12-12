@@ -121,11 +121,55 @@ public final class ValueCodec {
 
     /**
      * 与SemanticValue.memoryBytes逐类型同口径；只保留计数，不创建值树或按输入长度分配数组。
-     * UTF-16字符数不超过合法UTF-8字节数，文本以字节数保守计费；正文读取仍负责严格UTF-8校验。
+     * 文本以字节数保守计费。短文本和有序短键可完成等价校验，其余输入仍由正文读取验证。
      */
     public static final class MemorySize {
 
         public long retainedBytes, temporaryBytes;
+        private boolean fullyValidated;
+        long x, y, z;
+        private int positionAxes;
+
+        boolean hasPosition() { return fullyValidated && positionAxes == 7; }
+
+        private void coordinate(String name, long value) {
+            if (name == null) return;
+            if ("x".equals(name)) {
+                x = value;
+                positionAxes |= 1;
+            } else if ("y".equals(name)) {
+                y = value;
+                positionAxes |= 2;
+            } else if ("z".equals(name)) {
+                z = value;
+                positionAxes |= 4;
+            }
+        }
+
+        private String text(DataInput in, long overhead) throws IOException {
+            TextScan scan = fullyValidated ? scanText(in, 256, true) : null;
+            int bytes = scan == null ? skipText(in) : scan.bytes;
+            retainedBytes = Math.addExact(retainedBytes, overhead + 2L * bytes);
+            temporaryBytes = Math.addExact(temporaryBytes, 3L * bytes);
+            if (scan == null) return null;
+            if (scan.text == null) fullyValidated = false;
+            return scan.text;
+        }
+
+        private void properties(DataInput in, int depth) throws IOException {
+            int count = length(in.readInt());
+            retainedBytes = Math.addExact(retainedBytes, 96);
+            // 临时属性对象和复制数组；最终的键与映射节点计入保留量。
+            temporaryBytes = Math.addExact(temporaryBytes, 64L + 64L * count);
+            String previous = null;
+            for (int i = 0; i < count; i++) {
+                String name = text(in, 128L);
+                // 一层只保留前一个键；乱序或重复键回退到正式解码。
+                if (name != null && previous != null && previous.compareTo(name) >= 0) fullyValidated = false;
+                previous = name;
+                scanMemory(in, depth + 1, this, depth == 0 ? name : null);
+            }
+        }
     }
 
     /** 有界扫描文本头；超过保留上限时只计长度，正文准入仍由调用方声明。 */
@@ -134,18 +178,31 @@ public final class ValueCodec {
         public final int bytes;
         public final String text;
 
-        private TextScan(int bytes, String text) { this.bytes = bytes; this.text = text; }
+        private TextScan(int bytes, String text) {
+            this.bytes = bytes;
+            this.text = text;
+        }
     }
 
     public static TextScan scanText(DataInput in, int maximumBytes) throws IOException {
+        return scanText(in, maximumBytes, false);
+    }
+
+    private static TextScan scanText(DataInput in, int maximumBytes, boolean deferInvalidText) throws IOException {
         if (maximumBytes < 0) throw new IllegalArgumentException("文本扫描上限不能为负");
         int count = length(in.readInt());
-        if (count > maximumBytes) { skip(in, count); return new TextScan(count, null); }
+        if (count > maximumBytes) {
+            skip(in, count);
+            return new TextScan(count, null);
+        }
         byte[] bytes = new byte[count];
         in.readFully(bytes);
         try {
             return new TextScan(count, StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString());
-        } catch (CharacterCodingException error) { throw new IOException("非法 UTF-8", error); }
+        } catch (CharacterCodingException error) {
+            if (deferInvalidText) return new TextScan(count, null);
+            throw new IOException("非法 UTF-8", error);
+        }
     }
 
     public static int skipText(DataInput in) throws IOException {
@@ -166,12 +223,18 @@ public final class ValueCodec {
     }
 
     public static MemorySize scanMemory(DataInput in) throws IOException {
+        return scanMemory(in, false);
+    }
+
+    /** 仅为有机会复用验证的附件扫描短文本；一旦需正文复核，余下字段恢复只计费。 */
+    static MemorySize scanMemory(DataInput in, boolean validate) throws IOException {
         MemorySize size = new MemorySize();
-        scanMemory(in, 0, size);
+        size.fullyValidated = validate;
+        scanMemory(in, 0, size, null);
         return size;
     }
 
-    private static void scanMemory(DataInput in, int depth, MemorySize size) throws IOException {
+    private static void scanMemory(DataInput in, int depth, MemorySize size, String field) throws IOException {
         if (depth > MAX_DEPTH) throw new IOException("语义嵌套过深");
         int tag = in.readUnsignedByte();
         if (tag >= TYPES.length) throw new IOException("未知值标签：" + tag);
@@ -194,15 +257,14 @@ public final class ValueCodec {
                 in.readInt();
                 break;
             case LONG:
+                size.coordinate(field, in.readLong());
+                break;
             case DOUBLE:
                 in.readLong();
                 break;
-            case TEXT: {
-                int bytes = skipText(in);
-                size.retainedBytes = Math.addExact(size.retainedBytes, 48L + 2L * bytes);
-                size.temporaryBytes = Math.addExact(size.temporaryBytes, 3L * bytes);
+            case TEXT:
+                size.text(in, 48L);
                 break;
-            }
             case BYTES: {
                 int bytes = length(in.readInt());
                 skip(in, bytes);
@@ -215,22 +277,12 @@ public final class ValueCodec {
                 size.retainedBytes = Math.addExact(size.retainedBytes, 48L + 8L * count);
                 // 读取时的增长数组和容器，与最终不可变列表的复制数组分别预留。
                 size.temporaryBytes = Math.addExact(size.temporaryBytes, 64L + 16L * count);
-                for (int i = 0; i < count; i++) scanMemory(in, depth + 1, size);
+                for (int i = 0; i < count; i++) scanMemory(in, depth + 1, size, null);
                 break;
             }
-            case PROPERTIES: {
-                int count = length(in.readInt());
-                size.retainedBytes = Math.addExact(size.retainedBytes, 96);
-                // 临时Property对象、增长引用数组及toArray，最终键/TreeMap已计入retained。
-                size.temporaryBytes = Math.addExact(size.temporaryBytes, 64L + 64L * count);
-                for (int i = 0; i < count; i++) {
-                    int bytes = skipText(in);
-                    size.retainedBytes = Math.addExact(size.retainedBytes, 128L + 2L * bytes);
-                    size.temporaryBytes = Math.addExact(size.temporaryBytes, 3L * bytes);
-                    scanMemory(in, depth + 1, size);
-                }
+            case PROPERTIES:
+                size.properties(in, depth);
                 break;
-            }
             default:
                 throw new IOException("未知值类型");
         }
