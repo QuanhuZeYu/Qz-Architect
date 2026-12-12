@@ -57,6 +57,9 @@ public final class MaterialDemandResolver {
 
         Resolution resolve(Unit unit) throws IOException;
 
+        /** 附件能力显式声明消费正式输入投影；来源格式映射继续归 InputMapper。 */
+        default boolean requiresProjection() { return false; }
+
         /** 材料解算含结果、规范化临时值及复制；-1沿旧能力合同租用单元剩余工作区，结果仍校验实际持有量。 */
         default long resolutionBytes(Unit unit) throws IOException {
             return -1;
@@ -274,6 +277,16 @@ public final class MaterialDemandResolver {
         public Interpreter interpreter(ContentRecord record) {
             Capability capability = registry.find(record.ref.partition + "/" + record.contract);
             return capability == null ? null : capability.interpreter();
+        }
+
+        /** 附件索引先判断能力归属，未声明的来源资料无需解码正文。 */
+        public boolean supports(String partition, String contract) {
+            return registry.find(partition + "/" + contract) != null;
+        }
+
+        public boolean requiresProjection(ContentRecord record) {
+            Capability capability = registry.find(record.ref.partition + "/" + record.contract);
+            return capability != null && capability.requiresProjection();
         }
 
         public Resolution resolveAt(ContentReader reader, long x, long y, long z, Unit unit) throws IOException {

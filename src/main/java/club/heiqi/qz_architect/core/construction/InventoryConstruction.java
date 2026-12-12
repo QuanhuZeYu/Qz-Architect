@@ -66,6 +66,31 @@ public final class InventoryConstruction {
             record.value.memoryBytes(), owner.interpretation);
     }
 
+    /** 组成准备可能返回主成员；库存始终属于附件实际捕获的格位。 */
+    public static Target ownerAt(Target target, long x, long y, long z) {
+        if (target.x == x && target.y == y && target.z == z) return target;
+        for (Target member : target.members) {
+            if (member.x == x && member.y == y && member.z == z) return member;
+        }
+        throw new IllegalStateException("库存解释丢失来源格位");
+    }
+
+    public static Target owned(Target owner, ContentRecord inventory) {
+        if (!CONTRACT.equals(inventory.contract)) {
+            throw new IllegalArgumentException("库存所属准备只接受正式库存投影");
+        }
+        String identity = owner.interpretation == null ? owner.content.contract : owner.interpretation.identity;
+        ContentRecord content = new ContentRecord(inventory.ref, CONTRACT,
+            SemanticFields.with(inventory.value, "owner", SemanticValue.text(identity)));
+        return target(owner, content);
+    }
+
+    public static long ownedWorkBound(Target owner, ContentRecord inventory) {
+        String identity = owner.interpretation == null ? owner.content.contract : owner.interpretation.identity;
+        long valueBytes = Math.addExact(inventory.value.memoryBytes(), 2048L + 2L * identity.length());
+        return workBytes(valueBytes);
+    }
+
     /** 一格库存工作集包括目标、两次现场快照、规范化物品及动作回执。 */
     public static long workBytes(ContentRecord record) {
         return workBytes(record.value.memoryBytes());

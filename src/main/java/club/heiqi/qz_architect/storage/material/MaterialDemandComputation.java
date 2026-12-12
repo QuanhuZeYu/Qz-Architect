@@ -37,6 +37,7 @@ final class MaterialDemandComputation implements AutoCloseable {
     private final MaterialDemandResolver.Selection selection;
     private MaterialDemandResolver.Unit selecting;
     private final ConstructionPreparation preparation = new ConstructionPreparation(false);
+    private final MaterialDemandAttachments attachmentPreparation = new MaterialDemandAttachments();
     private ConstructionData.Target preparing;
     private ConstructionData.Interpreter preparingInterpreter;
     private Resolution selectingFull;
@@ -118,112 +119,111 @@ final class MaterialDemandComputation implements AutoCloseable {
                 check();
                 if (rows.hasWork()) {
                     rows.advance(work);
-                    if (rows.finished()) {
-                        complete = true;
-                        break;
-                    }
+                    complete = rows.finished();
                     if (rows.hasWork()) break;
+                    continue;
                 }
                 if (pendingRows != null) {
-                    if (pendingIndex == pendingRows.size()) {
-                        pendingRows = null;
-                        pendingIndex = 0;
-                        continue;
-                    }
-                    if (!work.take()) break;
-                    if (rows.add(pendingRows.get(pendingIndex))) pendingIndex++;
+                    if (!emitRow(work)) break;
                     continue;
                 }
-                if (selection != null) {
-                    Resolution observed = selection.poll();
-                    if (observed != null) { accept(observed); continue; }
-                }
-                if (selecting != null) {
-                    if (!work.take()) break;
-                    Resolution selected = selection.select(body, selectingX, selectingY, selectingZ, selecting, selectingFull);
-                    if (selected == null) break;
-                    selecting = null;
-                    selectingFull = null;
-                    accept(selected);
+                // 归并和本单元的输出优先。轮询不占解码名额，也不能覆盖尚未消费的行。
+                Resolution observed = selection == null ? null : selection.poll();
+                if (observed != null) {
+                    accept(observed);
                     continue;
                 }
-                if (preparing != null) {
-                    if (!work.take() || !advancePreparation(work.deadline())) break;
-                    continue;
-                }
-                if (leaves != null) {
-                    if (!work.take()) break;
-                    boolean done = leaves.advance(work.deadline(), 1, MAX_GROUP_BYTES, member -> {
-                        check();
-                        long position = position(member.x, member.y, member.z);
-                        // 叶归属由核心游标统一核对；跨组合别名只认领同一实际格位一次。
-                        if (!marks.firstCell(position, member.content.ref.id)
-                            || beforeGroupScan(member.x, member.y, member.z)) return;
-                        if (ContentRecord.ENTRY.equals(member.content.ref.partition)
-                            || ContentRecord.SOURCE.equals(member.content.ref.partition))
-                            entry(member.x, member.y, member.z, member.content.ref, member.content);
-                        else accept(Resolution.unresolved());
-                    });
-                    if (leaves.minimumBytes() > MAX_GROUP_BYTES) throw new IOException("材料组成递归工作集超出额度：" + groupRef);
-                    if (done) {
-                        leaves.close();
-                        leaves = null;
-                        groupRef = null;
-                        if (!marks.hasCell(groupFirstCell)) throw new IOException("材料组合未声明当前实际格位");
-                    }
-                    continue;
-                }
-                if (processedCells < totalCells) {
-                    if (!work.take()) break;
-                    if (cellRefs == null) loadPage();
-                    int index = cellIndex++;
-                    cell(
-                        baseX + index / pageSizeZ / pageSizeY,
-                        baseY + index / pageSizeZ % pageSizeY,
-                        baseZ + index % pageSizeZ,
-                        cellRefs[index]);
-                    processedCells++;
-                    if (cellIndex == cellRefs.length) {
-                        cellRefs = null;
-                        cellIndex = 0;
-                        if (++pageZ > (body.sizeZ() - 1) / BodyWriter.PAGE_SIZE) {
-                            pageZ = 0;
-                            if (++pageY > (body.sizeY() - 1) / BodyWriter.PAGE_SIZE) {
-                                pageY = 0;
-                                pageX++;
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if (processedExtras < totalExtras) {
-                    if (!work.take()) break;
-                    if (processedExtras >= body.attachmentCount()) {
-                        if (!advanceEntity(work.deadline())) break;
-                    } else {
-                        if (selectingExtra == null) {
-                            selectingExtra = body.attachment(processedExtras);
-                            selectingExtraFull = resolver.resolve(new Unit(selectingExtra, Collections.emptyList()));
-                        }
-                        Resolution selected = selection == null ? selectingExtraFull
-                            : selection.extra(body, selectingExtra, selectingExtraFull);
-                        if (selected == null) break;
-                        clearExtra();
-                        accept(selected);
-                        processedExtras++;
-                    }
-                    continue;
-                }
-                if (selection != null && selection.pending()) break;
-                // 扫描结束即释放卡片 reader；最终归并继续独立流式推进。
-                closeBody();
-                entries.clear();
-                cacheBytes = 0;
-                rows.finish();
+                if (!advanceSource(work)) break;
             }
         } finally {
             generation = Math.addExact(generation, work.used() - started);
         }
+    }
+
+    private boolean emitRow(MaterialDemandWork work) throws IOException {
+        if (pendingIndex == pendingRows.size()) {
+            pendingRows = null;
+            pendingIndex = 0;
+            return true;
+        }
+        if (!work.take()) return false;
+        // 缓冲已满时 add 仅申请归并；当前行仍由本单元持有。
+        if (rows.add(pendingRows.get(pendingIndex))) pendingIndex++;
+        return true;
+    }
+
+    /** 在途选择或解释先于下一片叶和下一格；只有输入耗尽并收齐现场回执才能封口。 */
+    private boolean advanceSource(MaterialDemandWork work) throws IOException {
+        if (selecting != null) return work.take() && advanceSelection();
+        if (preparing != null) return work.take() && advancePreparation(work.deadline());
+        if (leaves != null) return work.take() && advanceLeaves(work.deadline());
+        if (processedCells < totalCells) {
+            if (!work.take()) return false;
+            advanceCell();
+            return true;
+        }
+        if (processedExtras < totalExtras) return work.take() && advanceExtra(work.deadline());
+        if (selection != null && selection.pending()) return false;
+        closeBody();
+        entries.clear();
+        cacheBytes = 0;
+        rows.finish();
+        return true;
+    }
+
+    private boolean advanceSelection() throws IOException {
+        Resolution selected = selection.select(body, selectingX, selectingY, selectingZ, selecting, selectingFull);
+        if (selected == null) return false;
+        selecting = null;
+        selectingFull = null;
+        accept(selected);
+        return true;
+    }
+
+    private boolean advanceLeaves(long deadline) throws IOException {
+        boolean done = leaves.advance(deadline, 1, MAX_GROUP_BYTES, member -> {
+            check();
+            long position = position(member.x, member.y, member.z);
+            // 叶归属由核心游标统一核对；跨组合别名只认领同一实际格位一次。
+            if (!marks.firstCell(position, member.content.ref.id) || beforeGroupScan(member.x, member.y, member.z))
+                return;
+            String partition = member.content.ref.partition;
+            if (ContentRecord.ENTRY.equals(partition) || ContentRecord.SOURCE.equals(partition))
+                entry(member.x, member.y, member.z, member.content.ref, member.content);
+            else accept(Resolution.unresolved());
+        });
+        if (leaves.minimumBytes() > MAX_GROUP_BYTES) throw new IOException("材料组成递归工作集超出额度：" + groupRef);
+        if (!done) return true;
+        leaves.close();
+        leaves = null;
+        groupRef = null;
+        if (!marks.hasCell(groupFirstCell)) throw new IOException("材料组合未声明当前实际格位");
+        return true;
+    }
+
+    private void advanceCell() throws IOException {
+        if (cellRefs == null) loadPage();
+        int index = cellIndex++;
+        cell(baseX + index / pageSizeZ / pageSizeY, baseY + index / pageSizeZ % pageSizeY,
+            baseZ + index % pageSizeZ, cellRefs[index]);
+        processedCells++;
+        if (cellIndex < cellRefs.length) return;
+        cellRefs = null;
+        cellIndex = 0;
+        if (++pageZ <= (body.sizeZ() - 1) / BodyWriter.PAGE_SIZE) return;
+        pageZ = 0;
+        if (++pageY <= (body.sizeY() - 1) / BodyWriter.PAGE_SIZE) return;
+        pageY = 0;
+        pageX++;
+    }
+
+    private boolean advanceExtra(long deadline) throws IOException {
+        if (processedExtras >= body.attachmentCount()) return advanceEntity(deadline);
+        Resolution selected = attachmentPreparation.advance(body, resolver, selection, MAX_GROUP_BYTES, deadline);
+        if (selected == null) return false;
+        accept(selected);
+        processedExtras++;
+        return true;
     }
 
     private void loadPage() throws IOException {
@@ -318,6 +318,7 @@ final class MaterialDemandComputation implements AutoCloseable {
 
     private void closeBody() throws IOException {
         clearPreparation();
+        attachmentPreparation.clear();
         clearExtra();
         IOException failure = null;
         if (leaves != null) {

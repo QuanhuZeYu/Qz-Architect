@@ -9,6 +9,7 @@ import java.util.Set;
 import java.util.TreeMap;
 
 import club.heiqi.qz_architect.core.construction.ConstructionConfig.InitialContents;
+import club.heiqi.qz_architect.core.construction.InventoryConstruction;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.material.MaterialDemandResolver.Resolution;
@@ -58,6 +59,9 @@ public final class InventoryMaterialDemand {
             return InventoryMaterialDemand.resolve(unit, items);
         }
 
+        @Override
+        public boolean requiresProjection() { return true; }
+
         /** 关闭普通库存时直接交付空需求，配置实物仍由各自能力处理。 */
         @Override public MaterialDemandResolver.Capability forConstruction(InitialContents contents) {
             return contents.inventory ? this : zeroMaterials;
@@ -66,7 +70,11 @@ public final class InventoryMaterialDemand {
 
     private static Resolution resolve(Unit unit, Items itemResolver) throws IOException {
         if (!unit.members.isEmpty()) return Resolution.unresolved();
-        return resolveInventory(field(unit.content.value, "data", SemanticValue.Type.PROPERTIES), itemResolver);
+        ContentRecord projected = unit.target == null ? unit.content : unit.target.content;
+        if (!InventoryConstruction.CONTRACT.equals(projected.contract)) {
+            return Resolution.unresolved();
+        }
+        return resolveInventory(field(projected.value, "inventory", SemanticValue.Type.PROPERTIES), itemResolver);
     }
 
     public static Resolution resolveInventory(SemanticValue inventory, Items itemResolver) throws IOException {

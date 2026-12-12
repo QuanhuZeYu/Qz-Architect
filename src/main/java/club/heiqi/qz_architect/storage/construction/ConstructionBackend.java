@@ -11,8 +11,6 @@ import java.util.Objects;
 import java.util.Set;
 
 import club.heiqi.qz_architect.core.construction.InventoryConstruction;
-import club.heiqi.qz_architect.core.content.SemanticFields;
-import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.construction.BuildJob;
 import club.heiqi.qz_architect.core.construction.ConstructionCapability;
 import club.heiqi.qz_architect.core.construction.ConstructionData;
@@ -50,8 +48,10 @@ public final class ConstructionBackend implements BuildJob.Backend {
     private CompletionPages completions, contentCompletions, entityCompletions;
     private long entityCursor;
     private final EntityTargetPreparation entityPreparation = new EntityTargetPreparation();
-    private final ConstructionPreparation attachmentPreparation = new ConstructionPreparation(false);
+    private final InventoryPreparation attachmentPreparation = new InventoryPreparation();
     private ConstructionData.Target attachmentTarget;
+    private ContentRecord attachmentSource, attachmentProjection;
+    private long attachmentSourceBytes, attachmentProjectionBytes;
     private BodyReader body;
     private Path card;
     private BasicFileAttributes version;
@@ -299,37 +299,42 @@ public final class ConstructionBackend implements BuildJob.Backend {
                     return entities(available, deadline, skipped, references);
                 }
             }
-            minimum = body.recordMemoryBytes(attachment);
-            if (minimum > available) break;
-            String contract = body.recordContract(attachment);
             // 先按固定输入语义识别正式附件；初装开关只决定是否安装，不决定附件是否受支持。
-            ContentRecord source = body.record(attachment);
-            long projectionBytes = interpreter == null ? 0 : interpreter.interpretationBytes(source);
-            minimum = Math.addExact(minimum, projectionBytes);
-            if (minimum > available) break;
-            ContentRecord annex = interpreter == null ? source : interpreter.project(source, null);
+            if (attachmentSource == null) {
+                minimum = Math.addExact(attachmentBytes(), body.recordMemoryBytes(attachment));
+                if (minimum > available || System.nanoTime() >= deadline) break;
+                attachmentSource = body.attachmentRecord(attachment.id, attachmentTarget.x, attachmentTarget.y, attachmentTarget.z);
+                attachmentSourceBytes = ConstructionPreparation.recordBytes(attachmentSource);
+            }
+            String contract = attachmentSource.contract;
+            if (attachmentProjection == null) {
+                long projectionBytes = interpreter.interpretationBytes(attachmentSource);
+                minimum = Math.addExact(attachmentBytes(), projectionBytes);
+                if (minimum > available || System.nanoTime() >= deadline) break;
+                attachmentProjection = interpreter.project(attachmentSource, null);
+                attachmentProjectionBytes = attachmentProjection == attachmentSource ? 0
+                    : ConstructionPreparation.recordBytes(attachmentProjection);
+                if (attachmentProjectionBytes > projectionBytes) {
+                    throw new IllegalStateException("库存附件投影超过声明上界");
+                }
+            }
+            ContentRecord annex = attachmentProjection;
             boolean inventory = annex != null && InventoryConstruction.CONTRACT.equals(annex.contract);
             if (inventory && facts.construction.initialContents.inventory && inventoryCapability() != null) {
                 long workspace = Math.addExact(Math.multiplyExact(cellBytes, 3L),
                     contentCompletions == null ? 0 : Math.multiplyExact(CompletionPages.CACHE_BYTES, 2L));
-                RecordRef ownerRef = body.cellReference(attachmentTarget.x, attachmentTarget.y, attachmentTarget.z);
-                ConstructionData.Target candidate = new ConstructionData.Target(attachmentTarget.x, attachmentTarget.y,
-                    attachmentTarget.z, ownerRef);
-                long contentBytes = InventoryConstruction.workBytes(annex);
-                ConstructionData.Prepared prepared = attachmentPreparation.prepare(body, candidate,
-                    Math.max(0, available - workspace - minimum - contentBytes), ConstructionPreparation.TARGET_BYTES,
-                    interpreter, facts.transform, deadline);
-                minimum = Math.addExact(Math.addExact(workspace, contentBytes), Math.addExact(minimum, prepared.minimum));
+                long sourceBytes = Math.addExact(attachmentSourceBytes, attachmentProjectionBytes);
+                ConstructionData.Prepared prepared = attachmentPreparation.prepare(body, annex,
+                    attachmentTarget.x, attachmentTarget.y, attachmentTarget.z,
+                    Math.max(0, available - workspace - sourceBytes), interpreter, facts.transform, deadline);
+                minimum = Math.addExact(workspace, Math.addExact(sourceBytes, prepared.minimum));
                 if (prepared.targets.isEmpty() || minimum > available) {
                     unchanged();
-                    return new BuildJob.Segment(Collections.emptyList(), Math.addExact(workspace, prepared.bytes),
+                    return new BuildJob.Segment(Collections.emptyList(), Math.addExact(sourceBytes, prepared.bytes),
                         minimum, false, rows, skipped, references);
                 }
-                ConstructionData.Target owner = atCandidate(prepared.targets.get(0), candidate);
-                String identity = owner.interpretation == null ? owner.content.contract : owner.interpretation.identity;
-                ContentRecord content = new ContentRecord(attachment, InventoryConstruction.CONTRACT,
-                    SemanticFields.with(annex.value, "owner", SemanticValue.text(identity)));
-                ConstructionData.Target target = InventoryConstruction.target(owner, content);
+                ConstructionData.Target target = prepared.targets.get(0);
+                ContentRecord content = target.content;
                 long progressBytes = contentCompletions == null ? 0 : CompletionPages.workBytes(target);
                 minimum = Math.addExact(minimum, progressBytes);
                 if (minimum > available) break;
@@ -337,9 +342,11 @@ public final class ConstructionBackend implements BuildJob.Backend {
                 BuildJob.Completion completion = contentCompletions == null ? null : contentCompletions.pin(target);
                 if (contentCompletions != null && completion == null) break;
                 completionBlocked = false;
-                long held = Math.addExact(Math.addExact(workspace, prepared.bytes), Math.addExact(contentBytes, progressBytes));
+                long held = Math.addExact(Math.addExact(workspace, prepared.bytes), Math.addExact(sourceBytes, progressBytes));
                 BuildJob.Work item = new BuildJob.Work(ordinal++, target, content, inventoryCapability(), held, completion);
                 rows = Math.incrementExact(rows);
+                attachmentPreparation.clear();
+                clearAttachment();
                 attachment = null;
                 attachmentTarget = null;
                 unchanged();
@@ -347,6 +354,7 @@ public final class ConstructionBackend implements BuildJob.Backend {
             }
             boolean supporting = inventory ? !facts.construction.initialContents.inventory
                 : ContentRecord.ANNEX.equals(attachment.partition) && supportingAttachments.contains(contract);
+            clearAttachment();
             attachment = null;
             attachmentTarget = null;
             if (supporting) references = Math.incrementExact(references);
@@ -356,7 +364,19 @@ public final class ConstructionBackend implements BuildJob.Backend {
             }
         } while (System.nanoTime() < deadline);
         unchanged();
-        return new BuildJob.Segment(Collections.emptyList(), 0, minimum, exhausted, rows, skipped, references);
+        return new BuildJob.Segment(Collections.emptyList(), attachmentBytes(), minimum, exhausted, rows, skipped, references);
+    }
+
+    private long attachmentBytes() {
+        return Math.addExact(attachmentPreparation.retainedBytes(),
+            Math.addExact(attachmentSourceBytes, attachmentProjectionBytes));
+    }
+
+    private void clearAttachment() {
+        attachmentSource = null;
+        attachmentProjection = null;
+        attachmentSourceBytes = 0;
+        attachmentProjectionBytes = 0;
     }
 
     private BuildJob.Segment entities(long available, long deadline, long skipped, long references) throws IOException {
@@ -421,6 +441,9 @@ public final class ConstructionBackend implements BuildJob.Backend {
     public void close() throws IOException {
         preparation.clear();
         attachmentPreparation.clear();
+        clearAttachment();
+        attachment = null;
+        attachmentTarget = null;
         entityPreparation.clear();
         candidates = Collections.emptyList();
         cursor = 0;
