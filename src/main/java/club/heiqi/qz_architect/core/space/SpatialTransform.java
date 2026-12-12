@@ -98,6 +98,13 @@ public final class SpatialTransform {
         return new SpatialTransform(localAnchor, new long[] { x, y, z }, axes, signs);
     }
 
+    /** 让指定局部格对准目标世界格。旋转与镜像先决定轴向，再用格位起点修正锚点，保留连续点的约定。 */
+    public SpatialTransform alignCell(long x, long y, long z, long worldX, long worldY, long worldZ) {
+        long[] offset = move(0, 0, 0).cell(x, y, z);
+        return move(Math.subtractExact(worldX, offset[0]), Math.subtractExact(worldY, offset[1]),
+            Math.subtractExact(worldZ, offset[2]));
+    }
+
     public SpatialTransform translate(long x, long y, long z, Frame frame) {
         long[] delta = { x, y, z }, target = new long[3];
         for (int i = 0; i < 3; i++) {
