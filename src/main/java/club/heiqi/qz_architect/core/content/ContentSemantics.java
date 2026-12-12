@@ -94,7 +94,9 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     private static IllegalStateException providerFailure;
     private static ProviderInstallation installation;
     private static long observedRegistrations = -1, publishedRevision;
-    private static List<Long> observedInputRevisions = Collections.emptyList();
+    private static long inputRegistration = -1;
+    private static List<InputMapper> liveInputs = Collections.emptyList();
+    private static long[] observedInputRevisions = new long[0];
     private final ContentRegistry<Capability> registry;
     private final List<InputMapper> inputs;
     private final Set<String> names;
@@ -301,19 +303,30 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
 
     public static synchronized long currentRevision() {
         installProviders();
-        List<InputMapper> inputs = new ArrayList<>();
-        for (String name : INPUTS.identities()) inputs.add(INPUTS.find(name));
-        return revision(Math.addExact(LIVE.revision(), INPUTS.revision()), inputs);
+        // 注册变化才更新映射顺序；每次观察仍逐个读取子能力当前版本。
+        long registration = INPUTS.revision();
+        if (registration != inputRegistration) {
+            List<InputMapper> ordered = new ArrayList<>();
+            for (String name : INPUTS.identities()) ordered.add(INPUTS.find(name));
+            liveInputs = ordered;
+            inputRegistration = registration;
+        }
+        return revision(Math.addExact(LIVE.revision(), registration), liveInputs);
     }
 
     private static long revision(long registrations, List<InputMapper> inputs) {
-        List<Long> revisions = new ArrayList<>();
-        for (InputMapper input : inputs) revisions.add(input.revision());
-        // 比较版本元组后发布序号，避免替换mapper时子版本归零与注册增量相抵。
-        if (registrations != observedRegistrations || !revisions.equals(observedInputRevisions)) {
+        // 高频取消检查不构造列表、不装箱。只在元组变化时复制，读取失败不发布半份版本。
+        boolean unchanged = registrations == observedRegistrations && inputs.size() == observedInputRevisions.length;
+        long[] next = unchanged ? null : new long[inputs.size()];
+        for (int index = 0; index < inputs.size(); index++) {
+            long current = inputs.get(index).revision();
+            if (next == null && current != observedInputRevisions[index]) next = observedInputRevisions.clone();
+            if (next != null) next[index] = current;
+        }
+        if (next != null) {
             publishedRevision = Math.incrementExact(publishedRevision);
             observedRegistrations = registrations;
-            observedInputRevisions = revisions;
+            observedInputRevisions = next;
         }
         return publishedRevision;
     }
