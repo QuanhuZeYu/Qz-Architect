@@ -11,6 +11,7 @@ import java.util.function.Consumer;
 import club.heiqi.qz_architect.core.capture.CaptureJob;
 import club.heiqi.qz_architect.core.construction.ConstructionStatus;
 import club.heiqi.qz_architect.core.construction.SiteInspection;
+import club.heiqi.qz_architect.core.construction.SiteReview;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
@@ -44,6 +45,8 @@ public final class SingleplayerSession {
             Consumer<Outcome<List<SiteInspection.Result>>> reply);
 
         Query watchSite(UUID instance, long revision, Consumer<Outcome<SiteInspection.Changes>> reply);
+
+        Query reviewSite(UUID instance, long revision, Consumer<Outcome<SiteReview>> reply);
 
         void renameBlueprint(BlueprintIdentity content, String name, Consumer<Outcome<BlueprintIdentity>> reply);
 
@@ -327,6 +330,11 @@ public final class SingleplayerSession {
     /** 先接收变更通道，再查询现场；关闭查询即解除宿主监听。 */
     public Query watchSite(UUID instance, long revision, Consumer<Outcome<SiteInspection.Changes>> reply) {
         return query(done -> backend.watchSite(instance, revision, done), reply);
+    }
+
+    /** 独立于可见分区和施工进度。逐批回执，已查数达到总数、失败或关闭时结束。 */
+    public Query reviewSite(UUID instance, long revision, Consumer<Outcome<SiteReview>> reply) {
+        return query(done -> backend.reviewSite(instance, revision, done), reply);
     }
 
     public void place(BlueprintIdentity content, int dimension, long[] target, double[] look,
