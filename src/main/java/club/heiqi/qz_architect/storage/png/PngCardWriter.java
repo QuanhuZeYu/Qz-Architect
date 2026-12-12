@@ -101,26 +101,18 @@ public final class PngCardWriter {
 
         private void beginCard() throws IOException {
             identity = new BlueprintIdentity(id, hash.digest());
-            ByteArrayOutputStream imageHeader = new ByteArrayOutputStream();
-            DataOutputStream ihdr = new DataOutputStream(imageHeader);
-            ihdr.writeInt(1);
-            ihdr.writeInt(1);
-            ihdr.writeByte(8);
-            ihdr.writeByte(6);
-            ihdr.writeByte(0);
-            ihdr.writeByte(0);
-            ihdr.writeByte(0);
+            byte[] imageHeader = rgbaHeader(1, 1);
             ByteArrayOutputStream image = new ByteArrayOutputStream();
             try (DeflaterOutputStream compressed = new DeflaterOutputStream(image)) {
                 compressed.write(new byte[] { 0, 80, 100, 120, (byte) 255 });
             }
             byte[] preliminary = header(owner, name, world, identity, length, 0);
-            long offset = 8L + 12 + imageHeader.size() + 12 + image.size() + 12 + preliminary.length;
+            long offset = 8L + 12 + imageHeader.length + 12 + image.size() + 12 + preliminary.length;
             byte[] metadata = header(owner, name, world, identity, length, offset);
             if (metadata.length > MAX_HEADER) throw new IOException("卡片说明超过限额");
             output = new DataOutputStream(Files.newOutputStream(target));
             output.writeLong(PNG_SIGNATURE);
-            chunk(output, "IHDR", imageHeader.toByteArray(), imageHeader.size());
+            chunk(output, "IHDR", imageHeader, imageHeader.length);
             chunk(output, "IDAT", image.toByteArray(), image.size());
             chunk(output, "qzHd", metadata, metadata.length);
             input = Files.newInputStream(body);
@@ -196,6 +188,19 @@ public final class PngCardWriter {
             }
             if (failure != null) throw failure;
         }
+    }
+
+    static byte[] rgbaHeader(int width, int height) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream ihdr = new DataOutputStream(bytes);
+        ihdr.writeInt(width);
+        ihdr.writeInt(height);
+        ihdr.writeByte(8);
+        ihdr.writeByte(6);
+        ihdr.writeByte(0);
+        ihdr.writeByte(0);
+        ihdr.writeByte(0);
+        return bytes.toByteArray();
     }
 
     static byte[] header(UUID owner, String name, String world, BlueprintIdentity identity, long length, long offset)

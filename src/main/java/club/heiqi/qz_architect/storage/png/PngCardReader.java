@@ -27,6 +27,7 @@ public final class PngCardReader implements BodyByteSource {
     private UUID owner;
     private long bodyLength, bodyOffset;
     private int blockSize;
+    private ImageHeader image;
     private static final int SEGMENT_CACHE_LIMIT = 8;
     // 成功段与失败段共用固定容量 LRU；来源稳定由调用方的文件 stamp 检查保证。
     private final Map<Long, CachedSegment> segments = new LinkedHashMap<Long, CachedSegment>(
@@ -96,6 +97,14 @@ public final class PngCardReader implements BodyByteSource {
         return world;
     }
 
+    public int imageWidth() {
+        return image.width;
+    }
+
+    public int imageHeight() {
+        return image.height;
+    }
+
     public UUID owner() {
         return owner;
     }
@@ -122,8 +131,7 @@ public final class PngCardReader implements BodyByteSource {
 
     private void scan() throws IOException {
         if (file.readLong() != PngCardWriter.PNG_SIGNATURE) throw new IOException("不是 PNG 文件");
-        boolean imageHeader = false, imageData = false, imageDataEnded = false, paletteSeen = false;
-        int colorType = -1;
+        boolean imageData = false, imageDataEnded = false, paletteSeen = false;
         long imageBytes = 0;
         while (true) {
             checkActive();
@@ -135,14 +143,14 @@ public final class PngCardReader implements BodyByteSource {
                 if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) throw new IOException("非法 PNG 块类型");
             if ((typeBytes[2] & 32) != 0 || length < 0 || length > file.length() - file.getFilePointer() - 4)
                 throw new IOException("非法 PNG 块边界");
-            if (!imageHeader && !type.equals("IHDR")) throw new IOException("IHDR 必须为首块");
+            if (image == null && !type.equals("IHDR")) throw new IOException("IHDR 必须为首块");
             if (imageData && !type.equals("IDAT")) imageDataEnded = true;
             if (type.equals("qzHd")) {
                 if (!imageData || length > PngCardWriter.MAX_HEADER) throw new IOException("非法卡片头位置或长度");
             } else if (type.equals("qzBd")) {
                 throw new IOException("本体段缺少定位头");
             } else if (type.equals("IDAT")) {
-                if (imageDataEnded || (colorType == 3 && !paletteSeen)) throw new IOException("非法 IDAT 位置或缺少调色板");
+                if (imageDataEnded || (image.colorType == 3 && !paletteSeen)) throw new IOException("非法 IDAT 位置或缺少调色板");
                 imageData = true;
                 imageBytes += length;
                 if (imageBytes > 64L * 1024 * 1024) throw new IOException("封面数据超过读取限额");
@@ -151,12 +159,11 @@ public final class PngCardReader implements BodyByteSource {
                     || length == 0
                     || length > 768
                     || length % 3 != 0
-                    || colorType == 0
-                    || colorType == 4) throw new IOException("非法 PLTE");
+                    || image.colorType == 0
+                    || image.colorType == 4) throw new IOException("非法 PLTE");
                 paletteSeen = true;
             } else if (type.equals("IHDR")) {
-                if (imageHeader || length != 13) throw new IOException("非法 IHDR");
-                imageHeader = true;
+                if (image != null || length != 13) throw new IOException("非法 IHDR");
             } else if (type.equals("IEND")) {
                 if (length != 0 || !imageData) throw new IOException("非法 IEND");
                 throw new OrdinaryPngException();
@@ -171,24 +178,31 @@ public final class PngCardReader implements BodyByteSource {
                 readHeader(metadata);
                 return;
             }
-            colorType = readImageColorType(metadata);
+            image = new ImageHeader(metadata);
         }
     }
 
-    /** 校验已通过长度和 CRC 检查的 IHDR 内容，返回后续块校验所需的颜色类型。 */
-    static int readImageColorType(byte[] metadata) throws IOException {
-        DataInputStream header = new DataInputStream(new ByteArrayInputStream(metadata));
-        int width = header.readInt(), height = header.readInt();
-        if (width <= 0 || height <= 0 || width > 8192 || height > 8192) throw new IOException("封面尺寸超过读取限额");
-        int depth = header.readUnsignedByte();
-        int colorType = header.readUnsignedByte();
-        boolean validDepth = (colorType == 0 && (depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16))
-            || (colorType == 3 && (depth == 1 || depth == 2 || depth == 4 || depth == 8))
-            || ((colorType == 2 || colorType == 4 || colorType == 6) && (depth == 8 || depth == 16));
-        if (!validDepth || header.readUnsignedByte() != 0
-            || header.readUnsignedByte() != 0
-            || header.readUnsignedByte() > 1) throw new IOException("非法 PNG 图像描述");
-        return colorType;
+    /** 读取与重写共用已通过块长度和 CRC 检查的图像描述。 */
+    static final class ImageHeader {
+
+        final int width, height, depth, colorType, interlace;
+
+        ImageHeader(byte[] metadata) throws IOException {
+            DataInputStream header = new DataInputStream(new ByteArrayInputStream(metadata));
+            width = header.readInt();
+            height = header.readInt();
+            if (width <= 0 || height <= 0 || width > 8192 || height > 8192) throw new IOException("封面尺寸超过读取限额");
+            depth = header.readUnsignedByte();
+            colorType = header.readUnsignedByte();
+            boolean validDepth = (colorType == 0
+                && (depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16))
+                || (colorType == 3 && (depth == 1 || depth == 2 || depth == 4 || depth == 8))
+                || ((colorType == 2 || colorType == 4 || colorType == 6) && (depth == 8 || depth == 16));
+            int compression = header.readUnsignedByte();
+            int filter = header.readUnsignedByte();
+            interlace = header.readUnsignedByte();
+            if (!validDepth || compression != 0 || filter != 0 || interlace > 1) throw new IOException("非法 PNG 图像描述");
+        }
     }
 
     /** 定位头与按需本体段共用 CRC 校验；分步读取以保留取消响应。 */

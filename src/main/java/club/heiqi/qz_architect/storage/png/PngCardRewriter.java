@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.storage.png;
 
+import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -14,10 +15,11 @@ import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.zip.CRC32;
+import java.util.zip.DeflaterOutputStream;
 
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 
-/** 外层名称更新保留全部封面、未知附属块及本体段字节；调用方负责权限和同一卡片写入串行化。 */
+/** 名称或封面更新保留本体段字节；调用方负责权限和同一卡片写入串行化。 */
 public final class PngCardRewriter {
 
     private PngCardRewriter() {}
@@ -51,7 +53,13 @@ public final class PngCardRewriter {
 
     public static RewriteSession beginRename(Path card, BlueprintIdentity expected, String name,
         Replacement replacement) throws IOException {
-        return new RewriteSession(card, expected, name, replacement);
+        return new RewriteSession(card, expected, Objects.requireNonNull(name), null, replacement);
+    }
+
+    /** 受理时固定左上原点、逐行紧排的非预乘 RGBA8 快照（每边最多 512 像素）；保留源卡片名称和归属。 */
+    public static RewriteSession beginCover(Path file, BlueprintIdentity identity, int width, int height, byte[] rgba,
+        Replacement publisher) throws IOException {
+        return new RewriteSession(file, identity, null, new Cover(width, height, rgba), publisher);
     }
 
     /** 同步入口沿用同一续片实现；后台队列调用 beginRename/advance 公平交接。 */
@@ -77,6 +85,7 @@ public final class PngCardRewriter {
         private final BasicFileAttributes version;
         private final Metadata metadata;
         private final String name;
+        private final Cover cover;
         private final int headerLength;
         private final Replacement replacement;
         private final byte[] buffer = new byte[64 * 1024], typeBytes = new byte[4];
@@ -92,28 +101,30 @@ public final class PngCardRewriter {
         private int chunkLength, chunkUsed, phase;
         private long copied;
         private BlueprintIdentity published;
+        private boolean copyChunk;
         private boolean closed;
         private volatile boolean unknown;
 
-        private RewriteSession(Path card, BlueprintIdentity expected, String name, Replacement replacement)
-            throws IOException {
+        private RewriteSession(Path card, BlueprintIdentity expected, String newName, Cover cover,
+            Replacement replacement) throws IOException {
             this.card = card;
-            this.name = Objects.requireNonNull(name);
+            this.cover = cover;
             this.replacement = Objects.requireNonNull(replacement);
             Objects.requireNonNull(expected);
             version = attributes(card);
             try (PngCardReader reader = PngCardReader.openStreaming(card, () -> true)) {
-                if (!expected.equals(reader.identity())) throw new IOException("改名蓝图身份不匹配");
+                if (!expected.equals(reader.identity())) throw new IOException("重写蓝图身份不匹配");
                 metadata = new Metadata(reader);
             }
             requireSource(card, version);
+            name = cover == null ? newName : metadata.name;
             headerLength = metadata.header(name, 0).length;
             if (headerLength > PngCardWriter.MAX_HEADER) throw new IOException("卡片说明超过限额");
             state = new CopyState(metadata.bodyLength);
             temporary = Files.createTempFile(
                 card.toAbsolutePath()
                     .getParent(),
-                "card-rename-",
+                cover == null ? "card-rename-" : "card-cover-",
                 ".tmp");
             try {
                 original = new RandomAccessFile(card.toFile(), "r");
@@ -155,18 +166,22 @@ public final class PngCardRewriter {
 
         private void active() {
             if (cancelled.get() || Thread.currentThread()
-                .isInterrupted()) throw new java.util.concurrent.CancellationException("卡片改名已取消");
+                .isInterrupted()) throw new java.util.concurrent.CancellationException("卡片重写已取消");
         }
 
         public boolean advance(long deadline) throws IOException {
             if (published != null) return true;
-            if (closed) throw new IOException("卡片改名用途已关闭");
+            if (closed) throw new IOException("卡片重写用途已关闭");
             boolean attempted = false;
             try {
                 while (!attempted || System.nanoTime() < deadline) {
                     active();
                     attempted = true;
                     if (phase == 0) {
+                        if (cover != null && state.imageData && cover.pending()) {
+                            cover.advance(output, buffer);
+                            continue;
+                        }
                         if (type == null) {
                             if (state.ended) {
                                 phase = 1;
@@ -183,7 +198,8 @@ public final class PngCardRewriter {
                             chunkUsed = 0;
                             crc.reset();
                             crc.update(typeBytes);
-                            if (!type.equals("qzHd")) {
+                            copyChunk = !type.equals("qzHd") && (cover == null || cover.copyChunk(type, typeBytes));
+                            if (copyChunk) {
                                 output.writeInt(chunkLength);
                                 output.write(typeBytes);
                             }
@@ -196,7 +212,7 @@ public final class PngCardRewriter {
                             original.readFully(target, offset, amount);
                             crc.update(target, offset, amount);
                             if (type.equals("qzBd")) digest.update(target, offset, amount);
-                            if (!type.equals("qzHd")) output.write(target, offset, amount);
+                            if (copyChunk) output.write(target, offset, amount);
                             chunkUsed += amount;
                             copied += amount;
                         }
@@ -206,14 +222,17 @@ public final class PngCardRewriter {
                             if (type.equals("qzHd")) {
                                 state.bodyOffset = original.getFilePointer();
                                 if (!Arrays.equals(chunkMetadata, metadata.header(metadata.name, state.bodyOffset)))
-                                    throw new IOException("改名期间卡片头已变化");
-                                long offset = Math
-                                    .addExact(state.bodyOffset, Math.subtractExact((long) headerLength, chunkLength));
+                                    throw new IOException("重写期间卡片头已变化");
+                                // 源定位用于校验旧本体；目标定位按已写出的封面和附属块实际长度计算。
+                                long offset = Math.addExact(file.getChannel().position(), 12L + headerLength);
                                 byte[] changed = metadata.header(name, offset);
                                 PngCardWriter.chunk(output, "qzHd", changed, changed.length);
                             } else {
-                                output.writeInt(stored);
-                                if (type.equals("IHDR")) state.colorType = PngCardReader.readImageColorType(chunkMetadata);
+                                if (copyChunk) output.writeInt(stored);
+                                if (type.equals("IHDR")) {
+                                    state.image = new PngCardReader.ImageHeader(chunkMetadata);
+                                    if (cover != null) cover.writeHeader(output, state.image);
+                                }
                             }
                             copied += 4;
                             type = null;
@@ -229,7 +248,9 @@ public final class PngCardRewriter {
                             .sync();
                         closeStreams();
                         try (PngCardReader rewritten = PngCardReader.openStreaming(temporary, () -> !cancelled.get())) {
-                            if (!metadata.matches(rewritten, name)) throw new IOException("改名产物元数据不匹配");
+                            if (!metadata.matches(rewritten, name)) throw new IOException("重写产物元数据不匹配");
+                            if (cover != null && (cover.width != rewritten.imageWidth()
+                                || cover.height != rewritten.imageHeight())) throw new IOException("重写产物封面尺寸不匹配");
                         }
                         phase = 2;
                     } else {
@@ -283,6 +304,12 @@ public final class PngCardRewriter {
             } finally {
                 original = null;
             }
+            if (cover != null) try {
+                cover.close();
+            } catch (IOException error) {
+                if (failure == null) failure = error;
+                else failure.addSuppressed(error);
+            }
             if (failure != null) throw failure;
         }
 
@@ -306,6 +333,75 @@ public final class PngCardRewriter {
         }
     }
 
+    /** 首个原 IDAT 处插入一条 zlib 流；各片只压缩一批扫描行，旧 IDAT 仍逐块校验。 */
+    private static final class Cover {
+
+        private static final int MAX_SIDE = 512;
+        private final int width, height, stride;
+        private final byte[] pixels;
+        private final ByteArrayOutputStream encoded = new ByteArrayOutputStream();
+        private DeflaterOutputStream compressor;
+        private int offset;
+
+        Cover(int width, int height, byte[] rgba) throws IOException {
+            if (width <= 0 || height <= 0 || width > MAX_SIDE || height > MAX_SIDE) {
+                throw new IOException("封面边长须在 1 至 " + MAX_SIDE + " 像素之间");
+            }
+            this.width = width;
+            this.height = height;
+            stride = width * 4;
+            if (rgba == null || rgba.length != stride * height) {
+                throw new IOException("封面 RGBA8 数据长度与尺寸不符");
+            }
+            pixels = rgba.clone();
+        }
+
+        boolean copyChunk(String type, byte[] typeBytes) throws IOException {
+            if (type.equals("IHDR") || type.equals("IDAT")) return false;
+            // 改写关键块后，不能原样继承调色板或未标记为可安全复制的附属块。
+            if (!type.equals("IEND") && (typeBytes[3] & 32) == 0) {
+                throw new IOException("封面替换不支持 PNG 块：" + type);
+            }
+            return true;
+        }
+
+        void writeHeader(DataOutputStream output, PngCardReader.ImageHeader image) throws IOException {
+            if ((image.colorType != 2 && image.colorType != 6) || image.depth != 8 || image.interlace != 0) {
+                throw new IOException("封面替换仅支持非隔行 RGB8 或 RGBA8 卡片");
+            }
+            byte[] header = PngCardWriter.rgbaHeader(width, height);
+            PngCardWriter.chunk(output, "IHDR", header, header.length);
+        }
+
+        boolean pending() {
+            return offset < pixels.length;
+        }
+
+        void advance(DataOutputStream output, byte[] buffer) throws IOException {
+            if (compressor == null) compressor = new DeflaterOutputStream(encoded);
+            int used = 0;
+            while (pending() && buffer.length - used >= stride + 1) {
+                buffer[used++] = 0; // PNG 每行使用 None 滤波。
+                System.arraycopy(pixels, offset, buffer, used, stride);
+                used += stride;
+                offset += stride;
+            }
+            compressor.write(buffer, 0, used);
+            if (!pending()) close();
+            if (encoded.size() > 0) {
+                PngCardWriter.chunk(output, "IDAT", encoded.toByteArray(), encoded.size());
+                encoded.reset();
+            }
+        }
+
+        void close() throws IOException {
+            if (compressor != null) {
+                compressor.close();
+                compressor = null;
+            }
+        }
+    }
+
     private static BasicFileAttributes attributes(Path card) throws IOException {
         BasicFileAttributes attributes = Files.readAttributes(card, BasicFileAttributes.class);
         if (!attributes.isRegularFile()) throw new IOException("不是普通卡片文件");
@@ -318,7 +414,7 @@ public final class PngCardRewriter {
             .equals(version.lastModifiedTime())
             || !current.creationTime()
                 .equals(version.creationTime())
-            || !Objects.equals(current.fileKey(), version.fileKey())) throw new IOException("改名期间蓝图来源已变化");
+            || !Objects.equals(current.fileKey(), version.fileKey())) throw new IOException("重写期间蓝图来源已变化");
     }
 
     private static final class Metadata {
@@ -353,8 +449,8 @@ public final class PngCardRewriter {
 
         final long bodyLength;
         long bodyOffset, bodySeen, imageBytes;
-        int colorType = -1;
-        boolean imageHeader, imageData, imageDataEnded, paletteSeen, headerSeen, bodyEnded, ended;
+        PngCardReader.ImageHeader image;
+        boolean imageData, imageDataEnded, paletteSeen, headerSeen, bodyEnded, ended;
 
         CopyState(long bodyLength) {
             this.bodyLength = bodyLength;
@@ -364,16 +460,15 @@ public final class PngCardRewriter {
             for (byte c : typeBytes)
                 if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) throw new IOException("非法 PNG 块类型");
             if ((typeBytes[2] & 32) != 0) throw new IOException("非法 PNG 块类型");
-            if (!imageHeader && !type.equals("IHDR")) throw new IOException("IHDR 必须为首块");
+            if (image == null && !type.equals("IHDR")) throw new IOException("IHDR 必须为首块");
             if (bodySeen > 0 && !type.equals("qzBd")) bodyEnded = true;
             if (imageData && !type.equals("IDAT")) imageDataEnded = true;
             switch (type) {
                 case "IHDR":
-                    if (imageHeader || length != 13) throw new IOException("非法 IHDR");
-                    imageHeader = true;
+                    if (image != null || length != 13) throw new IOException("非法 IHDR");
                     break;
                 case "IDAT":
-                    if (headerSeen || imageDataEnded || (colorType == 3 && !paletteSeen))
+                    if (headerSeen || imageDataEnded || (image.colorType == 3 && !paletteSeen))
                         throw new IOException("非法 IDAT 位置或缺少调色板");
                     imageData = true;
                     imageBytes = Math.addExact(imageBytes, length);
@@ -384,8 +479,8 @@ public final class PngCardRewriter {
                         || length == 0
                         || length > 768
                         || length % 3 != 0
-                        || colorType == 0
-                        || colorType == 4) throw new IOException("非法 PLTE");
+                        || image.colorType == 0
+                        || image.colorType == 4) throw new IOException("非法 PLTE");
                     paletteSeen = true;
                     break;
                 case "qzHd":
