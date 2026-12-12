@@ -34,7 +34,7 @@ public final class SingleplayerSession {
 
         void capture(int dimension, long[] first, long[] second, String name, Consumer<Outcome<UUID>> reply);
 
-        void library(String query, UUID cursor, Consumer<Outcome<LibraryPage>> reply);
+        Query library(String query, UUID cursor, Consumer<Outcome<LibraryPage>> reply);
 
         Query materialDemand(UUID instance, String query, String cursor, Consumer<Outcome<MaterialDemand.Page>> reply);
 
@@ -100,13 +100,16 @@ public final class SingleplayerSession {
         }
     }
 
+    /** 同一游标覆盖可用卡片和无法读取的文件。后者只有文件标识，不能充当已验证的蓝图身份。 */
     public static final class LibraryPage {
 
         public final List<BlueprintSummary> cards;
+        public final List<UUID> unreadable;
         public final UUID next;
 
-        public LibraryPage(List<BlueprintSummary> cards, UUID next) {
+        public LibraryPage(List<BlueprintSummary> cards, List<UUID> unreadable, UUID next) {
             this.cards = Collections.unmodifiableList(new ArrayList<>(cards));
+            this.unreadable = Collections.unmodifiableList(new ArrayList<>(unreadable));
             this.next = next;
         }
     }
@@ -291,8 +294,8 @@ public final class SingleplayerSession {
         submit(done -> backend.capture(dimension, a, b, name, done), reply);
     }
 
-    public void library(String query, UUID cursor, Consumer<Outcome<LibraryPage>> reply) {
-        submit(done -> backend.library(query, cursor, done), reply);
+    public Query library(String search, UUID cursor, Consumer<Outcome<LibraryPage>> reply) {
+        return query(done -> backend.library(search, cursor, done), reply);
     }
 
     public Query materialDemand(UUID instance, String query, String cursor,
