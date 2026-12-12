@@ -172,20 +172,36 @@ public final class Materials {
         ACCEPTED
     }
 
+    /** 只汇总同一单位的实际转移量和请求量。 */
+    public static final class TransferTotal {
+
+        public final long actualMoved, requested;
+
+        public TransferTotal(long actualMoved, long requested) {
+            this.actualMoved = actualMoved;
+            this.requested = requested;
+        }
+
+        public TransferTotal plus(TransferTotal next) {
+            return new TransferTotal(Math.addExact(actualMoved, next.actualMoved), Math.addExact(requested, next.requested));
+        }
+    }
+
     public static final class Result {
 
         public final UUID instance;
         public final Code code;
-        public final long actualMoved, requested, containerRevision, unresolved;
+        /** 分材料计量或转移量未知时没有合计；不能用 0/0 代替。 */
+        public final TransferTotal total;
+        public final long containerRevision, unresolved;
         public final boolean reconstructionUnavailable;
         public final String diagnostic;
 
-        public Result(UUID instance, Code code, long actualMoved, long requested, long containerRevision,
-            long unresolved, boolean reconstructionUnavailable, String diagnostic) {
+        public Result(UUID instance, Code code, TransferTotal total, long containerRevision, long unresolved,
+            boolean reconstructionUnavailable, String diagnostic) {
             this.instance = instance;
             this.code = code;
-            this.actualMoved = actualMoved;
-            this.requested = requested;
+            this.total = total;
             this.containerRevision = containerRevision;
             this.unresolved = unresolved;
             this.reconstructionUnavailable = reconstructionUnavailable;
