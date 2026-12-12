@@ -10,6 +10,7 @@ import java.util.function.Consumer;
 
 import club.heiqi.qz_architect.core.capture.CaptureJob;
 import club.heiqi.qz_architect.core.construction.ConstructionStatus;
+import club.heiqi.qz_architect.core.construction.SiteInspection;
 import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
@@ -38,6 +39,9 @@ public final class SingleplayerSession {
         Query library(String query, UUID cursor, Consumer<Outcome<LibraryPage>> reply);
 
         Query materialDemand(UUID instance, String query, String cursor, Consumer<Outcome<MaterialDemand.Page>> reply);
+
+        Query inspectSite(UUID instance, long revision, List<SiteInspection.Cell> cells,
+            Consumer<Outcome<List<SiteInspection.Result>>> reply);
 
         void renameBlueprint(BlueprintIdentity content, String name, Consumer<Outcome<BlueprintIdentity>> reply);
 
@@ -307,6 +311,15 @@ public final class SingleplayerSession {
     public Query materialDemand(UUID instance, String query, String cursor,
         Consumer<Outcome<MaterialDemand.Page>> reply) {
         return query(done -> backend.materialDemand(instance, query, cursor, done), reply);
+    }
+
+    /** 按提交的世界格顺序回读；后续检查独立受理，不重用上次现场结果。 */
+    public Query inspectSite(UUID instance, long revision, List<SiteInspection.Cell> cells,
+        Consumer<Outcome<List<SiteInspection.Result>>> reply) {
+        if (cells.isEmpty() || cells.size() > SiteInspection.MAX_CELLS) throw new IllegalArgumentException("检查格数越界");
+        List<SiteInspection.Cell> fixed = Collections.unmodifiableList(new ArrayList<>(cells));
+        if (fixed.contains(null)) throw new IllegalArgumentException("检查位置为空");
+        return query(done -> backend.inspectSite(instance, revision, fixed, done), reply);
     }
 
     public void place(BlueprintIdentity content, int dimension, long[] target, double[] look,

@@ -89,6 +89,11 @@ public final class SpatialTransform {
         return worldAnchor[axis.ordinal()];
     }
 
+    /** 局部锚格经与内容相同的映射落在世界；反向轴的格位起点不同于连续锚点。 */
+    public long[] anchorCell() {
+        return cell(localAnchor[0], localAnchor[1], localAnchor[2]);
+    }
+
     public SpatialTransform move(long x, long y, long z) {
         return new SpatialTransform(localAnchor, new long[] { x, y, z }, axes, signs);
     }
