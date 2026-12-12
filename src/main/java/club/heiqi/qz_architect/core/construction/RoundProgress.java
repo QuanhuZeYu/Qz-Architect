@@ -123,6 +123,10 @@ public final class RoundProgress {
     }
 
     // 计数读取与快照都由调用方保证线程归属和交接。
+    UUID round() {
+        return round;
+    }
+
     long rows() {
         return rows;
     }

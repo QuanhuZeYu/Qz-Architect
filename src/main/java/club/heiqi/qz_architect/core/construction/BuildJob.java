@@ -158,26 +158,30 @@ public final class BuildJob implements JobScheduler.Job {
     private Diagnostic firstProblem;
     private static final int MAX_BLOCKED_GROUPS = 32;
     private final java.util.Map<String, BlockedGroup> blockedGroups = new java.util.LinkedHashMap<>();
-    private long otherBlocked;
+    private long otherBlocked, unlocated;
+    private ConstructionReport report;
 
     private static final class BlockedGroup {
 
         final ConstructionData.Status status;
         final String identity, reason;
         final long x, y, z;
+        final long[] world;
         long count;
 
-        BlockedGroup(ConstructionData.Status status, String identity, String reason, ConstructionData.Target target) {
+        BlockedGroup(ConstructionData.Status status, String identity, String reason, ConstructionData.Target target,
+            InstanceFacts facts) {
             this.status = status;
             this.identity = identity;
             this.reason = reason;
             x = target.x;
             y = target.y;
             z = target.z;
+            world = ConstructionIssue.locate(facts.transform, target);
         }
 
         ConstructionIssue snapshot() {
-            return new ConstructionIssue(status, identity, reason, count, x, y, z);
+            return new ConstructionIssue(status, identity, reason, count, x, y, z, world);
         }
     }
 
@@ -228,6 +232,7 @@ public final class BuildJob implements JobScheduler.Job {
     }
 
     public ConstructionStatus status() {
+        State current = state;
         long rows = progress.rows(), completed = progress.completed();
         List<Diagnostic> diagnostics = new ArrayList<>(2);
         if (firstProblem != null) diagnostics.add(firstProblem);
@@ -242,17 +247,18 @@ public final class BuildJob implements JobScheduler.Job {
             problems,
             references,
             materialUsage());
-        Stage stage = state == State.STOPPING ? Stage.CLOSING
-            : state.busy() ? (opened ? Stage.BUILDING : Stage.PREPARING) : Stage.FINISHED;
+        Stage stage = current == State.STOPPING ? Stage.CLOSING
+            : current.busy() ? (opened ? Stage.BUILDING : Stage.PREPARING) : Stage.FINISHED;
         return new ConstructionStatus(
             facts.id,
             ConstructionStatus.Mode.SURVIVAL,
-            state,
+            current,
             stage,
             processed,
             rows,
             statistics,
-            diagnostics);
+            diagnostics,
+            current.busy() ? null : report);
     }
 
     public long processed() {
@@ -260,6 +266,7 @@ public final class BuildJob implements JobScheduler.Job {
     }
 
     public List<ConstructionIssue> blockedIssues() {
+        if (!state.busy()) return report.issues;
         List<ConstructionIssue> result = new ArrayList<>(blockedGroups.size());
         for (BlockedGroup group : blockedGroups.values()) result.add(group.snapshot());
         return Collections.unmodifiableList(result);
@@ -373,10 +380,12 @@ public final class BuildJob implements JobScheduler.Job {
         if (batch.readTotal < 0) return;
         long nextProcessed = Math.addExact(processed, batch.readSkipped),
             nextUnsupported = Math.addExact(unsupported, batch.readSkipped);
+        long nextUnlocated = Math.addExact(unlocated, batch.readSkipped);
         long nextReferences = Math.addExact(references, batch.readReferences);
         progress.published(batch.readTotal);
         processed = nextProcessed;
         unsupported = nextUnsupported;
+        unlocated = nextUnlocated;
         references = nextReferences;
         batch.readTotal = -1;
         batch.readSkipped = 0;
@@ -599,7 +608,7 @@ public final class BuildJob implements JobScheduler.Job {
         String key = status + "\0" + identity + "\0" + reason;
         BlockedGroup group = blockedGroups.get(key);
         if (group == null && blockedGroups.size() < MAX_BLOCKED_GROUPS) {
-            group = new BlockedGroup(status, identity, reason, item.target);
+            group = new BlockedGroup(status, identity, reason, item.target, facts);
             blockedGroups.put(key, group);
         }
         if (group == null) otherBlocked = Math.incrementExact(otherBlocked);
@@ -800,6 +809,8 @@ public final class BuildJob implements JobScheduler.Job {
         executor.materialUsage.close();
         budget.forget(this);
         budget.releaseSession(this);
+        // 仅在收尾后冻结一次；先写报告再发布 volatile 终态，正常结束和异步退出共用此处。
+        report = new ConstructionReport(this, unlocated);
         state = failure != null ? State.FAILED
             : closeReason == CloseReason.STOPPED ? State.CANCELLED
                 : closeReason == CloseReason.COMPLETED ? State.COMPLETE : State.COMPLETE_WITH_ERRORS;

@@ -184,9 +184,17 @@ public final class ConstructionStatus {
     public final long completed, total;
     public final Statistics statistics;
     public final List<Diagnostic> diagnostics;
+    /** 仅在生存建造收尾后提供；新作业不会沿用上一轮报告。 */
+    public final ConstructionReport report;
 
     public ConstructionStatus(UUID instance, Mode mode, State state, Stage stage, long completed, long total,
         Statistics statistics, List<Diagnostic> diagnostics) {
+        this(instance, mode, state, stage, completed, total, statistics, diagnostics, null);
+    }
+
+    ConstructionStatus(UUID instance, Mode mode, State state, Stage stage, long completed, long total,
+        Statistics statistics, List<Diagnostic> diagnostics, ConstructionReport report) {
+        this.report = report;
         this.instance = Objects.requireNonNull(instance);
         this.mode = Objects.requireNonNull(mode);
         this.state = Objects.requireNonNull(state);
@@ -215,11 +223,12 @@ public final class ConstructionStatus {
             && completed == s.completed
             && total == s.total
             && statistics.equals(s.statistics)
-            && diagnostics.equals(s.diagnostics);
+            && diagnostics.equals(s.diagnostics)
+            && Objects.equals(report, s.report);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(instance, mode, state, stage, completed, total, statistics, diagnostics);
+        return Objects.hash(instance, mode, state, stage, completed, total, statistics, diagnostics, report);
     }
 }
