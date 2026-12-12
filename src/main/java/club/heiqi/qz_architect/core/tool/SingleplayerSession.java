@@ -43,6 +43,8 @@ public final class SingleplayerSession {
         Query inspectSite(UUID instance, long revision, List<SiteInspection.Cell> cells,
             Consumer<Outcome<List<SiteInspection.Result>>> reply);
 
+        Query watchSite(UUID instance, long revision, Consumer<Outcome<SiteInspection.Changes>> reply);
+
         void renameBlueprint(BlueprintIdentity content, String name, Consumer<Outcome<BlueprintIdentity>> reply);
 
         void deleteBlueprint(BlueprintIdentity content, Consumer<Outcome<UUID>> reply);
@@ -320,6 +322,11 @@ public final class SingleplayerSession {
         List<SiteInspection.Cell> fixed = Collections.unmodifiableList(new ArrayList<>(cells));
         if (fixed.contains(null)) throw new IllegalArgumentException("检查位置为空");
         return query(done -> backend.inspectSite(instance, revision, fixed, done), reply);
+    }
+
+    /** 先接收变更通道，再查询现场；关闭查询即解除宿主监听。 */
+    public Query watchSite(UUID instance, long revision, Consumer<Outcome<SiteInspection.Changes>> reply) {
+        return query(done -> backend.watchSite(instance, revision, done), reply);
     }
 
     public void place(BlueprintIdentity content, int dimension, long[] target, double[] look,

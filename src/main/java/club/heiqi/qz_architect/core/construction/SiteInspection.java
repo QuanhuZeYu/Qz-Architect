@@ -5,6 +5,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.BiConsumer;
+import java.util.function.Predicate;
 
 import club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation;
 import club.heiqi.qz_architect.core.content.SemanticFields;
@@ -16,6 +17,12 @@ public final class SiteInspection {
     public static final int MAX_CELLS = 64;
 
     private SiteInspection() {}
+
+    /** 只读失效通知，提取后交给下一批继续合并。无变化时返回空引用。 */
+    public interface Changes {
+
+        Predicate<Cell> drain();
+    }
 
     public enum Status {
         MATCH,
