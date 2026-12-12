@@ -32,7 +32,10 @@ public final class BlueprintIdentity {
     @Override
     public String toString() {
         StringBuilder text = new StringBuilder(id.toString()).append('/');
-        for (byte value : hash) text.append(String.format("%02x", value & 255));
+        for (byte value : hash) {
+            text.append(Character.forDigit((value & 255) >>> 4, 16));
+            text.append(Character.forDigit(value & 15, 16));
+        }
         return text.toString();
     }
 }

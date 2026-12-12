@@ -9,9 +9,15 @@ public final class BlueprintSummary {
     public final UUID owner;
     public final String name, world;
     public final long bodyLength, sizeX, sizeY, sizeZ;
+    public final BlueprintMarks marks;
 
     public BlueprintSummary(BlueprintIdentity identity, UUID owner, String name, String world, long bodyLength,
         long sizeX, long sizeY, long sizeZ) {
+        this(identity, owner, name, world, bodyLength, sizeX, sizeY, sizeZ, BlueprintMarks.EMPTY);
+    }
+
+    public BlueprintSummary(BlueprintIdentity identity, UUID owner, String name, String world, long bodyLength,
+        long sizeX, long sizeY, long sizeZ, BlueprintMarks marks) {
         this.identity = identity;
         this.owner = owner;
         this.name = name;
@@ -20,5 +26,6 @@ public final class BlueprintSummary {
         this.sizeX = sizeX;
         this.sizeY = sizeY;
         this.sizeZ = sizeZ;
+        this.marks = marks;
     }
 }

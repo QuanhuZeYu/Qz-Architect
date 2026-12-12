@@ -16,6 +16,7 @@ import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.library.BlueprintIndex;
+import club.heiqi.qz_architect.core.library.BlueprintMarks;
 import club.heiqi.qz_architect.core.library.BlueprintSummary;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.qz_architect.core.material.MaterialPreparation;
@@ -37,7 +38,10 @@ public final class SingleplayerSession {
 
         void capture(int dimension, long[] first, long[] second, String name, Consumer<Outcome<UUID>> reply);
 
-        Query library(String query, UUID cursor, Consumer<Outcome<LibraryPage>> reply);
+        Query library(String query, boolean favoritesOnly, UUID cursor, Consumer<Outcome<LibraryPage>> reply);
+
+        void markBlueprint(BlueprintIdentity content, BlueprintMarks expected, BlueprintMarks marks,
+            Consumer<Outcome<BlueprintIdentity>> reply);
 
         Query materialDemand(UUID instance, String query, String cursor, Consumer<Outcome<MaterialDemand.Page>> reply);
 
@@ -309,8 +313,13 @@ public final class SingleplayerSession {
         submit(done -> backend.capture(dimension, a, b, name, done), reply);
     }
 
-    public Query library(String search, UUID cursor, Consumer<Outcome<LibraryPage>> reply) {
-        return query(done -> backend.library(search, cursor, done), reply);
+    public Query library(String search, boolean favoritesOnly, UUID cursor, Consumer<Outcome<LibraryPage>> reply) {
+        return query(done -> backend.library(search, favoritesOnly, cursor, done), reply);
+    }
+
+    public void markBlueprint(BlueprintIdentity content, BlueprintMarks expected, BlueprintMarks marks,
+        Consumer<Outcome<BlueprintIdentity>> reply) {
+        submit(done -> backend.markBlueprint(content, expected, marks, done), reply);
     }
 
     public Query materialDemand(UUID instance, String query, String cursor,

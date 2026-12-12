@@ -7,9 +7,12 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 
@@ -20,26 +23,41 @@ import club.heiqi.qz_architect.storage.png.PngCardRewriter;
 /** 卡内身份索引。后台分片发现和发布，客户端与服务端只读取同一不可变版本，不在渲染或宿主线程扫描磁盘。 */
 public final class BlueprintIndex {
 
+    @FunctionalInterface
+    public interface MarkPublisher {
+
+        void publish(MarkCommit commit) throws IOException;
+    }
+
+    @FunctionalInterface
+    public interface MarkCommit {
+
+        void run() throws IOException;
+    }
+
     public static final class Entry {
 
         public final UUID id;
         public final Path file;
         public final BlueprintIdentity identity;
         public final String name;
+        public final BlueprintMarks marks;
+        private final BlueprintMarkStore.Record record;
         private final BasicFileAttributes stamp;
 
-        private Entry(UUID id, Path file, BlueprintIdentity identity, String name, BasicFileAttributes stamp) {
+        private Entry(UUID id, Path file, BlueprintIdentity identity, String name, BasicFileAttributes stamp,
+            BlueprintMarkStore.Record record) {
             this.id = id;
             this.file = file;
             this.identity = identity;
             this.name = name;
             this.stamp = stamp;
+            this.record = record;
+            this.marks = record.marks;
         }
 
-        private boolean matches(BasicFileAttributes current) {
-            return stamp != null && stamp.size() == current.size()
-                && stamp.lastModifiedTime().equals(current.lastModifiedTime())
-                && Objects.equals(stamp.fileKey(), current.fileKey());
+        private Entry withMarks(BlueprintMarkStore.Record next) {
+            return record == next ? this : new Entry(id, file, identity, name, stamp, next);
         }
 
         private boolean preferred() {
@@ -48,12 +66,22 @@ public final class BlueprintIndex {
     }
 
     private final Path directory;
+    private final BlueprintMarkStore marks;
     private volatile PersistentMap<UUID, Entry> entries = PersistentMap.empty();
     private volatile PersistentMap<Path, Entry> byPath = PersistentMap.empty();
+    private Set<UUID> duplicates = Collections.emptySet();
     private long revision;
 
     public BlueprintIndex(Path directory) {
         this.directory = directory.toAbsolutePath().normalize();
+        marks = new BlueprintMarkStore(this.directory);
+    }
+
+    static boolean sameVersion(BasicFileAttributes stamp, BasicFileAttributes current) {
+        return stamp != null && current.isRegularFile() && stamp.size() == current.size()
+            && stamp.lastModifiedTime().equals(current.lastModifiedTime())
+            && stamp.creationTime().equals(current.creationTime())
+            && Objects.equals(stamp.fileKey(), current.fileKey());
     }
 
     public Path directory() {
@@ -78,7 +106,9 @@ public final class BlueprintIndex {
     synchronized void published(BlueprintIdentity identity, Path file, String name) {
         Entry old = entries.get(identity.id);
         if (old != null) byPath = byPath.without(old.file);
-        Entry next = new Entry(identity.id, file, identity, name, null);
+        BlueprintMarkStore.Record record = old != null && identity.equals(old.identity) ? old.record
+            : marks.load(identity, null);
+        Entry next = new Entry(identity.id, file, identity, name, null, record);
         entries = entries.with(identity.id, next);
         revision++;
     }
@@ -115,12 +145,52 @@ public final class BlueprintIndex {
         published(identity, target, name);
     }
 
-    public synchronized void delete(BlueprintIdentity identity, Path file) throws IOException {
+    /** 正式卡片删除成功后只返回本地标记的清理警告，不能让调用方误以为卡片仍在。 */
+    public synchronized String delete(BlueprintIdentity identity, Path file) throws IOException {
         requireCurrent(identity, file);
         Files.delete(file);
         UUID id = identity.id;
         byPath = byPath.without(file);
         entries = entries.without(id);
+        revision++;
+        // 目录展示一份，删除操作也只删选定路径。剩余副本仍共享这份卡内身份的标记。
+        return duplicates.contains(id) ? "" : marks.remove(identity);
+    }
+
+    /** 后台核对卡头与磁盘旧值并暂存。发布者在会话所有权锁内同步执行一次提交，锁顺序为会话、索引。 */
+    public void updateMarks(BlueprintIdentity content, BlueprintMarks expected, BlueprintMarks replacement,
+        MarkPublisher publisher) throws IOException {
+        Entry source = entries.get(content.id);
+        if (source == null || !content.equals(source.identity) || !source.marks.equals(expected))
+            throw new IOException("蓝图或标记已变化，请刷新列表");
+        if (!expected.problem.isEmpty() || !replacement.problem.isEmpty()) throw new IOException("无法编辑损坏的标记");
+        BasicFileAttributes stamp = Files.readAttributes(source.file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!stamp.isRegularFile()) throw new IOException("不是普通卡片文件");
+        try (PngCardReader card = PngCardReader.openStreaming(source.file, () -> !Thread.currentThread().isInterrupted())) {
+            if (!content.equals(card.identity())) throw new IOException("蓝图身份已变化，请刷新列表");
+        }
+        BlueprintMarkStore.Record before = marks.load(content, null);
+        if (!before.marks.problem.isEmpty()) throw new IOException(before.marks.problem);
+        if (!expected.equals(before.marks)) throw new IOException("本地标记已变化，请刷新列表");
+        try (BlueprintMarkStore.Update update = marks.new Update(content, before, replacement)) {
+            update.stage();
+            publisher.publish(() -> commitMarks(source, stamp, update, replacement));
+            update.requirePublished();
+        }
+    }
+
+    private synchronized void commitMarks(Entry source, BasicFileAttributes stamp, BlueprintMarkStore.Update update,
+        BlueprintMarks replacement) throws IOException {
+        requireCurrent(source.identity, source.file);
+        Entry current = entries.get(source.id);
+        BasicFileAttributes latest = Files.readAttributes(source.file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!current.marks.equals(source.marks) || !sameVersion(stamp, latest))
+            throw new IOException("蓝图或标记已变化，请刷新列表");
+        update.publish();
+        if (current.marks.equals(replacement)) return;
+        Entry next = current.withMarks(new BlueprintMarkStore.Record(replacement, null));
+        entries = entries.with(source.id, next);
+        if (byPath.get(source.file) == current) byPath = byPath.with(source.file, next);
         revision++;
     }
 
@@ -128,14 +198,16 @@ public final class BlueprintIndex {
         return new Scan();
     }
 
-    /** 只读定位头；同路径、同版本复用上次核验结果。同步发布与扫描相撞时丢弃旧扫描，不能盖回旧路径。 */
+    /** 卡头与本地标记分别按文件版本复用。同步发布与扫描相撞时丢弃旧扫描，不能盖回旧值。 */
     public final class Scan implements Closeable {
 
         private DirectoryStream<Path> stream;
         private Iterator<Path> files;
         private PersistentMap<UUID, Entry> discovered;
         private PersistentMap<Path, Entry> checked;
+        private final Set<UUID> copies = new HashSet<>();
         private long started;
+        private boolean noMarks;
         private boolean complete;
 
         private Scan() {}
@@ -146,6 +218,9 @@ public final class BlueprintIndex {
                 synchronized (BlueprintIndex.this) {
                     started = revision;
                 }
+                // 从未收藏或打标签的旧库无需逐卡查找记录；首次写入会使本轮扫描失效。
+                noMarks = marks.absent();
+                copies.clear();
                 discovered = PersistentMap.empty();
                 checked = PersistentMap.empty();
                 stream = Files.newDirectoryStream(directory);
@@ -160,6 +235,7 @@ public final class BlueprintIndex {
                         if (started != revision) return false;
                         entries = discovered;
                         byPath = checked;
+                        duplicates = copies;
                         revision++;
                         complete = true;
                         return true;
@@ -174,15 +250,20 @@ public final class BlueprintIndex {
             return false;
         }
 
+        private BlueprintMarkStore.Record loadMarks(BlueprintIdentity identity, BlueprintMarkStore.Record cached) {
+            return noMarks ? BlueprintMarkStore.Record.EMPTY : marks.load(identity, cached);
+        }
+
         private Entry inspect(Path file, BooleanSupplier active) {
             try {
                 BasicFileAttributes stamp = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
                 if (!stamp.isRegularFile()) return null;
                 Entry known = byPath.get(file);
-                if (known != null && known.matches(stamp) && known.file.toString().equals(file.toString())) return known;
+                if (known != null && sameVersion(known.stamp, stamp) && known.file.toString().equals(file.toString()))
+                    return known.withMarks(loadMarks(known.identity, known.record));
                 try (PngCardReader card = PngCardReader.openStreaming(file, active)) {
                     BlueprintIdentity identity = card.identity();
-                    return new Entry(identity.id, file, identity, card.name(), stamp);
+                    return new Entry(identity.id, file, identity, card.name(), stamp, loadMarks(identity, null));
                 }
             } catch (PngCardReader.OrdinaryPngException ordinary) {
                 return null;
@@ -192,7 +273,8 @@ public final class BlueprintIndex {
                 if (name.length() != 40) return null;
                 try {
                     UUID id = UUID.fromString(name.substring(0, 36));
-                    if (name.equalsIgnoreCase(id + ".png")) return new Entry(id, file, null, "", null);
+                    if (name.equalsIgnoreCase(id + ".png"))
+                        return new Entry(id, file, null, "", null, BlueprintMarkStore.Record.EMPTY);
                 } catch (IllegalArgumentException ignored) {}
                 return null;
             }
@@ -213,9 +295,11 @@ public final class BlueprintIndex {
             checked = checked.with(next.file, next);
             Entry previous = discovered.get(next.id);
             if (previous != null) {
+                copies.add(next.id);
                 // 同一张卡保留已选路径，首次发现优先规范名称；正文冲突时不在列表中任选一份。
                 if (previous.identity == null || next.identity == null || !previous.identity.equals(next.identity)) {
-                    next = new Entry(next.id, directory.resolve(next.id + ".png"), null, "", null);
+                    next = new Entry(next.id, directory.resolve(next.id + ".png"), null, "", null,
+                        BlueprintMarkStore.Record.EMPTY);
                 } else if (preferred(previous, next)) return;
             }
             discovered = discovered.with(next.id, next);
