@@ -31,6 +31,11 @@ final class BuildExecutor {
     }
 
     boolean advance(BuildJob.Work item, long deadline) {
+        // 从件可以先于主件到达。只消费本条，整组的静态完成位仍由主件执行回执提交。
+        if (item.target.pairedSecondary()) {
+            progress.complete(item.ordinal);
+            return true;
+        }
         if (execution.done(item)) { progress.complete(item.ordinal); return true; }
         if (item.capability == null) {
             listener.blocked(ConstructionData.Status.UNSUPPORTED, item, "尚无内容安装解释");

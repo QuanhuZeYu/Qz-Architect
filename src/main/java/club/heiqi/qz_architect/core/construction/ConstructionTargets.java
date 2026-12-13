@@ -188,21 +188,19 @@ public final class ConstructionTargets {
                 ? target(reader, x, y, z, current.content, interpreter, transform, Collections.emptyList())
                 : target(x, y, z, current.content, sources.get(0), interpreter, transform);
             ConstructionData.Interpretation content = selected.interpretation;
-            if (limited && content != null) content = new ConstructionData.Interpretation(
-                content.identity,
-                content.state,
-                content.tileEntity,
-                content.materials,
-                content.returned,
-                content.role,
-                content.hasCompanion ? new int[] { content.companionX, content.companionY, content.companionZ } : null,
-                content.dependent,
-                "该组成超过当前宿主单次动作工作集，需分组施工",
-                content.localState,
-                content.localBasis(),
-                content.components,
-                content.relations,
-                content.semanticComplete);
+            if (limited && content != null) {
+                content = content.withProblem("该组成超过当前宿主单次动作工作集，需分组施工");
+            }
+            for (ConstructionData.Target member : explained) {
+                if (member.interpretation == null || member.interpretation.pairing == null) continue;
+                if (explained.size() == 2 && content != null && content.pairing != null) {
+                    ConstructionData.Target peer = explained.get(0) == selected ? explained.get(1) : explained.get(0);
+                    return resolve(position, selected.content, content, peer);
+                }
+                if (content != null) content = content.withProblem("独立配对内容不能拆入其他安装组");
+                explained = Collections.emptyList();
+                break;
+            }
             return new ConstructionData.Target(x, y, z, position.ref, current.content, explained, 0, content);
         }
 
@@ -265,6 +263,19 @@ public final class ConstructionTargets {
     /** 记录、来源与解释已由准备方准入；这里只组装实际捕获成员。 */
     public static ConstructionData.Target resolve(ConstructionData.Target position, ContentRecord record,
         ConstructionData.Interpretation content, ConstructionData.Target companion) {
+        if (content != null && content.pairing != null) {
+            if (companion == null || !content.matchesCompanion(companion.interpretation,
+                companion.x - position.x, companion.y - position.y, companion.z - position.z)) {
+                content = content.withProblem("配对内容缺少相互指认的实际成员");
+                companion = null;
+            } else {
+                // 两侧同时从未绑定的目标取值，避免先写一侧改变另一侧的查找依据。
+                ConstructionData.Interpretation peer = companion.interpretation;
+                companion = new ConstructionData.Target(companion.x, companion.y, companion.z, companion.ref,
+                    companion.content, Collections.emptyList(), 0, peer.bind(content));
+                content = content.bind(peer);
+            }
+        }
         ConstructionData.Target current = new ConstructionData.Target(position.x, position.y, position.z,
             record.ref, record, Collections.emptyList(), 0, content);
         if (companion == null) return current;

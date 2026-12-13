@@ -478,7 +478,8 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
             basis,
             value.components,
             value.relations,
-            value.semanticComplete);
+            value.semanticComplete,
+            value.pairing);
         return transform(value, transform);
     }
 
@@ -598,7 +599,8 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
             basis,
             components,
             targetRelations,
-            source.semanticComplete);
+            source.semanticComplete,
+            source.pairing);
     }
 
     /** 嵌套内容复用当前不可变快照，不重新读取实时注册表。 */

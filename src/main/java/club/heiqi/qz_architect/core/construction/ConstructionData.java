@@ -118,11 +118,21 @@ public final class ConstructionData {
         }
     }
 
+    /** 同一用途共享的不可变配对规则。来源键用于相互确认，变换后的成员共同决定目标引用。 */
+    public interface Pairing {
+        boolean primary(String role);
+
+        boolean pointsTo(SemanticValue local, SemanticValue peer);
+
+        SemanticValue bind(SemanticValue target, SemanticValue peer);
+    }
+
     public static final class Interpretation {
 
         public final String identity, role, problem;
         public final SemanticValue state;
         public final boolean tileEntity, dependent, hasCompanion;
+        public final Pairing pairing;
         public final int companionX, companionY, companionZ;
         public final List<Material> materials, returned;
         /** 本地属性与姿态基底始终保留，宿主不能编码目标时不丢弃语义。 */
@@ -155,6 +165,19 @@ public final class ConstructionData {
             SemanticValue localState, int[] localBasis,
             List<club.heiqi.qz_architect.core.content.ContentComponent> components, SemanticValue relations,
             boolean semanticComplete) {
+            this(identity, state, tileEntity, materials, returned, role, companion, dependent, problem,
+                localState, localBasis, components, relations, semanticComplete, null);
+        }
+
+        public Interpretation(String identity, SemanticValue state, boolean tileEntity, List<Material> materials,
+            List<Material> returned, String role, int[] companion, boolean dependent, String problem,
+            SemanticValue localState, int[] localBasis,
+            List<club.heiqi.qz_architect.core.content.ContentComponent> components, SemanticValue relations,
+            boolean semanticComplete, Pairing pairing) {
+            if (pairing != null && companion == null) {
+                throw new IllegalArgumentException("配对内容缺少来源格差");
+            }
+            this.pairing = pairing;
             this.identity = Objects.requireNonNull(identity);
             this.state = state;
             this.tileEntity = tileEntity;
@@ -199,17 +222,33 @@ public final class ConstructionData {
         }
 
         public Interpretation withProblem(String reason) {
-            return new Interpretation(identity, state, tileEntity, materials, returned, role,
+            return copy(state, reason);
+        }
+
+        Interpretation bind(Interpretation peer) {
+            return copy(Objects.requireNonNull(pairing.bind(state, peer.state)), problem);
+        }
+
+        private Interpretation copy(SemanticValue target, String reason) {
+            return new Interpretation(identity, target, tileEntity, materials, returned, role,
                 hasCompanion ? new int[] { companionX, companionY, companionZ } : null, dependent, reason,
-                localState, localBasis, components, relations, semanticComplete);
+                localState, localBasis, components, relations, semanticComplete, pairing);
         }
 
         public boolean primary() {
+            if (pairing != null) return pairing.primary(role);
             return !"upper".equals(role) && !"head".equals(role);
         }
 
         public boolean matchesCompanion(Interpretation other) {
             if (other == null || !hasCompanion || !other.hasCompanion || !identity.equals(other.identity)) return false;
+            if (pairing != other.pairing) return false;
+            if (pairing != null) {
+                return semanticComplete && other.semanticComplete && primary() != other.primary()
+                    && java.util.Arrays.equals(localBasis, other.localBasis)
+                    && pairing.pointsTo(localState, other.localState)
+                    && pairing.pointsTo(other.localState, localState);
+            }
             if (("head".equals(role) && "foot".equals(other.role))
                 || ("foot".equals(role) && "head".equals(other.role)))
                 return Objects.equals(
@@ -253,6 +292,12 @@ public final class ConstructionData {
     }
 
     public static final class Target {
+        /** 只有已配齐的从格由主格统一消费。缺件仍交由原有诊断链路。 */
+        public boolean pairedSecondary() {
+            return interpretation != null && interpretation.pairing != null && !interpretation.primary()
+                && members.size() == 2 && interpretation.problem.isEmpty();
+        }
+
 
         public final long x, y, z;
         public final RecordRef ref;
