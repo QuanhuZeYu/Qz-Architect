@@ -73,6 +73,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         /**
          * 普通空片保持 preparing 额度；minimum 超过 available 时，后台先释放计账 partial，
          * 核心归还预留并按新 minimum 整份申请，使多个会话能交回额度后扩容。
+         * 非空批的 minimum 仅提示下一批的首次申请，实际准备仍按本次取得的额度准入。
          * blockedOnAck 表示阶段屏障，后台交回执行权，等待宿主确认后续读。
          */
         public Next(List<Operation> operations, long minimum, boolean exhausted, long bytes, boolean blockedOnAck,
@@ -167,6 +168,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
     private RestoreWorkerLane.Ticket<Long> opening;
     private RestoreWorkerLane.Ticket<Void> cleanup;
     private long openingHeld, confirmed, reportedErrors, prefetchBatches, hostWhileBackgroundSteps;
+    private long nextMinimum = 512;
     private int pipelinePeakSlots;
     private boolean prepared, exhausted, closing, worldDirty, flushing;
 
@@ -345,6 +347,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
                     throw new IllegalStateException("创造恢复批次交接额度或确认责任非法");
                 batch.operations = next.operations;
                 batch.completion = next.completion;
+                nextMinimum = batch.minimum;
                 if (next.bytes < batch.held) {
                     budget.release(batch.held - next.bytes);
                     batch.held = next.bytes;
@@ -473,6 +476,8 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         int slots = (active == null ? 0 : 1) + (acknowledging == null ? 0 : 1) + (preparing == null ? 0 : 1);
         if (preparing == null && slots < 2) {
             preparing = new Batch();
+            // 大工作区每次从半额试探会多等一轮宿主唤醒。降低上限时仍由下方按实时 limit 裁剪。
+            preparing.minimum = nextMinimum;
             if (active != null) prefetchBatches++;
             slots++;
             pipelinePeakSlots = Math.max(pipelinePeakSlots, slots);

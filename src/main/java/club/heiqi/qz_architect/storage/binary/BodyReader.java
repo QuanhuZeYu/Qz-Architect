@@ -544,6 +544,52 @@ public final class BodyReader implements ContentReader {
         return new AttachmentScanCursor();
     }
 
+    /**
+     * 按物理行逆序同时推进所有桶，单格的交付顺序与 attachmentBucket 完全一致。
+     * 适用于有界批量整理，避免每个桶都从头到尾随机换入同一组 PNG 段。
+     * 所有链验证结束前不能发布整理结果；任一读取或接收错误均须放弃本次整理。
+     */
+    public final class AttachmentChainScan {
+
+        private final ByteBuffer links = ByteBuffer.allocate(BodyWriter.SPATIAL_BUCKETS * Long.BYTES);
+        private final ByteBuffer rows = ByteBuffer.allocate(1024 * BodyWriter.SPATIAL_ROW_SIZE);
+        private long remaining = attachmentCount;
+        private int buffered;
+
+        private AttachmentChainScan() throws IOException {
+            if (remaining > 0) readFully(attachmentHeads, links.array(), links.capacity());
+        }
+
+        public boolean advance(long maximumRows, AttachmentScanConsumer receiver) throws IOException {
+            if (maximumRows < 0) throw new IllegalArgumentException("附件索引访问上限不能为负");
+            for (long visited = 0; remaining > 0 && visited < maximumRows; visited++) {
+                checkActive();
+                if (buffered == 0) {
+                    int count = (int) Math.min(remaining, rows.capacity() / BodyWriter.SPATIAL_ROW_SIZE);
+                    long start = attachmentRows + (remaining - count) * BodyWriter.SPATIAL_ROW_SIZE;
+                    readFully(start, rows.array(), count * BodyWriter.SPATIAL_ROW_SIZE);
+                    buffered = count;
+                }
+                rows.position(--buffered * BodyWriter.SPATIAL_ROW_SIZE);
+                SpatialRow row = spatialRow(rows, remaining - 1, true);
+                int bucket = SpillSpatialIndex.bucket(row.x, row.y, row.z) * Long.BYTES;
+                if (links.getLong(bucket) != remaining) throw new IOException("附件索引行与桶链不符：" + remaining);
+                links.putLong(bucket, row.next);
+                remaining--;
+                receiver.accept(row.x, row.y, row.z, row.id);
+            }
+            if (remaining != 0) return false;
+            for (int i = 0; i < links.capacity(); i += Long.BYTES) {
+                if (links.getLong(i) != 0) throw new IOException("附件索引有未消费的桶链");
+            }
+            return true;
+        }
+    }
+
+    public AttachmentChainScan scanAttachmentChains() throws IOException {
+        return new AttachmentChainScan();
+    }
+
     public ContentRecord attachmentRecord(long id, long x, long y, long z) throws IOException {
         ContentRecord content = record(new RecordRef(ContentRecord.ANNEX, id));
         long[] at = position(content.value);
