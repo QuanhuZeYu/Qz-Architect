@@ -23,6 +23,7 @@ public final class PngCardReader implements BodyByteSource {
 
     private final Path path;
     private FileChannel file;
+    private CardFileAccess access;
     private boolean intermittent;
     private final ByteBuffer header = ByteBuffer.allocate(8);
     private final java.util.function.BooleanSupplier active;
@@ -52,16 +53,37 @@ public final class PngCardReader implements BodyByteSource {
     public PngCardReader(Path path, java.util.function.BooleanSupplier active) throws IOException {
         this.active = java.util.Objects.requireNonNull(active);
         this.path = path;
-        file = FileChannel.open(path);
+        openChannel();
         try {
             scan();
         } catch (IOException | RuntimeException | Error e) {
             try {
-                file.close();
+                closeChannel();
             } catch (IOException close) {
                 e.addSuppressed(close);
             }
             throw e;
+        }
+    }
+
+    private void openChannel() throws IOException {
+        access = CardFileAccess.beginRead(path);
+        try {
+            file = FileChannel.open(path);
+        } catch (IOException | RuntimeException | Error error) {
+            access.endRead();
+            access = null;
+            throw error;
+        }
+    }
+
+    private void closeChannel() throws IOException {
+        if (access == null) return;
+        try {
+            file.close();
+        } finally {
+            access.endRead();
+            access = null;
         }
     }
 
@@ -79,7 +101,7 @@ public final class PngCardReader implements BodyByteSource {
      */
     public static PngCardReader openShared(Path path, java.util.function.BooleanSupplier active) throws IOException {
         PngCardReader card = new PngCardReader(path, active);
-        card.file.close();
+        card.closeChannel();
         card.intermittent = true;
         return card;
     }
@@ -306,10 +328,13 @@ public final class PngCardReader implements BodyByteSource {
         } else cached = new CachedSegment();
         try {
             if (intermittent) {
-                try (FileChannel input = FileChannel.open(path)) {
-                    file = input;
-                    readSegment(segment, cached);
-                }
+                CachedSegment target = cached;
+                CardFileAccess.segment(path, () -> {
+                    try (FileChannel input = FileChannel.open(path)) {
+                        file = input;
+                        readSegment(segment, target);
+                    }
+                });
             } else readSegment(segment, cached);
         } catch (IOException e) {
             // 先处理取消；活动读取中的损坏段缓存错误，后续访问复用同一结果。
@@ -349,7 +374,7 @@ public final class PngCardReader implements BodyByteSource {
     public void close() throws IOException {
         intermittent = false;
         segments.clear();
-        file.close();
+        closeChannel();
     }
 
     public static final class OrdinaryPngException extends IOException {

@@ -14,6 +14,7 @@ import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.CompletionStage;
 import java.util.zip.CRC32;
 import java.util.zip.DeflaterOutputStream;
 
@@ -39,12 +40,35 @@ public final class PngCardRewriter {
         }
     }
 
+    /** 调用方已核对索引和删除权限；读者未退出时原卡保持不动。 */
+    public static void delete(Path card) throws IOException {
+        CardFileAccess.publish(card, () -> Files.delete(card));
+    }
+
     public static void atomicReplace(Path staged, Path target) throws IOException {
-        try {
-            Files.move(staged, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } catch (IOException | RuntimeException error) {
-            throw new PublicationUnknown("卡片原子替换结果未知", error);
+        CardFileAccess.publish(target, () -> {
+            try {
+                Files.move(staged, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException | RuntimeException error) {
+                throw new PublicationUnknown("卡片原子替换结果未知", error);
+            }
+        });
+    }
+
+    /** 先取得旧文件的发布权，再公开新名称；旧读者忙时还没有产生第二份正式卡。 */
+    public static void publishRename(Path staged, Path source, Path target) throws IOException {
+        if (source.equals(target)) {
+            atomicReplace(staged, source);
+            return;
         }
+        CardFileAccess.publish(source, () -> {
+            Files.move(staged, target);
+            try {
+                Files.delete(source);
+            } catch (IOException | RuntimeException error) {
+                throw new PublicationUnknown("新文件已保存，但未能移除旧名称：" + source, error);
+            }
+        });
     }
 
     public static RewriteSession beginRename(Path card, BlueprintIdentity expected, String name) throws IOException {
@@ -94,6 +118,8 @@ public final class PngCardRewriter {
         private final CopyState state;
         private final java.util.concurrent.atomic.AtomicBoolean cancelled = new java.util.concurrent.atomic.AtomicBoolean();
         private RandomAccessFile original;
+        private CardFileAccess reading;
+        private CompletionStage<Void> waiting;
         private FileOutputStream file;
         private DataOutputStream output;
         private String type;
@@ -127,6 +153,7 @@ public final class PngCardRewriter {
                 cover == null ? "card-rename-" : "card-cover-",
                 ".tmp");
             try {
+                reading = CardFileAccess.beginRead(card);
                 original = new RandomAccessFile(card.toFile(), "r");
                 file = new FileOutputStream(temporary.toFile());
                 output = new DataOutputStream(file);
@@ -154,6 +181,11 @@ public final class PngCardRewriter {
 
         public boolean unknown() {
             return unknown;
+        }
+
+        /** 非空表示封面已封口但尚未尝试替换。读句柄归还后沿原版本续行，不重新生成临时卡。 */
+        public CompletionStage<Void> waitingForReaders() {
+            return waiting;
         }
 
         public long copiedBytes() {
@@ -254,10 +286,17 @@ public final class PngCardRewriter {
                         }
                         phase = 2;
                     } else {
-                        requireSource(card, version);
-                        active();
+                        waiting = null;
                         try {
-                            replacement.publish(temporary, card);
+                            if (!CardFileAccess.betweenSegments(card, deadline, () -> {
+                                requireSource(card, version);
+                                active();
+                                replacement.publish(temporary, card);
+                            })) return false;
+                        } catch (CardFileAccess.Reading busy) {
+                            if (cover == null) throw busy;
+                            waiting = busy.drained;
+                            return false;
                         } catch (PublicationUnknown error) {
                             unknown = true;
                             throw error;
@@ -303,6 +342,10 @@ public final class PngCardRewriter {
                 else failure.addSuppressed(error);
             } finally {
                 original = null;
+            }
+            if (reading != null) {
+                reading.endRead();
+                reading = null;
             }
             if (cover != null) try {
                 cover.close();

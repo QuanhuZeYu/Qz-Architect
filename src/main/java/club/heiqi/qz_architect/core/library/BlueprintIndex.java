@@ -131,24 +131,14 @@ public final class BlueprintIndex {
             return;
         }
         Path target = BlueprintFileName.available(directory, name, identity.id, source);
-        if (source.equals(target)) {
-            PngCardRewriter.atomicReplace(staged, target);
-        } else {
-            // 新名称绝不覆盖。先公开完整的新卡，再移除旧名；移动原卡后再覆盖它会在 Windows 上碰到旧读句柄。
-            Files.move(staged, target);
-            try {
-                Files.delete(source);
-            } catch (IOException | RuntimeException error) {
-                throw new PngCardRewriter.PublicationUnknown("新文件已保存，但未能移除旧名称：" + source, error);
-            }
-        }
+        PngCardRewriter.publishRename(staged, source, target);
         published(identity, target, name);
     }
 
     /** 正式卡片删除成功后只返回本地标记的清理警告，不能让调用方误以为卡片仍在。 */
     public synchronized String delete(BlueprintIdentity identity, Path file) throws IOException {
         requireCurrent(identity, file);
-        Files.delete(file);
+        PngCardRewriter.delete(file);
         UUID id = identity.id;
         byPath = byPath.without(file);
         entries = entries.without(id);
