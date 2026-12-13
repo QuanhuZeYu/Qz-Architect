@@ -74,7 +74,7 @@ public final class ConstructionBackend implements BuildJob.Backend {
         ConstructionData.Interpreter interpreter, java.util.function.Consumer<String> contentLog) {
         // 旧入口也固定完整能力后派生目标视图，避免空解释器绕过初装选择。
         ConstructionData.Interpreter fixed = interpreter == null ? ContentSemantics.snapshot() : interpreter;
-        this.interpreter = fixed.forConstruction(facts.construction.initialContents);
+        this.interpreter = fixed.forProjection(facts).forConstruction(facts.construction.initialContents);
         this.contentLog = contentLog;
         if (cellBytes <= 0) throw new IllegalArgumentException("现场值的内存上界必须为正数");
         // 宿主逐项执行，现场峰值按本批实际最大成员数计算；普通格位不承担64成员的最坏成本。

@@ -14,6 +14,7 @@ import java.util.Set;
 import club.heiqi.qz_architect.core.construction.ConstructionConfig.InitialContents;
 import club.heiqi.qz_architect.core.construction.ConstructionData;
 import club.heiqi.qz_architect.core.construction.ConstructionData.Interpretation;
+import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 import club.heiqi.qz_architect.core.storage.ContentReader;
 
@@ -26,6 +27,11 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     public interface Capability {
 
         Interpretation interpret(ContentRecord record) throws IOException;
+
+        /** 将蓝图局部关系绑定到实例。关闭时仍须处理现场有默认公共地址的端点。 */
+        default SemanticValue projectConnections(ContentRecord record, InstanceFacts instance) throws IOException {
+            return record.value;
+        }
 
         /** 输入映射后投影施工目标；重复投影须幂等，来源备份和现场值沿原合同保留。 */
         default SemanticValue constructionState(ContentSemantics context, String identity, SemanticValue state,
@@ -102,9 +108,11 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     private final Set<String> names;
     private final long revision, interpretationBound;
     private final InitialContents initialContents;
+    private final InstanceFacts instance;
 
     private ContentSemantics(ContentRegistry<Capability> registry, List<InputMapper> inputs, long revision) {
         this.initialContents = null;
+        this.instance = null;
         this.registry = registry;
         this.inputs = Collections.unmodifiableList(inputs);
         this.names = registry.identities();
@@ -118,13 +126,14 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     }
 
     /** 用途只改变目标投影策略，注册身份、输入链与解释上界沿用同一固定版本。 */
-    private ContentSemantics(ContentSemantics source, InitialContents contents) {
+    private ContentSemantics(ContentSemantics source, InstanceFacts instance, InitialContents contents) {
         this.registry = source.registry;
         this.inputs = source.inputs;
         this.names = source.names;
         this.revision = source.revision;
         this.interpretationBound = source.interpretationBound;
-        this.initialContents = java.util.Objects.requireNonNull(contents);
+        this.instance = instance;
+        this.initialContents = contents;
     }
 
     public static synchronized void register(String identity, String provider, String replaces, Capability capability) {
@@ -341,8 +350,13 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     }
 
     @Override
+    public ContentSemantics forProjection(InstanceFacts instance) {
+        return new ContentSemantics(this, java.util.Objects.requireNonNull(instance), initialContents);
+    }
+
+    @Override
     public ContentSemantics forConstruction(InitialContents contents) {
-        return new ContentSemantics(this, contents);
+        return new ContentSemantics(this, instance, java.util.Objects.requireNonNull(contents));
     }
 
     public long revision() {
@@ -418,10 +432,14 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     public ContentRecord project(ContentRecord record, ContentRecord sourceContext) throws IOException {
         InputMapper input = inputMapper(record);
         ContentRecord formal = input == null ? record : input.project(record, sourceContext);
-        if (initialContents == null) return formal;
+        if (instance == null && initialContents == null) return formal;
         Capability capability = registry.find(formal.contract);
-        SemanticValue state = capability == null ? initialInventory(formal.value, initialContents)
-            : capability.constructionState(this, formal.contract, formal.value, initialContents);
+        SemanticValue state = instance == null || capability == null ? formal.value
+            : capability.projectConnections(formal, instance);
+        if (initialContents != null) {
+            state = capability == null ? initialInventory(state, initialContents)
+                : capability.constructionState(this, formal.contract, state, initialContents);
+        }
         if (state == null) throw new IOException("施工目标投影没有交付正式状态：" + formal.contract);
         return state == formal.value ? formal : new ContentRecord(formal.ref, formal.contract, state);
     }

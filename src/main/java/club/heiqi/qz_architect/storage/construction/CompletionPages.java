@@ -115,6 +115,8 @@ public final class CompletionPages implements AutoCloseable {
             hash.update((byte) (facts.construction.initialContents.inventory ? 1 : 0));
             hash.update((byte) (facts.construction.initialContents.fluids ? 1 : 0));
             hash.update((byte) (facts.construction.initialContents.energy ? 1 : 0));
+            // 默认关闭沿用旧进度；切换成带频道的目标时不能跳过先前未配置的端点。
+            if (facts.construction.retainConnections) hash.update((byte) 1);
             StringBuilder name = new StringBuilder();
             for (byte value : hash.digest()) name.append(String.format("%02x", value & 255));
             return root.resolve(facts.id.toString()).resolve(name + ".dat");

@@ -9,6 +9,7 @@ import club.heiqi.qz_architect.core.construction.ConstructionStatus.Mode;
 import club.heiqi.qz_architect.core.content.ContentRecord;
 import club.heiqi.qz_architect.core.content.RecordRef;
 import club.heiqi.qz_architect.core.content.SemanticValue;
+import club.heiqi.qz_architect.core.instance.InstanceFacts;
 
 /** 内容安装、现场复核和材料结算共用的施工数据，与扫描作业生命周期无关。 */
 public final class ConstructionData {
@@ -80,6 +81,9 @@ public final class ConstructionData {
 
     /** 内容提供者共同解释来源与正式记录；返回值只含语义，不含宿主编码或来源正文。 */
     public interface Interpreter {
+
+        /** 实例范围内解析蓝图的内部关系；不影响共享蓝图、现场观察或初装选项。 */
+        default Interpreter forProjection(InstanceFacts instance) { return this; }
 
         /** 目标用途派生视图；现场解释继续使用原始完整快照。 */
         default Interpreter forConstruction(ConstructionConfig.InitialContents initialContents) { return this; }

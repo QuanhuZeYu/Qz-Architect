@@ -68,6 +68,11 @@ public final class ConstructionConfig {
         return new ConstructionConfig(axis, reverse, chunkSlices, force, retainConnections, tracking, initialContents);
     }
 
+    /** 只投影蓝图中已验证的内部连接，不沿用原世界的频道地址。 */
+    public ConstructionConfig withConnections(boolean enabled) {
+        return new ConstructionConfig(axis, reverse, chunkSlices, force, enabled, tracking, initialContents);
+    }
+
     public ConstructionConfig withInitialContents(InitialContents initialContents) {
         return new ConstructionConfig(axis, reverse, chunkSlices, force, retainConnections, tracking, initialContents);
     }
