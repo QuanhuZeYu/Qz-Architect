@@ -44,9 +44,14 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
 
     /**
      * 本批所有 apply 和世界 flush 完成后，由原后台所有者分片确认。
-     * 返回 true 前释放本批资料，核心随后归还本批快照额度。
+     * 返回 true 前释放本批资料，核心随后归还剩余的快照额度。
      */
     public interface Completion {
+
+        /** 仅供宿主应用的临时峰值，已计入 Next.bytes；世界提交后不再用于确认，缺省保留整批。 */
+        default long hostWorkspaceBytes() {
+            return 0;
+        }
 
         boolean complete(long workNanos) throws IOException;
     }
@@ -130,7 +135,7 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         }
     }
 
-    /** 批次的预留覆盖未发布的 partial、就绪动作、宿主执行和后台确认的完整生命周期。 */
+    /** 逐项预留覆盖准备至确认；仅宿主临时峰值可在世界提交后归还。 */
     private static final class Batch {
 
         long held, minimum = 512, blockedAt = -1, readAt;
@@ -399,9 +404,16 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
                 if (worldDirty && !flushWorld(deadline)) return JobStep.CONTINUE;
                 if (acknowledging == null) {
                     Batch batch = active;
+                    long workspace = batch.completion.hostWorkspaceBytes();
+                    if (workspace < 0 || workspace > batch.held) throw new IllegalStateException("恢复批次宿主工作区超出预留");
                     active = null;
                     acknowledging = batch;
                     batch.operations = Collections.emptyList();
+                    // 写入与刷新都已结束。确认持有的逐项资料仍计费，下一批不必等确认回到宿主才开始申请。
+                    if (workspace > 0) {
+                        budget.release(workspace);
+                        batch.held -= workspace;
+                    }
                     // Executor 提交建立宿主 applied 标记到 Completion 的 happens-before。
                     batch.acknowledging = lane
                         .submit(() -> batch.completion.complete(workNanos()), done -> !done, 1, true, false);
@@ -489,6 +501,8 @@ public final class CreativeRestoreJob implements JobScheduler.Job {
         long limit = budget.limit(), minimum = Math.min(batch.minimum, limit);
         long target = Math.max(minimum, Math.max(512, limit / 2));
         if (batch.held < minimum) {
+            // 本作业的活动批已经占满余量时，逐格登记等待没有意义；提交后必定再次补位。
+            if (active != null && minimum - batch.held > limit - active.held) return;
             long extra = budget
                 .acquire(this, minimum - batch.held, Math.max(minimum - batch.held, target - batch.held));
             if (extra == 0) return;
