@@ -78,6 +78,7 @@ public final class SiteInspection {
                 unknown("内容语义不完整");
                 return;
             }
+            if (subject.partialOrientation) field("orientation_fit", "partial");
             field("facing", SemanticFields.text(subject.state, "facing"));
             field("up", SemanticFields.text(subject.state, "up"));
             describe.accept(subject, this);

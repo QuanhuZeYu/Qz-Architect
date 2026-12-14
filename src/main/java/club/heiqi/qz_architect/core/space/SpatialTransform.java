@@ -69,6 +69,24 @@ public final class SpatialTransform {
         return new SpatialTransform(ORIGIN, ORIGIN, axes, signs);
     }
 
+    /**
+     * 仅供直立部件选择朝向，不用于格位、连续点或连接。保留仍在水平面上的轴；
+     * 上下反射只去掉竖轴符号，侧倒则绕未倾斜的水平轴转回直立，保留原手性。
+     */
+    public SpatialTransform uprightOrientation() {
+        if (axes[1] == 1 && signs[1] == 1) return orientation();
+        int[] levelAxes = axes.clone();
+        int[] levelSigns = signs.clone();
+        if (axes[1] != 1) {
+            int side = axes[0] == 1 ? 0 : 2;
+            levelAxes[side] = axes[1];
+            levelSigns[side] = -signs[side] * signs[1];
+        }
+        levelAxes[1] = 1;
+        levelSigns[1] = 1;
+        return new SpatialTransform(ORIGIN, ORIGIN, levelAxes, levelSigns);
+    }
+
     /** 局部正轴在世界中的带符号轴号，编码与 basis 一致，映射方向相反。 */
     int worldAxis(int local) {
         int world = axes[0] == local ? 0 : axes[1] == local ? 1 : 2;

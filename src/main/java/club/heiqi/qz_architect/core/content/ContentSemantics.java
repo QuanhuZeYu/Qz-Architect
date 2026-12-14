@@ -53,6 +53,16 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
             return transform(identity, state, transform);
         }
 
+        /**
+         * 仅可放置视图在精确变换后调用。exact 可能为空；返回 null 表示沿用精确结果或原缺口。
+         * 只有内容自身能确认某个自由度不可表达时，才替换该部分。其余配置、端口、位置与关系
+         * 仍按完整变换解释。不得借此消除资料缺失、改变材料或补造结构。工作区计入本能力声明。
+         */
+        default SemanticValue fitOrientation(ContentSemantics context, String identity, SemanticValue source,
+            SpatialTransform transform, SemanticValue exact) throws IOException {
+            return null;
+        }
+
         default long maximumInterpretationBytes() {
             return 65536;
         }
@@ -109,8 +119,10 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     private final long revision, interpretationBound;
     private final InitialContents initialContents;
     private final InstanceFacts instance;
+    private final boolean placement;
 
     private ContentSemantics(ContentRegistry<Capability> registry, List<InputMapper> inputs, long revision) {
+        this.placement = false;
         this.initialContents = null;
         this.instance = null;
         this.registry = registry;
@@ -126,7 +138,9 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
     }
 
     /** 用途只改变目标投影策略，注册身份、输入链与解释上界沿用同一固定版本。 */
-    private ContentSemantics(ContentSemantics source, InstanceFacts instance, InitialContents contents) {
+    private ContentSemantics(ContentSemantics source, InstanceFacts instance, InitialContents contents,
+        boolean placement) {
+        this.placement = placement;
         this.registry = source.registry;
         this.inputs = source.inputs;
         this.names = source.names;
@@ -349,14 +363,19 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
         return new ContentSemantics(registry, inputs, revision);
     }
 
+    /** 投影宿主统一启用已声明的局部择姿。普通快照仍用于无损语义变换。 */
+    public ContentSemantics forPlacement() {
+        return placement ? this : new ContentSemantics(this, instance, initialContents, true);
+    }
+
     @Override
     public ContentSemantics forProjection(InstanceFacts instance) {
-        return new ContentSemantics(this, java.util.Objects.requireNonNull(instance), initialContents);
+        return new ContentSemantics(this, java.util.Objects.requireNonNull(instance), initialContents, placement);
     }
 
     @Override
     public ContentSemantics forConstruction(InitialContents contents) {
-        return new ContentSemantics(this, instance, java.util.Objects.requireNonNull(contents));
+        return new ContentSemantics(this, instance, java.util.Objects.requireNonNull(contents), placement);
     }
 
     public long revision() {
@@ -551,6 +570,8 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
             SemanticValue state = capability == null ? SemanticFields.with(source.state, "pose",
                 club.heiqi.qz_architect.core.space.EntityPose.transform(pose, transform))
                 : capability.transform(this, source.identity, source.state, transform);
+            SemanticValue fitted = fit(capability, source.identity, source.state, transform, state, source.semanticComplete);
+            if (fitted != null) state = fitted;
             boolean encoded = state != null;
             if (!encoded) state = SemanticFields.with(source.state, "semantic_gap",
                 SemanticValue.text("实体姿态无法由目标挂载几何表达"));
@@ -568,7 +589,9 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
                 source.localBasis(),
                 source.components,
                 source.relations,
-                source.semanticComplete && encoded);
+                source.semanticComplete && encoded,
+                null,
+                fitted != null);
         }
         int[] old = source.localBasis();
         int[] basis;
@@ -584,7 +607,8 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
             }
             orientation = SpatialTransform.restore(1, 1, 1, 0, 0, 0, basis);
         }
-        SemanticValue state = transformState(source.identity, source.localState, orientation);
+        Oriented result = orient(source.identity, source.localState, orientation, source.semanticComplete);
+        SemanticValue state = result.state;
         SemanticValue targetRelations = transformRelations(source.relations, transform);
         if (!targetRelations.propertyValues().isEmpty()) {
             SemanticValue main = SemanticFields.get(SemanticFields.get(state, "relations"), "main");
@@ -596,7 +620,7 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
         }
         // 即使姿态恒等，也须先执行所属能力；只有完整结果未变才复用原解释。
         if (basis == old && state == source.state && targetRelations == source.relations
-            && source.components.isEmpty()) return source;
+            && source.partialOrientation == result.partial && source.components.isEmpty()) return source;
         List<ContentComponent> components = source.components.isEmpty() ? Collections.emptyList()
             : new ArrayList<>(source.components.size());
         for (ContentComponent component : source.components) {
@@ -618,11 +642,36 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
             components,
             targetRelations,
             source.semanticComplete,
-            source.pairing);
+            source.pairing,
+            result.partial);
     }
 
     /** 嵌套内容复用当前不可变快照，不重新读取实时注册表。 */
     public SemanticValue transformState(String identity, SemanticValue state, SpatialTransform transform)
+        throws IOException {
+        return orient(identity, state, transform, true).state;
+    }
+
+    private static final class Oriented {
+        final SemanticValue state;
+        final boolean partial;
+
+        Oriented(SemanticValue state, boolean partial) {
+            this.state = state;
+            this.partial = partial;
+        }
+    }
+
+    private SemanticValue fit(Capability capability, String identity, SemanticValue state, SpatialTransform transform,
+        SemanticValue exact, boolean complete) throws IOException {
+        if (!placement || !complete || capability == null || transform.isTranslation()
+            || SemanticFields.get(state, "semantic_complete") != null && !SemanticFields.flag(state, "semantic_complete")
+            || SemanticFields.get(state, "semantic_gap") != null
+            || SemanticFields.get(exact, "semantic_gap") != null) return null;
+        return capability.fitOrientation(this, identity, state, transform, exact);
+    }
+
+    private Oriented orient(String identity, SemanticValue state, SpatialTransform transform, boolean complete)
         throws IOException {
         SemanticValue saved = SemanticFields.get(state, "local_basis");
         if (saved != null) {
@@ -635,12 +684,14 @@ public final class ContentSemantics implements ConstructionData.Interpreter {
         SemanticValue target = capability == null
             ? club.heiqi.qz_architect.core.space.SpatialState.transform(state, transform)
             : capability.transform(this, identity, state, transform);
+        SemanticValue fitted = fit(capability, identity, state, transform, target, complete);
+        if (fitted != null) return new Oriented(fitted, true);
         if (target == null) {
             List<SemanticValue> basis = new ArrayList<>();
             for (int axis : transform.basis()) basis.add(SemanticValue.intValue(axis));
             target = SemanticFields.with(state, "local_basis", SemanticValue.list(basis));
         }
-        return target;
+        return new Oriented(target, false);
     }
 
     public static SemanticValue transformRelations(SemanticValue value, SpatialTransform transform) throws IOException {

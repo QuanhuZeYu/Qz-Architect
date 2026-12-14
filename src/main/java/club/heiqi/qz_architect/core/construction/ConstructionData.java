@@ -144,6 +144,8 @@ public final class ConstructionData {
         private final int[] localBasis;
         public final List<club.heiqi.qz_architect.core.content.ContentComponent> components;
         public final boolean semanticComplete;
+        /** 目标采用能力声明的部分姿态。只用于说明，不参加判等、持久化或缺口统计。 */
+        public final boolean partialOrientation;
 
         public Interpretation(String identity, SemanticValue state, boolean tileEntity, List<Material> materials,
             List<Material> returned, String role, int[] companion, boolean dependent, String problem) {
@@ -178,9 +180,19 @@ public final class ConstructionData {
             SemanticValue localState, int[] localBasis,
             List<club.heiqi.qz_architect.core.content.ContentComponent> components, SemanticValue relations,
             boolean semanticComplete, Pairing pairing) {
+            this(identity, state, tileEntity, materials, returned, role, companion, dependent, problem,
+                localState, localBasis, components, relations, semanticComplete, pairing, false);
+        }
+
+        public Interpretation(String identity, SemanticValue state, boolean tileEntity, List<Material> materials,
+            List<Material> returned, String role, int[] companion, boolean dependent, String problem,
+            SemanticValue localState, int[] localBasis,
+            List<club.heiqi.qz_architect.core.content.ContentComponent> components, SemanticValue relations,
+            boolean semanticComplete, Pairing pairing, boolean partialOrientation) {
             if (pairing != null && companion == null) {
                 throw new IllegalArgumentException("配对内容缺少来源格差");
             }
+            this.partialOrientation = partialOrientation;
             this.pairing = pairing;
             this.identity = Objects.requireNonNull(identity);
             this.state = state;
@@ -236,7 +248,7 @@ public final class ConstructionData {
         private Interpretation copy(SemanticValue target, String reason) {
             return new Interpretation(identity, target, tileEntity, materials, returned, role,
                 hasCompanion ? new int[] { companionX, companionY, companionZ } : null, dependent, reason,
-                localState, localBasis, components, relations, semanticComplete, pairing);
+                localState, localBasis, components, relations, semanticComplete, pairing, partialOrientation);
         }
 
         public boolean primary() {
