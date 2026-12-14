@@ -15,6 +15,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 import club.heiqi.qz_architect.core.collection.PersistentMap;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
@@ -66,6 +67,7 @@ public final class BlueprintIndex {
     }
 
     private final Path directory;
+    private final LongSupplier storageLimit;
     private final BlueprintMarkStore marks;
     private volatile PersistentMap<UUID, Entry> entries = PersistentMap.empty();
     private volatile PersistentMap<Path, Entry> byPath = PersistentMap.empty();
@@ -73,6 +75,11 @@ public final class BlueprintIndex {
     private long revision;
 
     public BlueprintIndex(Path directory) {
+        this(directory, () -> Long.MAX_VALUE);
+    }
+
+    public BlueprintIndex(Path directory, LongSupplier storageLimit) {
+        this.storageLimit = Objects.requireNonNull(storageLimit);
         this.directory = directory.toAbsolutePath().normalize();
         marks = new BlueprintMarkStore(this.directory);
     }
@@ -98,8 +105,51 @@ public final class BlueprintIndex {
         return entries.values();
     }
 
-    Entry find(UUID id) {
+    public Entry find(UUID id) {
         return entries.get(id);
+    }
+
+    /** 仅接收本目录已完成校验的暂存卡；文件名取自身份，已有副本一律不替换。 */
+    public synchronized void publishVerified(Path staged, BlueprintIdentity identity, String name,
+        BooleanSupplier active) throws IOException {
+        if (!directory.equals(staged.getParent()) || !staged.getFileName().toString().endsWith(".tmp")
+            || !Files.isRegularFile(staged, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("不是本库暂存卡片");
+        }
+        if (entries.get(identity.id) != null) throw new IOException("同 UUID 的卡片已存在");
+        Path target = directory.resolve(identity.id + ".png");
+        commit(staged, target, identity, name, active);
+    }
+
+    /** 只在后台调用。收卡先按声明长度做预检，正式发布时与捕获共用同一把索引锁再次裁决。 */
+    public void checkCapacity(long size, BooleanSupplier active) throws IOException {
+        checkCapacity(size, null, active);
+    }
+
+    private void checkCapacity(long size, Path replacing, BooleanSupplier active) throws IOException {
+        long limit = storageLimit.getAsLong();
+        if (limit == Long.MAX_VALUE) return;
+        if (size < 0 || size > limit) throw new IOException("蓝图超过存储额度");
+        long available = limit - size;
+        try (DirectoryStream<Path> files = Files.newDirectoryStream(directory)) {
+            for (Path file : files) {
+                if (!active.getAsBoolean()) throw new java.io.InterruptedIOException("蓝图发布已停止");
+                if (file.equals(replacing)) continue;
+                if (!file.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".png")) continue;
+                BasicFileAttributes attr = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                if (!attr.isRegularFile()) continue;
+                if (attr.size() > available) throw new IOException("蓝图库容量不足");
+                available -= attr.size();
+            }
+        }
+    }
+
+    synchronized void commit(Path staged, Path target, BlueprintIdentity identity, String name, BooleanSupplier active)
+        throws IOException {
+        checkCapacity(Files.size(staged), active);
+        if (!active.getAsBoolean()) throw new java.io.InterruptedIOException("蓝图发布已停止");
+        Files.move(staged, target);
+        published(identity, target, name);
     }
 
     // 只在正式文件发布后调用。文件版本留给下轮扫描核验，避免发布成功后再因属性读取失败而误报。
@@ -123,6 +173,7 @@ public final class BlueprintIndex {
     public synchronized void replace(Path staged, Path source, BlueprintIdentity identity, String name)
         throws IOException {
         requireCurrent(identity, source);
+        checkCapacity(Files.size(staged), source, () -> !Thread.currentThread().isInterrupted());
         if (name == null) {
             PngCardRewriter.atomicReplace(staged, source);
             // 封面虽不改身份，文件版本已变；并发扫描不能把替换期间的旧结果发布回来。

@@ -293,11 +293,15 @@ public final class BodyReader implements ContentReader {
 
     private RecordMetadata recordMetadata(RecordRef ref, java.util.function.Predicate<String> validate)
         throws IOException {
-        long id = ref.id;
+        return recordMetadata(ref.id, ref.partition, validate);
+    }
+
+    private RecordMetadata recordMetadata(long id, String expectedPartition, java.util.function.Predicate<String> validate)
+        throws IOException {
         if (id < 0 || id >= recordCount) throw new IOException("悬空记录引用");
         RecordMetadata estimated = memoryEstimates.get(id);
         if (estimated != null) {
-            if (estimated.partition != null && !ref.partition.equals(estimated.partition))
+            if (expectedPartition != null && estimated.partition != null && !expectedPartition.equals(estimated.partition))
                 throw new IOException("引用目标身份不匹配");
             return estimated;
         }
@@ -315,7 +319,7 @@ public final class BodyReader implements ContentReader {
             ValueCodec.TextScan partition = ValueCodec.scanText(data, 256);
             if (data.readLong() != id) throw new IOException("记录索引身份不符");
             ValueCodec.TextScan contract = ValueCodec.scanText(data, 256);
-            if (partition.text != null && !ref.partition.equals(partition.text))
+            if (expectedPartition != null && partition.text != null && !expectedPartition.equals(partition.text))
                 throw new IOException("引用目标身份不匹配");
             boolean verify = validate != null && contract.text != null && ContentRecord.ANNEX.equals(partition.text)
                 && validate.test(contract.text);
@@ -1044,6 +1048,49 @@ public final class BodyReader implements ContentReader {
             throw new IOException("实体记录位置越界");
     }
 
+    /** 导入不可信正文时遍历全部目录；逐记录先报价再解码，不建立全图引用表。 */
+    public void verifyStructure(long maxRecordBytes) throws IOException {
+        long attachments = 0;
+        long entities = 0;
+        for (long id = 0; id < recordCount; id++) {
+            if (recordMetadata(id, null, null).bytes > maxRecordBytes) throw new IOException("单条内容超过导入额度");
+            ContentRecord content = record(id);
+            if (ContentRecord.ANNEX.equals(content.ref.partition)) attachments++;
+            if (ContentRecord.ENTITY.equals(content.ref.partition)) entities++;
+        }
+        decodedPages.clear();
+        for (long ordinal = 0; ordinal < pageCount; ordinal++) {
+            cells(page(ordinal), true);
+            decodedPages.clear();
+        }
+        if (headerSize != 64) {
+            if (attachments != attachmentCount || entities != entityCount) {
+                throw new IOException("稀疏索引行数与正文记录数不符");
+            }
+            verifySpatial(attachmentHeads, attachmentRows, attachmentCount, ContentRecord.ANNEX);
+            verifySpatial(entityHeads, entityRows, entityCount, ContentRecord.ENTITY);
+        }
+    }
+
+    private void verifySpatial(long heads, long rows, long count, String partition) throws IOException {
+        ByteBuffer links = ByteBuffer.allocate(BodyWriter.SPATIAL_BUCKETS * Long.BYTES);
+        readFully(heads, links.array(), links.capacity());
+        // 写入按分区依次追加。行数相等、引用严格单调且分区匹配，便能逐一覆盖正文而无需全图去重表。
+        long upper = recordCount;
+        for (long ordinal = count - 1; ordinal >= 0; ordinal--) {
+            SpatialRow row = spatialRow(rows, count, ordinal);
+            if (row.id >= upper) throw new IOException("稀疏索引记录重复或乱序");
+            upper = row.id;
+            int bucket = SpillSpatialIndex.bucket(row.x, row.y, row.z) * Long.BYTES;
+            if (links.getLong(bucket) != ordinal + 1) throw new IOException("稀疏索引行与桶链不符");
+            links.putLong(bucket, row.next);
+            spatialRecord(row, partition);
+        }
+        while (links.hasRemaining()) {
+            if (links.getLong() != 0) throw new IOException("稀疏索引有未消费的桶链");
+        }
+    }
+
     /** 按存储行顺序枚举附加项和实体，每条记录交付一次。 */
     public void readExtras(RecordConsumer receiver) throws IOException {
         readExtraRows(attachmentRows, attachmentCount, ContentRecord.ANNEX, receiver);
@@ -1111,7 +1158,7 @@ public final class BodyReader implements ContentReader {
         return cells(page, false);
     }
 
-    private RecordRef[] cells(Page page, boolean unused) throws IOException {
+    private RecordRef[] cells(Page page, boolean verifyReferences) throws IOException {
         if (!active.getAsBoolean() || Thread.currentThread()
             .isInterrupted()) throw new IOException("内容读取用途已结束");
         String key = page.x + ":" + page.y + ":" + page.z + ":" + page.offset + ":" + page.length;
@@ -1130,6 +1177,7 @@ public final class BodyReader implements ContentReader {
         for (int i = 0; i < paletteSize; i++) {
             palette[i] = readRef(data);
             if (palette[i].id >= recordCount) throw new IOException("悬空页内引用");
+            if (verifyReferences) recordContract(palette[i]);
         }
         RecordRef[] cells = new RecordRef[count];
         for (int i = 0; i < count; i++) {

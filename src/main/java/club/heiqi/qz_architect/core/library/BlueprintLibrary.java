@@ -103,8 +103,7 @@ public final class BlueprintLibrary {
                     }
                 } else {
                     Path target = BlueprintFileName.available(directory, name, identity.id, null);
-                    Files.move(staged, target);
-                    index.published(identity, target, name);
+                    index.commit(staged, target, identity, name, active);
                 }
                 // 重命名之后发布事实已确定；取消不能把已公开文件伪报为取消。
                 published = identity;

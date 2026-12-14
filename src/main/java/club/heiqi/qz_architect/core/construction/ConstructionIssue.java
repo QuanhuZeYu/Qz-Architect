@@ -18,11 +18,13 @@ public final class ConstructionIssue {
     public final long count, x, y, z;
     private final long[] world;
 
-    ConstructionIssue(ConstructionData.Status status, String identity, String reason, long count, long x, long y,
+    public ConstructionIssue(ConstructionData.Status status, String identity, String reason, long count, long x, long y,
         long z, long[] world) {
-        this.status = status;
-        this.identity = identity;
-        this.reason = reason;
+        if (status == ConstructionData.Status.SATISFIED || count <= 0 || (world != null && world.length != 3))
+            throw new IllegalArgumentException("非法施工未完成项");
+        this.status = Objects.requireNonNull(status);
+        this.identity = Objects.requireNonNull(identity);
+        this.reason = Objects.requireNonNull(reason);
         this.count = count;
         this.x = x;
         this.y = y;

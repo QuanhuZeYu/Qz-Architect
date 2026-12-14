@@ -1,6 +1,8 @@
 package club.heiqi.qz_architect.core.construction;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -16,13 +18,20 @@ public final class ConstructionReport {
     public final List<ConstructionIssue> issues;
     /** 未进入分组的次数：分组额度用尽、读取阶段没有格位，二者互不重叠。 */
     public final long otherBlocked, unlocated;
-    private final InstanceFacts origin;
+    public final InstanceFacts origin;
 
     ConstructionReport(BuildJob job, long unlocated) {
-        origin = job.facts;
-        round = job.progress.round();
-        issues = job.blockedIssues();
-        otherBlocked = job.otherBlocked();
+        this(job.facts, job.progress.round(), job.blockedIssues(), job.otherBlocked(), unlocated);
+    }
+
+    public ConstructionReport(InstanceFacts origin, UUID round, List<ConstructionIssue> issues, long otherBlocked,
+        long unlocated) {
+        if (otherBlocked < 0 || unlocated < 0) throw new IllegalArgumentException("非法施工报告计数");
+        this.origin = Objects.requireNonNull(origin);
+        this.round = Objects.requireNonNull(round);
+        this.issues = Collections.unmodifiableList(new ArrayList<>(issues));
+        for (ConstructionIssue issue : this.issues) Objects.requireNonNull(issue);
+        this.otherBlocked = otherBlocked;
         this.unlocated = unlocated;
     }
 

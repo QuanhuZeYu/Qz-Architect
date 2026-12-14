@@ -8,12 +8,22 @@ public final class CaptureProgress {
     public final long completedUnits, startedUnits, totalUnits;
 
     public CaptureProgress(CaptureRequest request, long completedUnits, long startedUnits) {
-        minX = request.minX;
-        minY = request.minY;
-        minZ = request.minZ;
-        sizeX = request.sizeX();
-        sizeY = request.sizeY();
-        sizeZ = request.sizeZ();
+        this(request.minX, request.minY, request.minZ, request.sizeX(), request.sizeY(), request.sizeZ(),
+            completedUnits, startedUnits);
+    }
+
+    public CaptureProgress(long minX, long minY, long minZ, long sizeX, long sizeY, long sizeZ, long completedUnits,
+        long startedUnits) {
+        if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) throw new IllegalArgumentException("非法捕获尺寸");
+        Math.addExact(minX, sizeX - 1);
+        Math.addExact(minY, sizeY - 1);
+        Math.addExact(minZ, sizeZ - 1);
+        this.minX = minX;
+        this.minY = minY;
+        this.minZ = minZ;
+        this.sizeX = sizeX;
+        this.sizeY = sizeY;
+        this.sizeZ = sizeZ;
         totalUnits = Math.multiplyExact(Math.multiplyExact(unitsX(), unitsY()), unitsZ());
         if (completedUnits < 0 || completedUnits > startedUnits || startedUnits > totalUnits)
             throw new IllegalArgumentException("捕获单元前沿越界");

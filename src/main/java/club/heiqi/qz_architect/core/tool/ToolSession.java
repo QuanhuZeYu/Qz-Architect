@@ -22,8 +22,8 @@ import club.heiqi.qz_architect.core.material.MaterialDemand;
 import club.heiqi.qz_architect.core.material.MaterialPreparation;
 import club.heiqi.qz_architect.core.space.SpatialTransform;
 
-/** 单人世界会话向客户端发布不可变快照，业务命令经队列交给服务器宿主。 */
-public final class SingleplayerSession {
+/** 玩家独立的工具会话：本地和远程后端共用查询、命令及不可变快照。 */
+public final class ToolSession {
 
     /** 查询可跨多次增量回执；关闭由前端标记，再交所属宿主释放订阅。 */
     public interface Query extends AutoCloseable {
@@ -188,12 +188,12 @@ public final class SingleplayerSession {
         .empty();
     private volatile List<CaptureStatus> captures = Collections.emptyList();
 
-    public SingleplayerSession(Path cards, Consumer<Runnable> serverPost, Consumer<Runnable> releasePost,
+    public ToolSession(Path cards, Consumer<Runnable> serverPost, Consumer<Runnable> releasePost,
         Backend backend) {
         this(new BlueprintIndex(cards), serverPost, releasePost, backend);
     }
 
-    public SingleplayerSession(BlueprintIndex cards, Consumer<Runnable> serverPost, Consumer<Runnable> releasePost,
+    public ToolSession(BlueprintIndex cards, Consumer<Runnable> serverPost, Consumer<Runnable> releasePost,
         Backend backend) {
         this.cards = cards;
         this.serverPost = serverPost;
@@ -251,7 +251,7 @@ public final class SingleplayerSession {
     }
 
     private <T> void submit(Consumer<Consumer<Outcome<T>>> action, Consumer<Outcome<T>> reply) {
-        if (!ready()) throw new IllegalStateException("单人世界正在准备或已关闭");
+        if (!ready()) throw new IllegalStateException("工具会话正在准备或已关闭");
         try {
             serverPost.accept(() -> {
                 if (!ready()) return;
@@ -289,7 +289,7 @@ public final class SingleplayerSession {
 
     private <T> Query query(java.util.function.Function<Consumer<Outcome<T>>, Query> action,
         Consumer<Outcome<T>> reply) {
-        if (!ready()) throw new IllegalStateException("单人世界正在准备或已关闭");
+        if (!ready()) throw new IllegalStateException("工具会话正在准备或已关闭");
         PendingQuery request = new PendingQuery();
         try {
             serverPost.accept(() -> {

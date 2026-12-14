@@ -192,8 +192,10 @@ public final class ConstructionStatus {
         this(instance, mode, state, stage, completed, total, statistics, diagnostics, null);
     }
 
-    ConstructionStatus(UUID instance, Mode mode, State state, Stage stage, long completed, long total,
+    public ConstructionStatus(UUID instance, Mode mode, State state, Stage stage, long completed, long total,
         Statistics statistics, List<Diagnostic> diagnostics, ConstructionReport report) {
+        if (report != null && (mode != Mode.SURVIVAL || state.busy() || !report.origin.id.equals(instance)))
+            throw new IllegalArgumentException("施工报告与作业不匹配");
         this.report = report;
         this.instance = Objects.requireNonNull(instance);
         this.mode = Objects.requireNonNull(mode);

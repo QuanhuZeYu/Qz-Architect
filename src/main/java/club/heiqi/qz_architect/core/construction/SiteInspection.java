@@ -15,6 +15,9 @@ import club.heiqi.qz_architect.core.content.SemanticValue;
 public final class SiteInspection {
 
     public static final int MAX_CELLS = 64;
+    public static final int MAX_FIELDS = 16;
+    public static final int MAX_FIELD_KEY = 64;
+    public static final int MAX_BRIEF = 192;
 
     private SiteInspection() {}
 
@@ -95,12 +98,12 @@ public final class SiteInspection {
 
         /** 扩展可覆盖通用字段；契约没有声明该维度时传空值，移除默认说明。 */
         public void field(String key, String value) {
-            if (key.isEmpty() || key.length() > 64) return;
+            if (key.isEmpty() || key.length() > MAX_FIELD_KEY) return;
             if (value == null || value.isEmpty()) {
                 fields.remove(key);
                 return;
             }
-            if (fields.size() < 16 || fields.containsKey(key)) fields.put(key, brief(value));
+            if (fields.size() < MAX_FIELDS || fields.containsKey(key)) fields.put(key, brief(value));
         }
 
         public void unknown(String reason) {
@@ -114,9 +117,21 @@ public final class SiteInspection {
         public final String identity;
         public final Map<String, String> fields;
 
-        private Side(Description detail) {
-            identity = brief(detail.identity);
-            fields = Collections.unmodifiableMap(new LinkedHashMap<>(detail.fields));
+        private Side(String identity, Map<String, String> fields) {
+            this.identity = brief(identity);
+            this.fields = Collections.unmodifiableMap(new LinkedHashMap<>(fields));
+        }
+
+        public static Side restore(String identity, Map<String, String> fields) {
+            if (fields.size() > MAX_FIELDS) throw new IllegalArgumentException("现场字段过多");
+            for (Map.Entry<String, String> entry : fields.entrySet()) {
+                String key = entry.getKey();
+                String value = entry.getValue();
+                if (key.isEmpty() || key.length() > MAX_FIELD_KEY || value.isEmpty() || value.length() > MAX_BRIEF) {
+                    throw new IllegalArgumentException("现场字段无效");
+                }
+            }
+            return new Side(identity, fields);
         }
     }
 
@@ -127,11 +142,15 @@ public final class SiteInspection {
         public final Side target, actual;
         public final String problem;
 
-        private Result(Cell cell, Status status, Description target, Description actual, String problem) {
+        public Result(Cell cell, Status status, Side target, Side actual, String problem) {
             this.cell = Objects.requireNonNull(cell);
-            this.status = status;
-            this.target = target == null ? null : new Side(target);
-            this.actual = actual == null ? null : new Side(actual);
+            this.status = Objects.requireNonNull(status);
+            if ((target == null) != (actual == null)
+                || target == null && status != Status.UNCHECKED && status != Status.UNSUPPORTED) {
+                throw new IllegalArgumentException("现场对照缺少摘要");
+            }
+            this.target = target;
+            this.actual = actual;
             this.problem = brief(problem);
         }
     }
@@ -165,11 +184,12 @@ public final class SiteInspection {
                 observed.variant(found);
             }
         }
-        return new Result(cell, status, wanted, observed, problem);
+        return new Result(cell, status, new Side(wanted.identity, wanted.fields),
+            new Side(observed.identity, observed.fields), problem);
     }
 
     private static String brief(String text) {
         if (text == null) return "";
-        return text.length() <= 192 ? text : text.substring(0, 191) + "…";
+        return text.length() <= MAX_BRIEF ? text : text.substring(0, MAX_BRIEF - 1) + "…";
     }
 }

@@ -13,6 +13,10 @@ import club.heiqi.qz_architect.core.job.JobScheduler;
 /** 逐完整材料身份的有界观测；额度不足或统计溢出只降低统计完整性，不参与资金裁决。 */
 public final class MaterialUsage {
 
+    private static final int MAX_BYTES = 256 * 1024;
+    private static final int ROW_BYTES = 512;
+    public static final int MAX_ROWS = MAX_BYTES / ROW_BYTES;
+
     public static final class Row {
         /** 首次跟踪的真实材料；count 保留来源数量，累计量只读取下列三个字段。 */
         public final ConstructionData.Material keyMaterial;
@@ -63,6 +67,32 @@ public final class MaterialUsage {
 
         public Row valueAt(int index) { return values.valueAt(index); }
 
+        /** 按快照原序逐行还原。复用观测时的持有成本，不接纳重复身份或超预算资料。 */
+        public static final class Builder {
+            private PersistentMap<Key, Row> values = PersistentMap.empty();
+            private Key previous;
+            private long remaining = MAX_BYTES;
+            private boolean overflow;
+
+            public void add(ConstructionData.Material material, long used, long returned, long uncertain,
+                boolean rowOverflow) {
+                Key key = new Key(material);
+                if (used < 0 || returned < 0 || uncertain < 0 || key.bytes() > remaining
+                    || (previous != null && previous.compareTo(key) >= 0))
+                    throw new IllegalArgumentException("非法材料用量快照行");
+                values = values.with(key, new Row(key, used, returned, uncertain, rowOverflow));
+                remaining -= key.bytes();
+                previous = key;
+                overflow |= rowOverflow;
+            }
+
+            public Snapshot build(long revision, boolean limited) {
+                if (revision < values.size() + (limited ? 1 : 0) || (values.isEmpty() && !limited && revision != 0))
+                    throw new IllegalArgumentException("非法材料用量版本");
+                return revision == 0 ? EMPTY : new Snapshot(values, revision, limited, overflow);
+            }
+        }
+
         @Override
         public boolean equals(Object value) {
             if (value == this) return true;
@@ -90,7 +120,7 @@ public final class MaterialUsage {
 
         long bytes() {
             // 包含真实 Material 与比较副本两份 data、行、索引节点和单动作临时归并。
-            return 512L + material.identity.length() * 2L + (data == null ? 0 : data.length * 2L);
+            return ROW_BYTES + material.identity.length() * 2L + (data == null ? 0 : data.length * 2L);
         }
 
         @Override
@@ -143,8 +173,8 @@ public final class MaterialUsage {
         synchronized (budget) {
             // 字节只来自共享内存配置；纳秒仅限制本次作业的统计行工作量，二者不互换量纲。
             long available = Math.max(0, budget.limit() - budget.used());
-            long capacity = Math.min(256L * 1024, Math.min(budget.limit() / 64, available / 64));
-            maximumRows = (int) Math.min(1024, Math.min(capacity / 512, Math.max(1, readNanos / 10000)));
+            long capacity = Math.min(MAX_BYTES, Math.min(budget.limit() / 64, available / 64));
+            maximumRows = (int) Math.min(capacity / ROW_BYTES, Math.max(1, readNanos / 10000));
             maximumBytes = maximumRows == 0 ? 0 : capacity;
             // 同锁核对后仅申请可得额度，不登记等待，也不覆盖真实读取的等待者。
             if (maximumBytes != 0) reserved = budget.acquire(owner, maximumBytes, maximumBytes);

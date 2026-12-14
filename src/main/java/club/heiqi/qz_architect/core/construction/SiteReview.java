@@ -21,6 +21,27 @@ public final class SiteReview {
         example = scan.example;
     }
 
+    public static SiteReview restore(long total, long matching, long missing, long occupied, long different,
+        long unchecked, long unsupported, Result example) {
+        Scan scan = new Scan(total);
+        scan.counts[Status.MATCH.ordinal()] = matching;
+        scan.counts[Status.MISSING.ordinal()] = missing;
+        scan.counts[Status.OCCUPIED.ordinal()] = occupied;
+        scan.counts[Status.DIFFERENT.ordinal()] = different;
+        scan.counts[Status.UNCHECKED.ordinal()] = unchecked;
+        scan.counts[Status.UNSUPPORTED.ordinal()] = unsupported;
+        for (long count : scan.counts) {
+            if (count < 0 || count > total - scan.processed) throw new IllegalArgumentException("复核统计无效");
+            scan.processed += count;
+        }
+        if (example == null ? scan.processed != matching
+            : example.status == Status.MATCH || scan.counts[example.status.ordinal()] == 0) {
+            throw new IllegalArgumentException("复核示例与统计不符");
+        }
+        scan.example = example;
+        return scan.snapshot();
+    }
+
     /** 一轮只保留分项计数与一个示例，优先给出能对照字段的状态差异。 */
     public static final class Scan {
 
