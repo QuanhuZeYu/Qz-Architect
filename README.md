@@ -20,6 +20,12 @@ Minecraft 1.7.10／Forge 宿主与客户端位于 [Qz-Architect-Minecraft](../Qz
 implementation("asia.quanhuzeyu.architect:core:<版本>")
 ```
 
+## 几何节点
+
+`core.model` 仅依赖独立核心。`ModelGraph` 保存端口、连线、图库内容身份、嵌套子图和公开参数，`ModelGroups` 负责按单一出口封装与展开。`ModelCompiler` 对一次输出按需编译，复用输入没有变化的节点；把局部路径、相对对角和可选地表快照与图分开传入。
+
+`Geometry.at` 按范围反查格位，空结果保留现场。字段在消费它的点或格位上读取局部坐标和序号；实例共享来源。`ModelBlueprint` 把本轮结果逐页发布为普通蓝图，调用方提供材料槽、来源解析、透明判定与保留身份。`ModelFiles` 和 `ModelArchive` 管理可编辑模型及其可选内嵌依赖，读取任务结束时关闭。
+
 ## 语义扩展
 
 纯语义 Jar 实现 [ContentSemanticsProvider](src/main/java/club/heiqi/qz_architect/core/content/ContentSemanticsProvider.java)，在 `META-INF/services/club.heiqi.qz_architect.core.content.ContentSemanticsProvider` 列出实现全名。`install()` 使用 [ContentSemantics](src/main/java/club/heiqi/qz_architect/core/content/ContentSemantics.java) 的 `register/registerInput` 注册精确身份、提供者与显式替换关系；语义扩展只依赖核心，内容 Mod 的存在性由宿主能力边界判断。
