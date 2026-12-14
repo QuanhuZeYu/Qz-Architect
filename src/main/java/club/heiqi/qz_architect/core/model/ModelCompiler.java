@@ -13,6 +13,18 @@ import club.heiqi.qz_architect.core.model.ModelOp.Socket;
 
 /** 一份编辑会话的编译器。只求输出可达的节点，复用上一次输入未变的子图，不缓存展开后的格位。 */
 public final class ModelCompiler {
+    /** 按可达的实例节点计数，筛选在前，几何裁剪和覆盖在后。 */
+    public static final class Evaluation {
+        public final Geometry geometry;
+        public final int candidates, instances;
+
+        private Evaluation(Geometry geometry, int candidates, int instances) {
+            this.geometry = geometry;
+            this.candidates = candidates;
+            this.instances = instances;
+        }
+    }
+
     public static final class Problem extends IllegalArgumentException {
         private static final long serialVersionUID = 1L;
         public final int node;
@@ -51,7 +63,12 @@ public final class ModelCompiler {
         return compile(graph, path, cornerX, cornerZ, null);
     }
 
-    public synchronized Geometry compile(ModelGraph graph, List<long[]> path, int cornerX, int cornerZ,
+    public Geometry compile(ModelGraph graph, List<long[]> path, int cornerX, int cornerZ,
+        ModelSurface surface) {
+        return evaluate(graph, path, cornerX, cornerZ, surface).geometry;
+    }
+
+    public synchronized Evaluation evaluate(ModelGraph graph, List<long[]> path, int cornerX, int cornerZ,
         ModelSurface surface) {
         if (graph.kind != ModelOp.Kind.GEOMETRY) throw new IllegalArgumentException("输出应为几何");
         Run run = new Run(path, cornerX, cornerZ, surface);
@@ -63,7 +80,7 @@ public final class ModelCompiler {
         lastX = cornerX;
         lastZ = cornerZ;
         lastSurface = surface;
-        return geometry;
+        return new Evaluation(geometry, run.placements, run.instances);
     }
 
     private final class Run {
@@ -72,7 +89,7 @@ public final class ModelCompiler {
         final boolean pathChanged;
         final int cornerX, cornerZ;
         final ModelSurface surface;
-        int points, placements;
+        int points, placements, instances;
         long roadArea;
 
         Run(List<long[]> source, int cornerX, int cornerZ, ModelSurface surface) {
@@ -135,6 +152,7 @@ public final class ModelCompiler {
                 if (placements > ModelPoints.MAX_POINTS) throw new IllegalArgumentException("总实例候选数过多");
             }
             Result result = reuse ? old : new Result(node, links, new Inputs(node, links).execute(this), cost);
+            if (node.op == ModelOp.INSTANCE) instances += ((Geometry) result.value).selectedInstances();
             if (result.value instanceof ModelPoints) {
                 points += ((ModelPoints) result.value).size();
                 if (points > ModelPoints.MAX_POINTS * 4) throw new IllegalArgumentException("图中点集总量过大");

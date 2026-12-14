@@ -208,6 +208,11 @@ public final class Geometry {
         return Math.toIntExact(Math.round(value));
     }
 
+    // 只统计此节点建立的实例，不把已经共享的上游节点计入下游。
+    int selectedInstances() {
+        return sampler instanceof InstanceIndex ? ((InstanceIndex) sampler).selectedCount : 0;
+    }
+
     public static Geometry instances(ModelPoints points, Geometry source, ModelField selection, ModelField turns) {
         if (source.bounds.isEmpty()) {
             return EMPTY;

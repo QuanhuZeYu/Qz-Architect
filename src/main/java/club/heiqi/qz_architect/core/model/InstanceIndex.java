@@ -20,6 +20,7 @@ final class InstanceIndex implements Geometry.Sampler {
     }
 
     final Bounds bounds;
+    final int selectedCount;
     final int maxCandidates;
     private final Bounds grid;
     private final Map<Long, Entry> buckets = new HashMap<>();
@@ -46,6 +47,7 @@ final class InstanceIndex implements Geometry.Sampler {
             selected[count++] = instance;
         }
         bounds = extent;
+        selectedCount = count;
         sx = width;
         sy = source.bounds.sizeY();
         sz = depth;

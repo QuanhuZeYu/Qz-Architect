@@ -53,16 +53,29 @@ public final class ModelSources implements Closeable, Voxel.Lookup {
         palette = materials.clone();
     }
 
-    @Override
-    public boolean matches(Voxel voxel, int slot) throws IOException {
+    private Interpretation material(int slot) throws IOException {
         if (slot < 0 || slot >= palette.length || palette[slot] == null) {
             throw new IOException("没有绑定材料槽：" + slot);
         }
-        if (voxel.card == null) return voxel.material == slot;
+        return palette[slot];
+    }
+
+    private ContentRecord entry(Voxel voxel) throws IOException {
         ModelSourceReader reader = reader(voxel.card);
         ContentRecord root = reader.cell(voxel.x, voxel.y, voxel.z);
-        ContentRecord entry = leaf(reader, root, voxel.x, voxel.y, voxel.z);
-        Interpretation material = palette[slot];
+        return leaf(reader, root, voxel.x, voxel.y, voxel.z);
+    }
+
+    /** 预览可按真实内容身份分色，材料槽未绑定时与正式发布一样报告错误。 */
+    public String identity(Voxel voxel) throws IOException {
+        return voxel.card == null ? material(voxel.material).identity : entry(voxel).contract;
+    }
+
+    @Override
+    public boolean matches(Voxel voxel, int slot) throws IOException {
+        Interpretation material = material(slot);
+        if (voxel.card == null) return voxel.material == slot;
+        ContentRecord entry = entry(voxel);
         return entry.contract.equals(material.identity) && entry.value.equals(material.localState);
     }
 
