@@ -1,61 +1,134 @@
-# 发布渠道尚未配置；共用 verify action 先验证精确 annotated tag，再构建。
-name: Release (not configured)
+name: Architect Core release
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 目标 release tag（如 0.1.0）
+        description: '已存在的附注标签，例如 0.1.0-beta1'
         required: true
         type: string
-      confirmation:
-        description: 键入 `PUBLISH <tag>` 确认发布
+      confirm:
+        description: '发布确认短语：PUBLISH <tag>'
         required: true
         type: string
 
-# 只读：本 workflow 当前不创建/更新 Release，也不向任何渠道推送制品。
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag }}
+  ASSET: qz-architect-core-${{ inputs.tag }}-maven.zip
+
 jobs:
-  release:
-    name: Verify ${{ inputs.tag }}（发布渠道未配置）
+  build:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    env:
-      TAG: ${{ inputs.tag }}
+    outputs:
+      version: ${{ steps.verify.outputs.version }}
+      commit: ${{ steps.source.outputs.commit }}
+      tag_object: ${{ steps.source.outputs.tag_object }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.package.outputs.sha256 }}
     steps:
-      - name: 校验确认短语
-        shell: bash
+      - name: 校验标签格式与发布确认
         env:
-          CONFIRMATION: ${{ inputs.confirmation }}
+          CONFIRM: ${{ inputs.confirm }}
         run: |
           set -euo pipefail
-          test "${CONFIRMATION}" = "PUBLISH ${TAG}"
+          [[ "$TAG" =~ ^[0-9]+[.][0-9]+[.][0-9]+(-(alpha|beta|rc)[.-]?[0-9]+)?$ ]]
+          test "$CONFIRM" = "PUBLISH $TAG"
 
-      - name: Checkout 指定 tag 的不可变代码
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
           ref: refs/tags/${{ inputs.tag }}
           fetch-depth: 0
-          submodules: recursive
+          persist-credentials: false
 
-      - name: Verify
-        uses: ./.github/actions/verify
+      - name: 固定附注标签与发布说明
+        id: source
+        run: |
+          set -euo pipefail
+          test -s ".changelogs/$TAG.md"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tag_object=$(git rev-parse --verify "refs/tags/$TAG^{tag}")" >> "$GITHUB_OUTPUT"
+
+      - uses: ./.github/actions/verify
+        id: verify
         with:
           release-tag: ${{ inputs.tag }}
 
-      - name: 发布渠道未配置（守卫步骤）
-        # 刻意失败：本 run 只产出「该 tag 提交可构建」的验证证据，不代表已发布；
-        # 以失败收尾是为了避免把未发布的 run 读成发布成功。渠道确认后删除本步骤并补真实发布步骤。
-        shell: bash
+      - name: 校验并打包工作区 Maven 仓库
+        id: package
+        env:
+          VERSION: ${{ steps.verify.outputs.version }}
+        working-directory: build/maven
         run: |
           set -euo pipefail
-          cat >&2 <<'MSG'
-          发布渠道与仓库所有权尚未确认，本 workflow 不执行任何发布动作：
-          - 不创建 / 不更新 Release
-          - 不向任何分发渠道推送任何制品（渠道与凭据均未配置）
-          上面的 Verify 步骤已对 tag 指向的提交完成独立核心 build 与 publishWorkspace，
-          该证据只能证明「该提交可构建」。
-          MSG
-          exit 1
+          test "$VERSION" = "$TAG"
+          module=asia/quanhuzeyu/architect/core
+          base="$module/$VERSION/core-$VERSION"
+          for suffix in .jar -sources.jar .pom .module; do
+            test -s "$base$suffix"
+          done
+          unzip -tq "$base.jar"
+          unzip -tq "$base-sources.jar"
+          zip -qr "../$ASSET" "$module/$VERSION" "$module"/maven-metadata.xml*
+          unzip -tq "../$ASSET"
+          echo "sha256=$(sha256sum "../$ASSET" | cut -d " " -f 1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        id: upload
+        with:
+          name: core-release-${{ github.run_attempt }}
+          path: build/${{ env.ASSET }}
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          path: release-assets
+      - name: 核对资产完整性
+        env:
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          echo "$SHA256  release-assets/$ASSET" | sha256sum --check -
+
+      - name: 创建或更新 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+          TAG_OBJECT: ${{ needs.build.outputs.tag_object }}
+        run: >-
+          node tools/release.mjs
+          --repo "$GITHUB_REPOSITORY"
+          --tag "$TAG"
+          --version "$VERSION"
+          --title "Qz-Architect Core $VERSION"
+          --asset "release-assets/$ASSET"
+          --changelog ".changelogs/$TAG.md"
+          --commit "$COMMIT"
+          --tag-object "$TAG_OBJECT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-evidence-${{ github.run_attempt }}
+          path: release-evidence.md
+          if-no-files-found: error

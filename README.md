@@ -2,7 +2,7 @@
 
 用于读写蓝图、生成几何模型和计算施工材料的 Java 库。它能在没有 Minecraft 的环境里处理蓝图；访问世界、绘制投影和放置方块由游戏模组负责。
 
-**想在游戏里用？** 安装 `Qz-Architect-Minecraft` 的主模组 `qz_architect`。主模组已内置本库，玩家不需要单独下载 Core。
+**想在游戏里用？** 按 [建筑师主模组安装说明](https://github.com/QuanhuZeYu/Qz-Architect-Minecraft#安装) 下载 `qz_architect`。主模组已内置本库，玩家不需要单独下载 Core。
 
 ## 从哪里开始
 
@@ -14,6 +14,8 @@
 | 接入其他模组的方块或设备 | [ContentSemanticsProvider](src/main/java/club/heiqi/qz_architect/core/content/ContentSemanticsProvider.java) · [ContentSemantics](src/main/java/club/heiqi/qz_architect/core/content/ContentSemantics.java) |
 
 ## 构建和引用
+
+可从[发行页](https://github.com/QuanhuZeYu/Qz-Architect/releases) 下载 Maven ZIP，解压后使用其中的 Maven 目录。自行构建请按以下步骤操作。
 
 使用 JDK 25 和仓库自带的 Gradle Wrapper，生成的库可以在 Java 8 上运行。生产代码只依赖 Java 标准库。
 
