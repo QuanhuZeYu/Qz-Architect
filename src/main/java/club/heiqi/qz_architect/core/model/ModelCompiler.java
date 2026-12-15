@@ -6,6 +6,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 import club.heiqi.qz_architect.core.model.ModelGraph.Node;
 import club.heiqi.qz_architect.core.model.ModelGraph.Pin;
@@ -16,12 +17,17 @@ public final class ModelCompiler {
     /** 按可达的实例节点计数，筛选在前，几何裁剪和覆盖在后。 */
     public static final class Evaluation {
         public final Geometry geometry;
+        /** 首个可达路径的实际曲线；任一路径使用三点圆弧时，控制点数受限。 */
+        public final ModelCurve path;
+        public final boolean arc;
         public final int candidates, instances;
 
-        private Evaluation(Geometry geometry, int candidates, int instances) {
+        private Evaluation(Geometry geometry, Run run) {
             this.geometry = geometry;
-            this.candidates = candidates;
-            this.instances = instances;
+            this.path = run.firstPath;
+            this.arc = run.arc;
+            this.candidates = run.placements;
+            this.instances = run.instances;
         }
     }
 
@@ -80,13 +86,15 @@ public final class ModelCompiler {
         lastX = cornerX;
         lastZ = cornerZ;
         lastSurface = surface;
-        return new Evaluation(geometry, run.placements, run.instances);
+        return new Evaluation(geometry, run);
     }
 
     private final class Run {
         final Map<String, Result> cache = new HashMap<>();
         final List<long[]> path;
         final boolean pathChanged;
+        ModelCurve firstPath;
+        boolean arc;
         final int cornerX, cornerZ;
         final ModelSurface surface;
         int points, placements, instances;
@@ -107,20 +115,23 @@ public final class ModelCompiler {
             pathChanged = changed;
         }
 
-        Result resolve(ModelGraph graph, int id, String prefix, Map<String, Result> overrides) {
+        Result resolve(ModelGraph graph, int id, String prefix, Map<String, Supplier<Result>> overrides) {
             String key = prefix + id;
             Result cached = cache.get(key);
             if (cached != null) return cached;
             Node node = graph.node(id);
             Map<String, Result> links = new HashMap<>();
-            for (Socket socket : node.sockets()) {
-                Result override = overrides.get(Pin.key(node.id, socket.key));
-                Integer upstream = node.inputs.get(socket.key);
-                if (override != null) links.put(socket.key, override);
-                else if (upstream != null) links.put(socket.key, resolve(graph, upstream, prefix, overrides));
+            if (node.group == null) {
+                for (Socket socket : node.sockets()) {
+                    Supplier<Result> override = overrides.get(Pin.key(node.id, socket.key));
+                    Integer upstream = node.inputs.get(socket.key);
+                    if (override != null) links.put(socket.key, override.get());
+                    else if (upstream != null) links.put(socket.key, resolve(graph, upstream, prefix, overrides));
+                }
             }
             try {
-                Result result = node.group == null ? evaluate(key, node, links) : group(key, node, links);
+                Result result = node.group == null ? evaluate(key, node, links)
+                    : group(key, node, node.groupInputs(overrides, source -> resolve(graph, source, prefix, overrides)));
                 cache.put(key, result);
                 return result;
             } catch (IllegalArgumentException | ArithmeticException failure) {
@@ -128,11 +139,11 @@ public final class ModelCompiler {
             }
         }
 
-        private Result group(String key, Node node, Map<String, Result> links) {
+        private Result group(String key, Node node, Map<String, Supplier<Result>> links) {
             for (Pin pin : node.group.exposed) {
                 if (links.containsKey(pin.key()) || !node.values.containsKey(pin.key())) continue;
-                ModelField field = ModelFields.literal(node.socket(pin.key()).kind, node.value(pin.key()));
-                links.put(pin.key(), new Result(node, Collections.emptyMap(), field, 1));
+                links.put(pin.key(), () -> new Result(node, Collections.emptyMap(),
+                    ModelFields.literal(node.socket(pin.key()).kind, node.value(pin.key())), 1));
             }
             return resolve(node.group, node.group.output, key + "/", links);
         }
@@ -152,6 +163,11 @@ public final class ModelCompiler {
                 if (placements > ModelPoints.MAX_POINTS) throw new IllegalArgumentException("总实例候选数过多");
             }
             Result result = reuse ? old : new Result(node, links, new Inputs(node, links).execute(this), cost);
+            if (node.op == ModelOp.PATH) {
+                ModelCurve curve = (ModelCurve) result.value;
+                if (firstPath == null) firstPath = curve;
+                arc |= curve.isArc();
+            }
             if (node.op == ModelOp.INSTANCE) instances += ((Geometry) result.value).selectedInstances();
             if (result.value instanceof ModelPoints) {
                 points += ((ModelPoints) result.value).size();

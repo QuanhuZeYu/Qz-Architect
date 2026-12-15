@@ -35,11 +35,21 @@ public final class ModelCurve {
 
     final List<Vertex> vertices;
     final boolean closed;
+    private final boolean arc;
 
     private ModelCurve(List<Vertex> vertices) {
+        this(vertices, false);
+    }
+
+    private ModelCurve(List<Vertex> vertices, boolean arc) {
+        this.arc = arc;
         this.vertices = Collections.unmodifiableList(vertices);
         int last = vertices.size() - 1;
         closed = last >= 2 && vertices.get(0).same(vertices.get(last));
+    }
+
+    public boolean isArc() {
+        return arc;
     }
 
     public static ModelCurve route(List<long[]> points, int form, boolean closed) {
@@ -164,6 +174,6 @@ public final class ModelCurve {
             }
         }
         result.add(closed ? result.get(0) : new Vertex(c.x, c.y, c.z, sign * (centerZ - c.z), sign * (c.x - centerX)));
-        return new ModelCurve(result);
+        return new ModelCurve(result, true);
     }
 }

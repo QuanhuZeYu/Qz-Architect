@@ -9,6 +9,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.IntFunction;
+import java.util.function.Supplier;
 
 import club.heiqi.qz_architect.core.model.ModelOp.Kind;
 import club.heiqi.qz_architect.core.model.ModelOp.Socket;
@@ -79,6 +81,18 @@ public final class ModelGraph {
 
         public List<Socket> sockets() {
             return group == null ? op.sockets : group.ports;
+        }
+
+        // 公开端口可能指向断开的节点。只在组内输出需要时求值，外层覆盖优先于组自身连线。
+        <T> Map<String, Supplier<T>> groupInputs(Map<String, Supplier<T>> overrides, IntFunction<T> resolve) {
+            Map<String, Supplier<T>> links = new HashMap<>();
+            for (Socket socket : sockets()) {
+                Supplier<T> override = overrides.get(Pin.key(id, socket.key));
+                Integer upstream = inputs.get(socket.key);
+                if (override != null) links.put(socket.key, override);
+                else if (upstream != null) links.put(socket.key, () -> resolve.apply(upstream));
+            }
+            return links;
         }
 
         public Kind kind() {
@@ -184,6 +198,31 @@ public final class ModelGraph {
         Node node = index.get(id);
         if (node == null) throw new IllegalArgumentException("找不到节点：" + id);
         return node;
+    }
+
+    /** 沿输出的端口顺序找首个路径输入；每个组实例独立记录已访问节点。 */
+    public Node pathNode() {
+        return pathNode(output, new HashSet<>(), Collections.emptyMap());
+    }
+
+    private Node pathNode(int id, Set<Integer> visited, Map<String, Supplier<Node>> overrides) {
+        if (!visited.add(id)) return null;
+        Node node = node(id);
+        if (node.op == ModelOp.PATH) return node;
+        if (node.group != null) {
+            Map<String, Supplier<Node>> links = node.groupInputs(overrides,
+                source -> pathNode(source, visited, overrides));
+            return node.group.pathNode(node.group.output, new HashSet<>(), links);
+        }
+        for (Socket socket : node.sockets()) {
+            if (socket.kind.scalar()) continue;
+            Supplier<Node> override = overrides.get(Pin.key(id, socket.key));
+            Integer upstream = node.inputs.get(socket.key);
+            if (override == null && upstream == null) continue;
+            Node path = override != null ? override.get() : pathNode(upstream, visited, overrides);
+            if (path != null) return path;
+        }
+        return null;
     }
 
     public int nextId() {
