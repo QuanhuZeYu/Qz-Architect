@@ -8,7 +8,7 @@ import static club.heiqi.qz_architect.core.model.ModelOp.Kind.*;
 
 /** 端口同时约束连线、默认值和参数面板；节点的输出类型不依赖宿主控件。 */
 public enum ModelOp {
-    PATH(Kind.PATH),
+    PATH(Kind.PATH, bool("closed", false), number("curve", 0)),
     LINE(Kind.PATH, number("x", 12), number("y", 0), number("z", 0)),
     SMOOTH(Kind.PATH, input("path", Kind.PATH), number("steps", 4)),
     BLUEPRINT(GEOMETRY),
@@ -20,13 +20,14 @@ public enum ModelOp {
         number("scale", 1), material("material", 0), material("trim", 1)),
     ROAD(GEOMETRY, input("path", Kind.PATH), number("width", 5), number("thickness", 1), number("border", 1),
         material("material", 0), material("trim", 1)),
-    SAMPLE(POINTS, input("path", Kind.PATH), number("spacing", 4), number("side", 3)),
+    SAMPLE(POINTS, input("path", Kind.PATH), number("spacing", 4), number("side", 3), number("period", 1)),
     GRID(POINTS, number("columns", 3), number("rows", 2), number("step_x", 5), number("step_z", 5)),
     RING(POINTS, number("radius", 8), number("count", 12)),
     SCATTER(POINTS, number("width", 25), number("depth", 25), number("count", 10), number("seed", 0)),
     OFFSET_POINTS(POINTS, input("points", POINTS), number("x", 0), number("y", 0), number("z", 0)),
     FILTER_POINTS(POINTS, input("points", POINTS), bool("selection", true)),
-    INSTANCE(GEOMETRY, input("points", POINTS), geometry(), bool("selection", true), number("turns", 0)),
+    INSTANCE(GEOMETRY, input("points", POINTS), geometry(), bool("selection", true), number("turns", 0),
+        bool("follow", false)),
     TRANSFORM(GEOMETRY, geometry(), number("x", 0), number("y", 0), number("z", 0), number("turns", 0),
         bool("mirror", false)),
     PLACE(GEOMETRY, geometry(), number("anchor", 0), number("rise", 0)),

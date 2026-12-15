@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.core.model;
 
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
 
@@ -11,8 +12,20 @@ public final class RoadFootprint {
     public final int sizeX, sizeZ;
     private final BitSet road, edges;
 
+    public RoadFootprint(ModelCurve curve, int width, int border) {
+        this(curve.grid(), width, border, ModelCurve.MAX_VERTICES);
+    }
+
     public RoadFootprint(List<long[]> points, int width, int border) {
-        if (points.isEmpty() || points.size() > MAX_POINTS) throw new IllegalArgumentException("道路点数无效");
+        this(points, width, border, MAX_POINTS);
+    }
+
+    private RoadFootprint(List<long[]> points, int width, int border, int limit) {
+        // 原始折线可额外携带重复的首点；曲线的分段限额本身已经包含终点。
+        if (points.isEmpty() || points.size() > limit && !(limit == MAX_POINTS && points.size() == limit + 1
+            && Arrays.equals(points.get(0), points.get(limit)))) {
+            throw new IllegalArgumentException("道路点数无效");
+        }
         if (width < 1 || width > MAX_WIDTH || border < 0 || 2L * border >= width) {
             throw new IllegalArgumentException("道路宽度或镶边无效");
         }

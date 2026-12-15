@@ -8,6 +8,7 @@ public final class BlueprintSummary {
     public final BlueprintIdentity identity;
     public final UUID owner;
     public final String name, world;
+    public final BlueprintKind kind;
     public final long bodyLength, sizeX, sizeY, sizeZ;
     public final BlueprintMarks marks;
 
@@ -22,10 +23,15 @@ public final class BlueprintSummary {
         this.owner = owner;
         this.name = name;
         this.world = world;
+        this.kind = BlueprintKind.fromWorld(world);
         this.bodyLength = bodyLength;
         this.sizeX = sizeX;
         this.sizeY = sizeY;
         this.sizeZ = sizeZ;
         this.marks = marks;
+    }
+
+    public boolean editable() {
+        return BlueprintKind.editable(world);
     }
 }

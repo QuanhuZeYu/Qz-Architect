@@ -1,5 +1,6 @@
 package club.heiqi.qz_architect.storage.png;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -23,6 +24,7 @@ public final class PngCardWriter {
     public static final long PNG_SIGNATURE = 0x89504e470d0a1a0aL;
     public static final int BLOCK_SIZE = 1024 * 1024;
     public static final int MAX_HEADER = 64 * 1024;
+    public static final int MAX_MODEL = 16 * 1024 * 1024;
 
     private PngCardWriter() {}
 
@@ -55,21 +57,35 @@ public final class PngCardWriter {
         private final UUID id, owner;
         private final String name, world;
         private final long length;
+        private final int modelLength;
+        private byte[] model;
         private final MessageDigest hash = sha256();
         private final byte[] buffer = new byte[64 * 1024];
         private final CRC32 crc = new CRC32();
         private InputStream input;
         private DataOutputStream output;
         private BlueprintIdentity identity;
-        private long hashed, remaining;
+        private long hashed, packed, remaining;
         private int phase, blockRemaining;
         private boolean closed;
 
         public WriteSession(Path body, Path target, CaptureRequest request) throws IOException {
-            this(body, target, request.id, request.owner, request.name, request.world);
+            this(body, target, request, null);
+        }
+
+        public WriteSession(Path body, Path target, CaptureRequest request, byte[] model) throws IOException {
+            this(body, target, request.id, request.owner, request.name, request.world, model);
         }
 
         public WriteSession(Path body, Path target, UUID id, UUID owner, String name, String world) throws IOException {
+            this(body, target, id, owner, name, world, null);
+        }
+
+        private WriteSession(Path body, Path target, UUID id, UUID owner, String name, String world, byte[] model)
+            throws IOException {
+            modelLength = model == null ? 0 : model.length;
+            if (modelLength > MAX_MODEL) throw new IOException("节点源图超过限额");
+            this.model = model == null ? null : model.clone();
             this.body = body;
             this.target = target;
             this.id = id;
@@ -81,7 +97,7 @@ public final class PngCardWriter {
         }
 
         public long revision() {
-            return hashed + (phase == 0 ? 0 : length - remaining) + phase;
+            return hashed + packed + phase;
         }
 
         public String progress() {
@@ -89,9 +105,9 @@ public final class PngCardWriter {
                 + "/"
                 + length
                 + "，打包bytes="
-                + (phase == 0 ? 0 : length - remaining)
+                + packed
                 + "/"
-                + length;
+                + (length + modelLength);
         }
 
         public BlueprintIdentity identity() {
@@ -120,6 +136,15 @@ public final class PngCardWriter {
             phase = 1;
         }
 
+        private void beginBlock(String name, int size) throws IOException {
+            blockRemaining = size;
+            byte[] type = name.getBytes(StandardCharsets.US_ASCII);
+            output.writeInt(size);
+            output.write(type);
+            crc.reset();
+            crc.update(type);
+        }
+
         public boolean advance(long deadline, java.util.function.BooleanSupplier active) throws IOException {
             if (phase == 2) return true;
             if (closed) throw new IOException("卡片打包会话已关闭");
@@ -142,17 +167,22 @@ public final class PngCardWriter {
                     if (blockRemaining == 0) {
                         if (remaining == 0) {
                             if (input.read() != -1) throw new IOException("打包期间本体长度变化");
-                            chunk(output, "IEND", new byte[0], 0);
-                            close();
-                            phase = 2;
-                            return true;
+                            if (model == null || modelLength == 0) {
+                                if (model != null) chunk(output, "qzMd", model, 0);
+                                chunk(output, "IEND", new byte[0], 0);
+                                close();
+                                phase = 2;
+                                return true;
+                            }
+                            // 源图单独成块，复用本体的分片复制和 CRC，不进入本体散列。
+                            input.close();
+                            input = new ByteArrayInputStream(model);
+                            model = null;
+                            remaining = modelLength;
+                            beginBlock("qzMd", modelLength);
+                        } else {
+                            beginBlock("qzBd", (int) Math.min(BLOCK_SIZE, remaining));
                         }
-                        blockRemaining = (int) Math.min(BLOCK_SIZE, remaining);
-                        byte[] type = "qzBd".getBytes(StandardCharsets.US_ASCII);
-                        output.writeInt(blockRemaining);
-                        output.write(type);
-                        crc.reset();
-                        crc.update(type);
                     }
                     int count = input.read(buffer, 0, Math.min(buffer.length, blockRemaining));
                     if (count < 0) throw new IOException("打包期间本体被截断");
@@ -160,6 +190,7 @@ public final class PngCardWriter {
                     crc.update(buffer, 0, count);
                     blockRemaining -= count;
                     remaining -= count;
+                    packed += count;
                     if (blockRemaining == 0) output.writeInt((int) crc.getValue());
                 }
             }
@@ -170,6 +201,7 @@ public final class PngCardWriter {
         public void close() throws IOException {
             if (closed) return;
             closed = true;
+            model = null;
             IOException failure = null;
             if (input != null) try {
                 input.close();

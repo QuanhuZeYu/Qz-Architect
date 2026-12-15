@@ -214,10 +214,15 @@ public final class Geometry {
     }
 
     public static Geometry instances(ModelPoints points, Geometry source, ModelField selection, ModelField turns) {
+        return instances(points, source, selection, turns, (x, y, z, i) -> 0);
+    }
+
+    public static Geometry instances(ModelPoints points, Geometry source, ModelField selection, ModelField turns,
+        ModelField follow) {
         if (source.bounds.isEmpty()) {
             return EMPTY;
         }
-        InstanceIndex index = new InstanceIndex(points, source, selection, turns);
+        InstanceIndex index = new InstanceIndex(points, source, selection, turns, follow);
         if (index.bounds.isEmpty()) {
             return EMPTY;
         }

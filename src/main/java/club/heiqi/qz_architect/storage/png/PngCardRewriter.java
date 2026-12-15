@@ -518,7 +518,7 @@ public final class PngCardRewriter {
         final long bodyLength;
         long bodyOffset, bodySeen, imageBytes;
         PngCardReader.ImageHeader image;
-        boolean imageData, imageDataEnded, paletteSeen, headerSeen, bodyEnded, ended;
+        boolean imageData, imageDataEnded, paletteSeen, headerSeen, bodyEnded, modelSeen, ended;
 
         CopyState(long bodyLength) {
             this.bodyLength = bodyLength;
@@ -566,6 +566,11 @@ public final class PngCardRewriter {
                         || length != Math.min(PngCardWriter.BLOCK_SIZE, bodyLength - bodySeen))
                         throw new IOException("本体段定位或长度错误");
                     bodySeen = Math.addExact(bodySeen, length);
+                    break;
+                case "qzMd":
+                    if (bodySeen != bodyLength || modelSeen || length > PngCardWriter.MAX_MODEL)
+                        throw new IOException("非法节点源图位置或长度");
+                    modelSeen = true;
                     break;
                 case "IEND":
                     if (length != 0 || !imageData) throw new IOException("非法 IEND");

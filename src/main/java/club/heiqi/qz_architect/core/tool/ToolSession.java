@@ -16,6 +16,7 @@ import club.heiqi.qz_architect.core.instance.InstanceFacts;
 import club.heiqi.qz_architect.core.instance.Materials;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.library.BlueprintIndex;
+import club.heiqi.qz_architect.core.library.BlueprintKind;
 import club.heiqi.qz_architect.core.library.BlueprintMarks;
 import club.heiqi.qz_architect.core.library.BlueprintSummary;
 import club.heiqi.qz_architect.core.material.MaterialDemand;
@@ -39,6 +40,13 @@ public final class ToolSession {
         void capture(int dimension, long[] first, long[] second, String name, Consumer<Outcome<UUID>> reply);
 
         Query library(String query, boolean favoritesOnly, UUID cursor, Consumer<Outcome<LibraryPage>> reply);
+
+        /** 后端必须在截页前筛选；旧后端不能用当前页冒充完整的分类结果。 */
+        default Query library(String query, boolean favoritesOnly, BlueprintKind kind, UUID cursor,
+            Consumer<Outcome<LibraryPage>> reply) {
+            if (kind != null) throw new IllegalArgumentException("当前后端不支持蓝图分类查询");
+            return library(query, favoritesOnly, cursor, reply);
+        }
 
         void markBlueprint(BlueprintIdentity content, BlueprintMarks expected, BlueprintMarks marks,
             Consumer<Outcome<BlueprintIdentity>> reply);
@@ -315,6 +323,11 @@ public final class ToolSession {
 
     public Query library(String search, boolean favoritesOnly, UUID cursor, Consumer<Outcome<LibraryPage>> reply) {
         return query(done -> backend.library(search, favoritesOnly, cursor, done), reply);
+    }
+
+    public Query library(String search, boolean favoritesOnly, BlueprintKind kind, UUID cursor,
+        Consumer<Outcome<LibraryPage>> reply) {
+        return query(done -> backend.library(search, favoritesOnly, kind, cursor, done), reply);
     }
 
     public void markBlueprint(BlueprintIdentity content, BlueprintMarks expected, BlueprintMarks marks,

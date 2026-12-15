@@ -17,11 +17,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
@@ -107,6 +109,37 @@ public final class ModelFiles implements Closeable, Function<BlueprintIdentity, 
         }
         archives.clear();
         if (failure != null) throw failure;
+    }
+
+    /** 已打包模型可能是素材唯一的来源。只在图库缺卡时查本机归档目录，不依赖原文件名。 */
+    public static List<Path> related(ModelGraph graph, Path directory, Function<BlueprintIdentity, Path> library,
+        BooleanSupplier active) throws IOException {
+        Set<BlueprintIdentity> missing = new HashSet<>();
+        references(graph, missing);
+        missing.removeIf(id -> {
+            Path file = library.apply(id);
+            return file != null && Files.isRegularFile(file);
+        });
+        if (missing.isEmpty()) return Collections.emptyList();
+        List<Path> matches = new ArrayList<>();
+        for (Path file : list(directory)) {
+            if (!active.getAsBoolean()) throw new InterruptedIOException("模型文件任务已结束");
+            try (ModelArchive archive = ModelArchive.open(file, active)) {
+                if (missing.removeIf(archive::contains)) matches.add(file);
+            } catch (IOException invalid) {
+                // 无关归档损坏不应阻止打开源图，缺少素材由实际消费的节点报告。
+                if (!active.getAsBoolean() || Thread.currentThread().isInterrupted()) throw invalid;
+            }
+            if (missing.isEmpty()) break;
+        }
+        return matches;
+    }
+
+    private static void references(ModelGraph graph, Set<BlueprintIdentity> result) {
+        for (ModelGraph.Node node : graph.nodes) {
+            if (node.card != null) result.add(node.card.identity);
+            if (node.group != null) references(node.group, result);
+        }
     }
 
     /** 只取目录项的时间戳，排序期间不再访问磁盘。 */

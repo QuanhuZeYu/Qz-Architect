@@ -209,9 +209,8 @@ public final class ModelCompiler {
             return (ModelPoints) inputs.get("points");
         }
 
-        @SuppressWarnings("unchecked")
-        private List<long[]> path() {
-            return (List<long[]>) inputs.get("path");
+        private ModelCurve path() {
+            return (ModelCurve) inputs.get("path");
         }
 
         Object execute(Run run) {
@@ -227,16 +226,16 @@ public final class ModelCompiler {
             }
             switch (node.op) {
                 case PATH:
-                    if (run.path.size() < 2) throw new IllegalArgumentException("请在世界中布设路径");
-                    return run.path;
+                    return ModelCurve.route(run.path, integer("curve"), integer("closed") != 0);
                 case REGION:
                     return region(run.cornerX, run.cornerZ);
                 case LINE:
-                    return Arrays.asList(new long[3], new long[] { integer("x"), integer("y"), integer("z") });
+                    return ModelCurve.polyline(Arrays.asList(new long[3],
+                        new long[] { integer("x"), integer("y"), integer("z") }), false);
                 case SMOOTH:
-                    return ModelCurve.smooth(path(), integer("steps"));
+                    return path().smooth(integer("steps"));
                 case SAMPLE:
-                    return ModelPoints.path(path(), integer("spacing"), integer("side"));
+                    return ModelPoints.path(path(), integer("spacing"), integer("side"), integer("period"));
                 case GRID:
                     return ModelPoints.grid(integer("columns"), integer("rows"), integer("step_x"), integer("step_z"));
                 case RING:
@@ -255,7 +254,7 @@ public final class ModelCompiler {
                 case SPHERE:
                     return Geometry.sphere(dimension("radius"), field("material"));
                 case INSTANCE:
-                    return Geometry.instances(points(), source(), field("selection"), field("turns"));
+                    return Geometry.instances(points(), source(), field("selection"), field("turns"), field("follow"));
                 case TRANSFORM:
                     return Geometry.transform(source(), integer("x"), integer("y"), integer("z"), integer("turns"),
                         integer("mirror") != 0);

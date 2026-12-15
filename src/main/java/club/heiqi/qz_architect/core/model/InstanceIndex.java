@@ -26,7 +26,7 @@ final class InstanceIndex implements Geometry.Sampler {
     private final Map<Long, Entry> buckets = new HashMap<>();
     private final int sx, sy, sz;
 
-    InstanceIndex(ModelPoints points, Geometry source, ModelField selection, ModelField turns) {
+    InstanceIndex(ModelPoints points, Geometry source, ModelField selection, ModelField turns, ModelField follow) {
         Geometry[] selected = new Geometry[points.size()];
         int count = 0;
         int width = 0;
@@ -40,6 +40,9 @@ final class InstanceIndex implements Geometry.Sampler {
                 continue;
             }
             int rotation = Geometry.integer(turns.value(x, y, z, i));
+            if (points.turns(i) != 0 && follow.value(x, y, z, i) != 0) {
+                rotation = Math.floorMod(rotation, 4) + points.turns(i);
+            }
             Geometry instance = Geometry.transform(source, x, y, z, rotation, false);
             extent = extent.union(instance.bounds);
             width = Math.max(width, instance.bounds.sizeX());

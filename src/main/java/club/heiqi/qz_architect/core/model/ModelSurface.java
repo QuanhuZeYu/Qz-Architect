@@ -1,7 +1,12 @@
 package club.heiqi.qz_architect.core.model;
 
+import java.io.DataInput;
+import java.io.DataOutput;
+import java.io.IOException;
+
 /** 在宿主线程采集相对地表，随后只读。超出实际采样范围时拒绝猜测高度。 */
 public final class ModelSurface implements ModelField {
+    public static final int MAX_CELLS = 65536;
     private final int x0, z0, width, depth;
     private final int[] heights;
 
@@ -14,6 +19,26 @@ public final class ModelSurface implements ModelField {
         this.width = width;
         this.depth = depth;
         this.heights = heights.clone();
+    }
+
+    void write(DataOutput out) throws IOException {
+        if (heights.length > MAX_CELLS) throw new IOException("地表快照超出上限");
+        out.writeInt(x0);
+        out.writeInt(z0);
+        out.writeInt(width);
+        out.writeInt(depth);
+        for (int value : heights) out.writeInt(value);
+    }
+
+    static ModelSurface read(DataInput in) throws IOException {
+        int x = in.readInt();
+        int z = in.readInt();
+        int width = in.readInt();
+        int depth = in.readInt();
+        if (width < 1 || depth < 1 || (long) width * depth > MAX_CELLS) throw new IOException("地表快照尺寸无效");
+        int[] values = new int[width * depth];
+        for (int i = 0; i < values.length; i++) values[i] = in.readInt();
+        return new ModelSurface(x, z, width, depth, values);
     }
 
     @Override

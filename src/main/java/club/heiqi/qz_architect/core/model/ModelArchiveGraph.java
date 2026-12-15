@@ -46,7 +46,7 @@ final class ModelArchiveGraph {
         return value;
     }
 
-    private static void text(DataOutputStream out, String value) throws IOException {
+    static void text(DataOutputStream out, String value) throws IOException {
         if (value.length() > MAX_TEXT) {
             throw new IOException("节点文本过长");
         }
@@ -58,7 +58,7 @@ final class ModelArchiveGraph {
     }
 
     // 只在有界的图头字节流内读取，先检查长度再交给核心 UTF-8 解码器。
-    private static String text(DataInputStream in) throws IOException {
+    static String text(DataInputStream in) throws IOException {
         in.mark(Integer.BYTES);
         int length = in.readInt();
         if (length < 0 || length > MAX_TEXT || length > in.available()) {

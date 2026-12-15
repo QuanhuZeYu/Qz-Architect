@@ -35,7 +35,12 @@ public final class BlueprintLibrary {
     }
 
     public Publication beginPublish(Path body, CaptureRequest request) throws IOException {
-        return new Publication(body, request);
+        return beginPublish(body, request, null);
+    }
+
+    /** 节点源图随卡片保存，不参与投影本体的身份计算。 */
+    public Publication beginPublish(Path body, CaptureRequest request, byte[] model) throws IOException {
+        return new Publication(body, request, model);
     }
 
     public BlueprintIdentity publish(Path body, Path temporary, CaptureRequest request) throws IOException {
@@ -53,16 +58,17 @@ public final class BlueprintLibrary {
     public final class Publication implements java.io.Closeable {
 
         private final Path staged;
-        private final String name;
+        private final String name, world;
         private final PngCardWriter.WriteSession writer;
         private BlueprintIdentity published;
         private boolean closed;
 
-        private Publication(Path body, CaptureRequest request) throws IOException {
+        private Publication(Path body, CaptureRequest request, byte[] model) throws IOException {
             name = request.name;
+            world = request.world;
             staged = Files.createTempFile(directory, ".capture-", ".tmp");
             try {
-                writer = new PngCardWriter.WriteSession(body, staged, request);
+                writer = new PngCardWriter.WriteSession(body, staged, request, model);
             } catch (IOException | RuntimeException error) {
                 try {
                     Files.deleteIfExists(staged);
@@ -103,7 +109,7 @@ public final class BlueprintLibrary {
                     }
                 } else {
                     Path target = BlueprintFileName.available(directory, name, identity.id, null);
-                    index.commit(staged, target, identity, name, active);
+                    index.commit(staged, target, identity, name, world, active);
                 }
                 // 重命名之后发布事实已确定；取消不能把已公开文件伪报为取消。
                 published = identity;

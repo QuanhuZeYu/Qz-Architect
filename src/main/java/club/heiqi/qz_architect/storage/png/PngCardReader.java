@@ -152,6 +152,53 @@ public final class PngCardReader implements BodyByteSource {
         return bodyLength;
     }
 
+    /** 跳过全部本体段，按需校验并返回独立的节点源图；普通投影返回 null。 */
+    public byte[] model() throws IOException {
+        checkActive();
+        if (!intermittent && access == null) throw new IOException("卡片读取已关闭");
+        if (intermittent) openChannel();
+        try {
+            return readModel();
+        } finally {
+            if (intermittent) closeChannel();
+        }
+    }
+
+    private byte[] readModel() throws IOException {
+        long blocks = (bodyLength - 1) / blockSize + 1;
+        long start;
+        try {
+            start = Math.addExact(bodyOffset, Math.addExact(bodyLength, Math.multiplyExact(blocks, 12L)));
+        } catch (ArithmeticException e) {
+            throw new IOException("节点源图定位溢出", e);
+        }
+        long size = file.size();
+        if (start > size - 12L) throw new IOException("卡片尾部缺失");
+        file.position(start);
+        byte[] model = null;
+        byte[] typeBytes = new byte[4];
+        while (true) {
+            checkActive();
+            int length = chunkHeader(typeBytes, size);
+            String type = new String(typeBytes, StandardCharsets.US_ASCII);
+            if (type.equals("IEND")) {
+                if (length != 0 || file.position() != size - 4L) throw new IOException("非法 IEND");
+                readChunk(typeBytes, new byte[0], 0);
+                return model;
+            }
+            if (type.equals("qzMd")) {
+                if (model != null || length > PngCardWriter.MAX_MODEL || length > size - file.position() - 16L)
+                    throw new IOException("非法节点源图位置或长度");
+                model = new byte[length];
+                readChunk(typeBytes, model, length);
+            } else {
+                if ((typeBytes[0] & 32) == 0 || type.equals("qzBd") || type.equals("qzHd"))
+                    throw new IOException("非法卡片尾部块：" + type);
+                file.position(file.position() + length + 4L);
+            }
+        }
+    }
+
     /** 列表说明与正文共用流式入口，只读取定位头与本体目录描述。 */
     public static BlueprintSummary summary(Path path) throws IOException {
         try (PngCardReader card = new PngCardReader(path); BodyReader body = new BodyReader(card)) {
@@ -181,26 +228,33 @@ public final class PngCardReader implements BodyByteSource {
         return header;
     }
 
+    private int chunkHeader(byte[] typeBytes, long size) throws IOException {
+        int length = header(8).getInt();
+        header.get(typeBytes);
+        for (byte c : typeBytes)
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) throw new IOException("非法 PNG 块类型");
+        if ((typeBytes[2] & 32) != 0 || length < 0 || length > size - file.position() - 4L)
+            throw new IOException("非法 PNG 块边界");
+        return length;
+    }
+
     private void scan() throws IOException {
         if (header(8).getLong() != PngCardWriter.PNG_SIGNATURE) throw new IOException("不是 PNG 文件");
         boolean imageData = false, imageDataEnded = false, paletteSeen = false;
         long imageBytes = 0;
+        byte[] typeBytes = new byte[4];
         while (true) {
             checkActive();
-            int length = header(8).getInt();
-            byte[] typeBytes = new byte[4];
-            header.get(typeBytes);
+            int length = chunkHeader(typeBytes, file.size());
             String type = new String(typeBytes, StandardCharsets.US_ASCII);
-            for (byte c : typeBytes)
-                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) throw new IOException("非法 PNG 块类型");
-            if ((typeBytes[2] & 32) != 0 || length < 0 || length > file.size() - file.position() - 4)
-                throw new IOException("非法 PNG 块边界");
             if (image == null && !type.equals("IHDR")) throw new IOException("IHDR 必须为首块");
             if (imageData && !type.equals("IDAT")) imageDataEnded = true;
             if (type.equals("qzHd")) {
                 if (!imageData || length > PngCardWriter.MAX_HEADER) throw new IOException("非法卡片头位置或长度");
             } else if (type.equals("qzBd")) {
                 throw new IOException("本体段缺少定位头");
+            } else if (type.equals("qzMd")) {
+                throw new IOException("节点源图缺少前置本体");
             } else if (type.equals("IDAT")) {
                 if (imageDataEnded || (image.colorType == 3 && !paletteSeen)) throw new IOException("非法 IDAT 位置或缺少调色板");
                 imageData = true;

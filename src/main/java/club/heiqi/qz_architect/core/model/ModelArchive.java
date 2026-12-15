@@ -69,6 +69,10 @@ public final class ModelArchive implements Closeable, Function<BlueprintIdentity
         return graph;
     }
 
+    boolean contains(BlueprintIdentity identity) {
+        return entries.containsKey(identity);
+    }
+
     private ModelArchive(Path file, BooleanSupplier active) throws IOException {
         this.file = file;
         this.active = active;

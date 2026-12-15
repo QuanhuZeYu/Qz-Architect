@@ -18,6 +18,7 @@ import club.heiqi.qz_architect.core.content.RecordRef;
 import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.library.BlueprintIndex;
+import club.heiqi.qz_architect.core.library.BlueprintKind;
 import club.heiqi.qz_architect.core.library.BlueprintLibrary;
 import club.heiqi.qz_architect.storage.binary.BodyWriter;
 
@@ -35,6 +36,7 @@ public final class ModelBlueprint implements Closeable {
     private final Predicate<String> transparent;
     private ModelFiles dependencies;
     private final CaptureRequest request;
+    private final ModelRecipe recipe;
     private Path directory;
     private BodyWriter writer;
     private ContentAssembler entries;
@@ -49,6 +51,13 @@ public final class ModelBlueprint implements Closeable {
 
     public ModelBlueprint(UUID owner, String name, Geometry geometry, Interpretation[] palette,
         Function<BlueprintIdentity, Path> files, List<Path> archives, String preserved, Predicate<String> transparent) {
+        this(owner, name, geometry, palette, files, archives, preserved, transparent, null);
+    }
+
+    public ModelBlueprint(UUID owner, String name, Geometry geometry, Interpretation[] palette,
+        Function<BlueprintIdentity, Path> files, List<Path> archives, String preserved, Predicate<String> transparent,
+        ModelRecipe recipe) {
+        this.recipe = recipe;
         this.preserved = java.util.Objects.requireNonNull(preserved);
         this.transparent = java.util.Objects.requireNonNull(transparent);
         this.geometry = geometry;
@@ -57,7 +66,8 @@ public final class ModelBlueprint implements Closeable {
         materials = new RecordRef[palette.length][8];
         this.files = files;
         bounds = geometry.bounds;
-        request = new CaptureRequest(owner, "qz:model", name, 0, 0, 0, bounds.sizeX() - 1, bounds.sizeY() - 1,
+        String origin = recipe == null ? BlueprintKind.LEGACY_MODEL : BlueprintKind.MODEL_SOURCE;
+        request = new CaptureRequest(owner, origin, name, 0, 0, 0, bounds.sizeX() - 1, bounds.sizeY() - 1,
             bounds.sizeZ() - 1);
     }
 
@@ -101,7 +111,8 @@ public final class ModelBlueprint implements Closeable {
         if (publication == null) {
             Path body = writer.finish(deadline, active);
             if (body == null) return null;
-            publication = new BlueprintLibrary(index).beginPublish(body, request);
+            // 与正文一起暂存并原子发布，避免只有可放置成品、没有节点源图。
+            publication = new BlueprintLibrary(index).beginPublish(body, request, recipe == null ? null : recipe.encode());
         }
         return publication.advance(deadline, active);
     }
