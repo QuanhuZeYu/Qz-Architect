@@ -48,11 +48,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: 固定附注标签与发布说明
+      - name: 固定附注标签与构建提交
         id: source
         run: |
           set -euo pipefail
-          test -s ".changelogs/$TAG.md"
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "tag_object=$(git rev-parse --verify "refs/tags/$TAG^{tag}")" >> "$GITHUB_OUTPUT"
 
@@ -95,9 +94,14 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
+      - name: 检出工作流提交的发布工具与静态说明
+        uses: actions/checkout@v5
         with:
-          ref: ${{ needs.build.outputs.commit }}
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: |
+            /tools/release.mjs
+            /.changelogs/
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
@@ -126,9 +130,3 @@ jobs:
           --changelog ".changelogs/$TAG.md"
           --commit "$COMMIT"
           --tag-object "$TAG_OBJECT"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-evidence-${{ github.run_attempt }}
-          path: release-evidence.md
-          if-no-files-found: error
