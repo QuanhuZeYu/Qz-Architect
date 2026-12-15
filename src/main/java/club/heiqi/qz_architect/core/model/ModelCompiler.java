@@ -342,9 +342,7 @@ public final class ModelCompiler {
             }
             int height = dimension("thickness");
             if (node.op == ModelOp.ROAD) {
-                RoadFootprint road = new RoadFootprint(path(), integer("width"), integer("border"));
-                return ModelForms.shape(ModelShape.road(road, height), Math.toIntExact(road.minX), 0,
-                    Math.toIntExact(road.minZ), main, field("trim"));
+                return RoadProfile.pave(path(), integer("width"), integer("border"), height, main, field("trim"));
             }
             int pattern = integer("pattern");
             PavingPattern[] patterns = PavingPattern.values();

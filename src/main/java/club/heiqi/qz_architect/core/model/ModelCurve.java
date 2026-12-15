@@ -134,7 +134,7 @@ public final class ModelCurve {
         Vertex a = vertices.get(0);
         Vertex b = vertices.get(1);
         Vertex c = vertices.get(2);
-        if (a.y != b.y || b.y != c.y) throw new IllegalArgumentException("圆弧的三个点应在同一高度");
+        // 三点约束俯视圆弧；每个弧段按转角插值高度，闭合时最后一段回到首点高度。
         // 相对起点求圆心，避免大世界坐标平方相减。三点顺序决定走大弧还是小弧。
         double bx = b.x - a.x, bz = b.z - a.z;
         double cx = c.x - a.x, cz = c.z - a.z;
@@ -170,7 +170,8 @@ public final class ModelCurve {
             for (int j = 1; j < count; j++) {
                 double angle = from + sign * sweep * j / count;
                 double x = radius * StrictMath.cos(angle), z = radius * StrictMath.sin(angle);
-                result.add(new Vertex(centerX + x, a.y, centerZ + z, -sign * z, sign * x));
+                double y = p.y + (q.y - p.y) * j / count;
+                result.add(new Vertex(centerX + x, y, centerZ + z, -sign * z, sign * x));
             }
         }
         result.add(closed ? result.get(0) : new Vertex(c.x, c.y, c.z, sign * (centerZ - c.z), sign * (c.x - centerX)));

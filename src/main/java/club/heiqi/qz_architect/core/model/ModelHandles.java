@@ -60,7 +60,7 @@ public final class ModelHandles {
 
     private boolean preserveHeight() {
         ModelSite site = graph.site();
-        return !site.path && (site.points || site.surface);
+        return site.path || site.points || site.surface;
     }
 
     public ModelHandles move(int index, long[] target, boolean all) {
