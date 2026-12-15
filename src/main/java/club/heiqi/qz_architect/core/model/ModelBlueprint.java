@@ -35,7 +35,9 @@ public final class ModelBlueprint implements Closeable {
     private final String preserved;
     private final Predicate<String> transparent;
     private ModelFiles dependencies;
-    private final CaptureRequest request;
+    private final UUID owner;
+    private final String name;
+    private boolean pathProjection;
     private final ModelRecipe recipe;
     private Path directory;
     private BodyWriter writer;
@@ -66,8 +68,21 @@ public final class ModelBlueprint implements Closeable {
         materials = new RecordRef[palette.length][8];
         this.files = files;
         bounds = geometry.bounds;
-        String origin = recipe == null ? BlueprintKind.LEGACY_MODEL : BlueprintKind.MODEL_SOURCE;
-        request = new CaptureRequest(owner, origin, name, 0, 0, 0, bounds.sizeX() - 1, bounds.sizeY() - 1,
+        this.owner = owner;
+        this.name = name;
+    }
+
+    /** 现场绘制的私有投影只保留路径用途，不附带可编辑源图。 */
+    public ModelBlueprint pathProjection() {
+        if (recipe != null || writer != null) throw new IllegalStateException("仅可在生成无源图的投影前标记路径");
+        pathProjection = true;
+        return this;
+    }
+
+    private CaptureRequest request() {
+        String origin = pathProjection ? BlueprintKind.PATH_PROJECTION : BlueprintKind.LEGACY_MODEL;
+        if (recipe != null) origin = BlueprintKind.modelSource(recipe.pathBased());
+        return new CaptureRequest(owner, origin, name, 0, 0, 0, bounds.sizeX() - 1, bounds.sizeY() - 1,
             bounds.sizeZ() - 1);
     }
 
@@ -112,7 +127,7 @@ public final class ModelBlueprint implements Closeable {
             Path body = writer.finish(deadline, active);
             if (body == null) return null;
             // 与正文一起暂存并原子发布，避免只有可放置成品、没有节点源图。
-            publication = new BlueprintLibrary(index).beginPublish(body, request, recipe == null ? null : recipe.encode());
+            publication = new BlueprintLibrary(index).beginPublish(body, request(), recipe == null ? null : recipe.encode());
         }
         return publication.advance(deadline, active);
     }

@@ -41,8 +41,21 @@ final class ModelFields {
         return number;
     }
 
-    static ModelField apply(ModelOp op, ModelField[] args) {
+    static ModelField apply(ModelOp op, ModelField[] args, int dx, int dz) {
         switch (op) {
+            case SITE_WIDTH:
+                return new Constant(Math.abs((long) dx) + 1);
+            case SITE_DEPTH:
+                return new Constant(Math.abs((long) dz) + 1);
+            case SITE_DX:
+                return new Constant(dx);
+            case SITE_DZ:
+                return new Constant(dz);
+            case SITE_LENGTH:
+            case SITE_RADIUS:
+                return new Constant(ModelSite.length(dx, dz));
+            case SITE_TURNS:
+                return new Constant(ModelPoints.direction(dx, dz));
             case X:
                 return (x, y, z, i) -> x;
             case Y:

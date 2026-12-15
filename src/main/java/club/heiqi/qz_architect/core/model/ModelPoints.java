@@ -75,6 +75,16 @@ public final class ModelPoints {
         size++;
     }
 
+    /** 直接消费现场相对坐标，不经曲线插值、采样或去重。 */
+    static ModelPoints site(List<long[]> points) {
+        if (points.isEmpty()) throw new IllegalArgumentException("请在世界中布设点位");
+        ModelPoints result = new ModelPoints(points.size());
+        for (long[] p : points) {
+            result.add(Math.toIntExact(p[0]), Math.toIntExact(p[1]), Math.toIntExact(p[2]));
+        }
+        return result;
+    }
+
     public static ModelPoints grid(int nx, int nz, int stepX, int stepZ) {
         if (nx < 1 || nz < 1 || (long) nx * nz > MAX_POINTS) {
             throw new IllegalArgumentException("网格点数应在 1 到 " + MAX_POINTS + " 之间");
@@ -295,7 +305,7 @@ public final class ModelPoints {
     }
 
     // Geometry.transform 绕世界 Y 轴正转，依次把 +X 变为 -Z、-X、+Z。
-    private static byte direction(double dx, double dz) {
+    static byte direction(double dx, double dz) {
         if (Math.abs(dx) >= Math.abs(dz)) return (byte) (dx < 0 ? 2 : 0);
         return (byte) (dz < 0 ? 1 : 3);
     }

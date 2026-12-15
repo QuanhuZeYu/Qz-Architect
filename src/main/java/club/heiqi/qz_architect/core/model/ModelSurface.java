@@ -43,6 +43,10 @@ public final class ModelSurface implements ModelField {
 
     @Override
     public double value(int x, int y, int z, long index) {
+        return height(x, z);
+    }
+
+    int height(int x, int z) {
         long dx = (long) x - x0;
         long dz = (long) z - z0;
         if (dx < 0 || dz < 0 || dx >= width || dz >= depth) {

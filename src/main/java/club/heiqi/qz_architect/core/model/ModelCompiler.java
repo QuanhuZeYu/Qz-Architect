@@ -131,7 +131,9 @@ public final class ModelCompiler {
             }
             try {
                 Result result = node.group == null ? evaluate(key, node, links)
-                    : group(key, node, node.groupInputs(overrides, source -> resolve(graph, source, prefix, overrides)));
+                    : resolve(node.group, node.group.output, key + "/", node.groupInputs(overrides,
+                        source -> resolve(graph, source, prefix, overrides), socket -> new Result(node,
+                            Collections.emptyMap(), ModelFields.literal(socket.kind, node.value(socket.key)), 1)));
                 cache.put(key, result);
                 return result;
             } catch (IllegalArgumentException | ArithmeticException failure) {
@@ -139,21 +141,31 @@ public final class ModelCompiler {
             }
         }
 
-        private Result group(String key, Node node, Map<String, Supplier<Result>> links) {
-            for (Pin pin : node.group.exposed) {
-                if (links.containsKey(pin.key()) || !node.values.containsKey(pin.key())) continue;
-                links.put(pin.key(), () -> new Result(node, Collections.emptyMap(),
-                    ModelFields.literal(node.socket(pin.key()).kind, node.value(pin.key())), 1));
+        private boolean changed(ModelSite.Input input) {
+            if (input == null) return false;
+            switch (input) {
+                case PATH:
+                case POINTS:
+                    return pathChanged;
+                case SURFACE:
+                    return surface != lastSurface;
+                case CORNER:
+                case AXIS:
+                case RADIUS:
+                    return lastX != cornerX || lastZ != cornerZ;
+                default:
+                    throw new AssertionError(input);
             }
-            return resolve(node.group, node.group.output, key + "/", links);
+        }
+
+        private ModelSurface requireSurface() {
+            if (surface == null) throw new IllegalArgumentException("请在选区与路径中采样地表");
+            return surface;
         }
 
         private Result evaluate(String key, Node node, Map<String, Result> links) {
             Result old = previous.get(key);
-            boolean refreshed = node.op == ModelOp.PATH && pathChanged
-                || node.op == ModelOp.SURFACE && surface != lastSurface
-                || node.op == ModelOp.REGION && (lastX != cornerX || lastZ != cornerZ);
-            boolean reuse = old != null && old.reusable(node, links) && !refreshed;
+            boolean reuse = old != null && old.reusable(node, links) && !changed(node.op.site);
             int cost = 1;
             for (Result input : links.values()) cost += input.cost;
             if (cost > 4096) throw new IllegalArgumentException("单次字段运算分支过多");
@@ -230,19 +242,23 @@ public final class ModelCompiler {
         }
 
         Object execute(Run run) {
-            if (node.op == ModelOp.SURFACE) {
-                if (run.surface == null) throw new IllegalArgumentException("请在选区与路径中采样地表");
-                return run.surface;
-            }
+            if (node.op == ModelOp.SURFACE) return run.requireSurface();
             if (node.kind().scalar()) {
                 ModelField[] args = new ModelField[node.sockets().size()];
                 int i = 0;
                 for (Socket socket : node.sockets()) args[i++] = field(socket.key);
-                return ModelFields.apply(node.op, args);
+                return ModelFields.apply(node.op, args, run.cornerX, run.cornerZ);
             }
             switch (node.op) {
                 case PATH:
                     return ModelCurve.route(run.path, integer("curve"), integer("closed") != 0);
+                case SITE_AXIS:
+                    return ModelCurve.polyline(Arrays.asList(new long[3],
+                        new long[] { run.cornerX, 0, run.cornerZ }), false);
+                case SITE_POINTS:
+                    return ModelPoints.site(run.path);
+                case DRAPE:
+                    return Geometry.drape(source(), run.requireSurface());
                 case REGION:
                     return region(run.cornerX, run.cornerZ);
                 case LINE:

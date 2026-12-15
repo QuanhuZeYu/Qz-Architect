@@ -2,6 +2,7 @@ package club.heiqi.qz_architect.core.model;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -9,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.function.Supplier;
 
@@ -84,13 +86,15 @@ public final class ModelGraph {
         }
 
         // 公开端口可能指向断开的节点。只在组内输出需要时求值，外层覆盖优先于组自身连线。
-        <T> Map<String, Supplier<T>> groupInputs(Map<String, Supplier<T>> overrides, IntFunction<T> resolve) {
+        <T> Map<String, Supplier<T>> groupInputs(Map<String, Supplier<T>> overrides, IntFunction<T> resolve,
+            Function<Socket, T> literal) {
             Map<String, Supplier<T>> links = new HashMap<>();
             for (Socket socket : sockets()) {
                 Supplier<T> override = overrides.get(Pin.key(id, socket.key));
                 Integer upstream = inputs.get(socket.key);
                 if (override != null) links.put(socket.key, override);
                 else if (upstream != null) links.put(socket.key, () -> resolve.apply(upstream));
+                else if (values.containsKey(socket.key)) links.put(socket.key, () -> literal.apply(socket));
             }
             return links;
         }
@@ -144,6 +148,7 @@ public final class ModelGraph {
     private final Map<Integer, Node> index = new LinkedHashMap<>();
     private final List<Socket> ports;
     private final int total, depth;
+    private final ModelSite site;
 
     public ModelGraph(List<Node> nodes, int output, List<Pin> exposed) {
         if (nodes.isEmpty() || nodes.size() > MAX_NODES) throw new IllegalArgumentException("节点数量越界");
@@ -172,6 +177,9 @@ public final class ModelGraph {
             sockets.add(new Socket(pin.key(), type, initial));
         }
         ports = Collections.unmodifiableList(sockets);
+        EnumMap<ModelSite.Input, Node> inputs = new EnumMap<>(ModelSite.Input.class);
+        collect(output, new HashSet<>(), Collections.emptyMap(), inputs);
+        site = new ModelSite(inputs);
     }
 
     private int visit(Node target, Map<Integer, Integer> visited, int level) {
@@ -200,27 +208,30 @@ public final class ModelGraph {
         return node;
     }
 
-    /** 沿输出的端口顺序找首个路径输入；每个组实例独立记录已访问节点。 */
-    public Node pathNode() {
-        return pathNode(output, new HashSet<>(), Collections.emptyMap());
+    public ModelSite site() {
+        return site;
     }
 
-    private Node pathNode(int id, Set<Integer> visited, Map<String, Supplier<Node>> overrides) {
+    public Node pathNode() {
+        return site.firstPath;
+    }
+
+    // 按编译顺序访问输入，组实例各自去重。显式字面量也会截断组内连线。
+    private Void collect(int id, Set<Integer> visited, Map<String, Supplier<Void>> overrides,
+        EnumMap<ModelSite.Input, Node> inputs) {
         if (!visited.add(id)) return null;
         Node node = node(id);
-        if (node.op == ModelOp.PATH) return node;
+        if (node.op.site != null) inputs.putIfAbsent(node.op.site, node);
         if (node.group != null) {
-            Map<String, Supplier<Node>> links = node.groupInputs(overrides,
-                source -> pathNode(source, visited, overrides));
-            return node.group.pathNode(node.group.output, new HashSet<>(), links);
+            Map<String, Supplier<Void>> links = node.groupInputs(overrides,
+                source -> collect(source, visited, overrides, inputs), socket -> null);
+            return node.group.collect(node.group.output, new HashSet<>(), links, inputs);
         }
         for (Socket socket : node.sockets()) {
-            if (socket.kind.scalar()) continue;
-            Supplier<Node> override = overrides.get(Pin.key(id, socket.key));
+            Supplier<Void> override = overrides.get(Pin.key(id, socket.key));
             Integer upstream = node.inputs.get(socket.key);
-            if (override == null && upstream == null) continue;
-            Node path = override != null ? override.get() : pathNode(upstream, visited, overrides);
-            if (path != null) return path;
+            if (override != null) override.get();
+            else if (upstream != null) collect(upstream, visited, overrides, inputs);
         }
         return null;
     }

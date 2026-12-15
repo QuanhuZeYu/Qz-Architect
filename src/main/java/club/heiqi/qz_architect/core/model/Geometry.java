@@ -137,6 +137,29 @@ public final class Geometry {
             Math.toIntExact(Math.max(a[1], b[1])), Math.toIntExact(Math.max(a[2], b[2])));
     }
 
+    /** 整列平移；仅用覆盖区内的高度定界，材料和来源关联始终回查原格位。 */
+    public static Geometry drape(Geometry source, ModelSurface surface) {
+        Bounds b = source.bounds;
+        if (b.isEmpty()) return EMPTY;
+        // 矩形两端都在采样区内才开始遍历，跨界时不裁掉用户的几何。
+        int low = surface.height(b.minX, b.minZ);
+        int high = surface.height(b.maxX, b.maxZ);
+        for (long z = b.minZ; z <= b.maxZ; z++) {
+            for (long x = b.minX; x <= b.maxX; x++) {
+                int height = surface.height((int) x, (int) z);
+                low = Math.min(low, height);
+                high = Math.max(high, height);
+            }
+        }
+        Bounds result = new Bounds(b.minX, Math.addExact(b.minY, low), b.minZ,
+            b.maxX, Math.addExact(b.maxY, high), b.maxZ);
+        return new Geometry(result, (x, y, z, lookup) -> {
+            long localY = (long) y - surface.height(x, z);
+            if (localY < b.minY || localY > b.maxY) return null;
+            return source.at(x, (int) localY, z, lookup);
+        }, source.work + 1);
+    }
+
     public static Geometry paint(Geometry source, ModelField selection, ModelField material) {
         return new Geometry(source.bounds, (x, y, z, lookup) -> {
             Voxel value = source.at(x, y, z, lookup);

@@ -8,11 +8,11 @@ import static club.heiqi.qz_architect.core.model.ModelOp.Kind.*;
 
 /** 端口同时约束连线、默认值和参数面板；节点的输出类型不依赖宿主控件。 */
 public enum ModelOp {
-    PATH(Kind.PATH, bool("closed", false), number("curve", 0)),
+    PATH(Kind.PATH, ModelSite.Input.PATH, bool("closed", false), number("curve", 0)),
     LINE(Kind.PATH, number("x", 12), number("y", 0), number("z", 0)),
     SMOOTH(Kind.PATH, input("path", Kind.PATH), number("steps", 4)),
     BLUEPRINT(GEOMETRY),
-    REGION(GEOMETRY, number("height", 1), material("material", 0)),
+    REGION(GEOMETRY, ModelSite.Input.CORNER, number("height", 1), material("material", 0)),
     BOX(GEOMETRY, number("width", 9), number("height", 1), number("depth", 7), material("material", 0)),
     SPHERE(GEOMETRY, number("radius", 3), material("material", 0)),
     CYLINDER(GEOMETRY, number("radius", 3), number("height", 5), number("shell", 0), material("material", 0)),
@@ -47,7 +47,7 @@ public enum ModelOp {
     Y(NUMBER),
     Z(NUMBER),
     INDEX(NUMBER),
-    SURFACE(NUMBER),
+    SURFACE(NUMBER, ModelSite.Input.SURFACE),
     DISTANCE(NUMBER, number("x", 0), number("y", 0), number("z", 0)),
     NOISE(NUMBER, number("scale", 4), number("seed", 0)),
     ADD(NUMBER, a(), b(1)),
@@ -69,7 +69,17 @@ public enum ModelOp {
     NOT(BOOLEAN, bool("value", false)),
     SWITCH(NUMBER, bool("selection", true), number("yes", 1), number("no", 0)),
     GROUP(GEOMETRY),
-    OUTPUT(GEOMETRY, geometry());
+    OUTPUT(GEOMETRY, geometry()),
+    SITE_WIDTH(NUMBER, ModelSite.Input.CORNER),
+    SITE_DEPTH(NUMBER, ModelSite.Input.CORNER),
+    SITE_DX(NUMBER, ModelSite.Input.CORNER),
+    SITE_DZ(NUMBER, ModelSite.Input.CORNER),
+    SITE_LENGTH(NUMBER, ModelSite.Input.AXIS),
+    SITE_RADIUS(NUMBER, ModelSite.Input.RADIUS),
+    SITE_TURNS(NUMBER, ModelSite.Input.AXIS),
+    SITE_AXIS(Kind.PATH, ModelSite.Input.AXIS),
+    SITE_POINTS(POINTS, ModelSite.Input.POINTS),
+    DRAPE(GEOMETRY, ModelSite.Input.SURFACE, geometry());
 
     public enum Kind {
         GEOMETRY, PATH, POINTS, NUMBER, BOOLEAN, MATERIAL;
@@ -92,8 +102,14 @@ public enum ModelOp {
 
     public final Kind kind;
     public final List<Socket> sockets;
+    final ModelSite.Input site;
 
     ModelOp(Kind kind, Socket... sockets) {
+        this(kind, null, sockets);
+    }
+
+    ModelOp(Kind kind, ModelSite.Input site, Socket... sockets) {
+        this.site = site;
         this.kind = kind;
         this.sockets = Collections.unmodifiableList(Arrays.asList(sockets));
     }

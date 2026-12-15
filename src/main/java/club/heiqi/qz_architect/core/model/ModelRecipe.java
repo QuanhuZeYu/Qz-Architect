@@ -21,9 +21,10 @@ import club.heiqi.qz_architect.storage.png.PngCardReader;
 
 /** 可重新求值的蓝图源。只记锚点相对坐标、材料语义与图库内容身份，不含宿主对象和本机路径。 */
 public final class ModelRecipe {
-    // 旧版按图决定是否现场画线；仅固定已有路线时需要区分，正文布局不变。
+    // 旧版仅有路径时默认现场绘制。沿用正文布局，只为非默认模式写显式标识。
     private static final int MAGIC = 0x515a4701;
     private static final int FIXED_PATH_MAGIC = 0x515a4702;
+    private static final int DYNAMIC_MAGIC = 0x515a4703;
     private static final int MAX_SLOTS = 256;
     private static final int MAX_MATERIAL_BYTES = 1024 * 1024;
 
@@ -38,7 +39,7 @@ public final class ModelRecipe {
     }
 
     public final ModelGraph graph;
-    public final boolean drawPath;
+    public final boolean dynamic;
     public final int cornerX, cornerZ;
     public final ModelSurface surface;
     public final List<Material> materials;
@@ -46,18 +47,18 @@ public final class ModelRecipe {
 
     public ModelRecipe(ModelGraph graph, List<long[]> path, int cornerX, int cornerZ, ModelSurface surface,
         Interpretation[] palette) {
-        this(graph, path, cornerX, cornerZ, surface, palette, true);
+        this(graph, path, cornerX, cornerZ, surface, palette, graph.site().path);
     }
 
     public ModelRecipe(ModelGraph graph, List<long[]> path, int cornerX, int cornerZ, ModelSurface surface,
-        Interpretation[] palette, boolean drawPath) {
-        this(graph, path, cornerX, cornerZ, surface, bindings(palette), drawPath);
+        Interpretation[] palette, boolean dynamic) {
+        this(graph, path, cornerX, cornerZ, surface, bindings(palette), dynamic);
     }
 
     private ModelRecipe(ModelGraph graph, List<long[]> path, int cornerX, int cornerZ, ModelSurface surface,
-        List<Material> materials, boolean drawPath) {
+        List<Material> materials, boolean dynamic) {
         this.graph = Objects.requireNonNull(graph);
-        this.drawPath = drawPath && graph.pathNode() != null;
+        this.dynamic = dynamic && graph.site().supported();
         this.cornerX = cornerX;
         this.cornerZ = cornerZ;
         this.surface = surface;
@@ -88,10 +89,21 @@ public final class ModelRecipe {
         return Collections.unmodifiableList(points);
     }
 
+    public boolean pathBased() {
+        ModelSite site = graph.site();
+        return site.path || site.axis || site.points;
+    }
+
+    /** 仅供卡头尚未区分路径的旧源图回退。 */
+    public static boolean pathBased(PngCardReader card) throws IOException {
+        byte[] bytes = card.model();
+        return bytes != null && decode(bytes).pathBased();
+    }
+
     public static ModelRecipe open(Path file, BlueprintIdentity expected, BooleanSupplier active) throws IOException {
         try (PngCardReader card = PngCardReader.openStreaming(file, active)) {
             if (!expected.equals(card.identity())) throw new IOException("蓝图已变化，请刷新蓝图库");
-            if (!BlueprintKind.MODEL_SOURCE.equals(card.world())) throw new IOException("此蓝图没有几何节点源图");
+            if (!BlueprintKind.editable(card.world())) throw new IOException("此蓝图没有几何节点源图");
             byte[] bytes = card.model();
             if (bytes == null) throw new IOException("几何节点蓝图缺少源图");
             return decode(bytes);
@@ -101,7 +113,9 @@ public final class ModelRecipe {
     byte[] encode() throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(bytes);
-        out.writeInt(!drawPath && graph.pathNode() != null ? FIXED_PATH_MAGIC : MAGIC);
+        int magic = MAGIC;
+        if (dynamic != graph.site().path) magic = dynamic ? DYNAMIC_MAGIC : FIXED_PATH_MAGIC;
+        out.writeInt(magic);
         new ModelArchiveGraph().write(out, graph);
         if (out.size() > ModelArchiveGraph.MAX_BYTES) throw new IOException("节点图超过大小限制");
         out.writeInt(cornerX);
@@ -131,7 +145,9 @@ public final class ModelRecipe {
         DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
         try {
             int magic = in.readInt();
-            if (magic != MAGIC && magic != FIXED_PATH_MAGIC) throw new IOException("未知的节点源图版本");
+            if (magic != MAGIC && magic != FIXED_PATH_MAGIC && magic != DYNAMIC_MAGIC) {
+                throw new IOException("未知的节点源图版本");
+            }
             ModelGraph graph = new ModelArchiveGraph().read(in, 1);
             if (bytes.length - in.available() > ModelArchiveGraph.MAX_BYTES) throw new IOException("节点图过大");
             int dx = in.readInt();
@@ -143,7 +159,8 @@ public final class ModelRecipe {
             ModelSurface surface = in.readBoolean() ? ModelSurface.read(in) : null;
             List<Material> palette = readMaterials(in);
             if (in.available() != 0) throw new IOException("节点源图含多余数据");
-            return new ModelRecipe(graph, path, dx, dz, surface, palette, magic == MAGIC);
+            boolean dynamic = magic == DYNAMIC_MAGIC || magic == MAGIC && graph.site().path;
+            return new ModelRecipe(graph, path, dx, dz, surface, palette, dynamic);
         } catch (IllegalArgumentException | ArithmeticException invalid) {
             throw new IOException("节点源图无效：" + invalid.getMessage(), invalid);
         }

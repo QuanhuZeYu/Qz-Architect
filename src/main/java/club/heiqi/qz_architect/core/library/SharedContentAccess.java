@@ -16,6 +16,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
+import club.heiqi.qz_architect.core.model.ModelRecipe;
 import club.heiqi.qz_architect.core.storage.ContentReader;
 import club.heiqi.qz_architect.storage.binary.BodyReader;
 import club.heiqi.qz_architect.storage.png.PngCardReader;
@@ -110,10 +111,9 @@ public final class SharedContentAccess implements Closeable {
             Generation generation = new Generation();
             PngCardReader png = PngCardReader.openShared(source, () -> !closed && !generation.invalid);
             try {
-                BlueprintIdentity identity = png.identity();
                 BodyReader reader = new BodyReader(png, 256, () -> !closed && !generation.invalid);
                 if (!version.equals(stamp(source))) throw new IOException("打开期间蓝图已变化");
-                Entry entry = new Entry(identity, source, version, reader, generation);
+                Entry entry = new Entry(png, source, version, reader, generation);
                 synchronized (publication) {
                     if (closed) throw new IOException("内容服务已关闭");
                     // 来源路径拥有自身代次，同一蓝图的其他副本继续维持各自租约。
@@ -135,6 +135,24 @@ public final class SharedContentAccess implements Closeable {
         } finally {
             importingParents.remove(parent);
             pruneWatches();
+        }
+    }
+
+    /** 后台预览首次取得旧节点卡时补齐路径用途，同一代次只读一次源图。 */
+    public Lease acquirePreview(Path source) throws IOException {
+        Lease lease = acquire(source);
+        Entry entry = lease.entry;
+        if (entry.pathBased != null) return lease;
+        try {
+            lease.read(reader -> entry.resolvePath());
+            return lease;
+        } catch (IOException | RuntimeException error) {
+            try {
+                lease.close();
+            } catch (IOException cleanup) {
+                error.addSuppressed(cleanup);
+            }
+            throw error;
         }
     }
 
@@ -206,7 +224,12 @@ public final class SharedContentAccess implements Closeable {
         }
 
         public BlueprintIdentity identity() {
-            return entry.identity;
+            return entry.png.identity();
+        }
+
+        /** 只读缓存。旧节点卡由 acquirePreview 补齐，未识别时沿用默认外框。 */
+        public boolean pathBased() {
+            return Boolean.TRUE.equals(entry.pathBased);
         }
 
         /** 同一活跃来源代次共享缓存身份，失效或关闭后重新打开取得新代次。 */
@@ -325,19 +348,34 @@ public final class SharedContentAccess implements Closeable {
     private static final class Entry {
 
         final Generation generation;
-        final BlueprintIdentity identity;
+        final PngCardReader png;
         final Path path;
         final Stamp version;
         final BodyReader reader;
+        volatile Boolean pathBased;
         boolean disposed;
         int users = 1, reads;
 
-        Entry(BlueprintIdentity identity, Path path, Stamp version, BodyReader reader, Generation generation) {
-            this.identity = identity;
+        Entry(PngCardReader png, Path path, Stamp version, BodyReader reader, Generation generation) {
+            this.png = png;
+            pathBased = BlueprintKind.pathBased(png.world());
             this.path = path;
             this.version = version;
             this.reader = reader;
             this.generation = generation;
+        }
+
+        /** 在租约读取锁内再次检查，避免并发预览重复解码。 */
+        boolean resolvePath() throws IOException {
+            if (pathBased != null) return pathBased;
+            try {
+                pathBased = ModelRecipe.pathBased(png);
+            } catch (IOException invalid) {
+                if (Thread.currentThread().isInterrupted()) throw invalid;
+                // 源图损坏仍可投影正文，沿用默认外框。
+                pathBased = false;
+            }
+            return pathBased;
         }
     }
 }

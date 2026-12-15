@@ -36,6 +36,7 @@ public final class ModelSources implements Closeable, Voxel.Lookup {
     private final Map<BlueprintIdentity, ModelSourceReader> readers = new LinkedHashMap<>(OPEN_CARDS, 0.75f, true);
     private Geometry target;
     private Interpretation[] palette = new Interpretation[0];
+    private Appearance[][] appearances;
     private boolean closed;
 
     public ModelSources(Function<BlueprintIdentity, Path> files, BooleanSupplier active, Predicate<String> transparent) {
@@ -51,6 +52,7 @@ public final class ModelSources implements Closeable, Voxel.Lookup {
 
     public void palette(Interpretation[] materials) {
         palette = materials.clone();
+        appearances = null;
     }
 
     private Interpretation material(int slot) throws IOException {
@@ -64,6 +66,49 @@ public final class ModelSources implements Closeable, Voxel.Lookup {
         ModelSourceReader reader = reader(voxel.card);
         ContentRecord root = reader.cell(voxel.x, voxel.y, voxel.z);
         return leaf(reader, root, voxel.x, voxel.y, voxel.z);
+    }
+
+    /** 单格可视状态按正式发布所用的姿态解释，不包含读卡器或任何宿主对象。 */
+    public static final class Appearance {
+        public final String identity;
+        public final SemanticValue state;
+
+        private Appearance(String identity, SemanticValue state) {
+            this.identity = identity;
+            this.state = state;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (!(other instanceof Appearance)) return false;
+            Appearance that = (Appearance) other;
+            return identity.equals(that.identity) && Objects.equals(state, that.state);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * identity.hashCode() + Objects.hashCode(state);
+        }
+    }
+
+    public Appearance appearance(Voxel voxel) throws IOException {
+        check();
+        if (voxel.card != null) {
+            ContentRecord source = entry(voxel);
+            ModelSourceReader reader = reader(voxel.card);
+            Interpretation value = reader.interpret(semantics, source, voxel.x, voxel.y, voxel.z, orientation(voxel));
+            return new Appearance(value.identity, value.state);
+        }
+        Interpretation value = material(voxel.material);
+        int pose = voxel.turns + (voxel.mirror ? 4 : 0);
+        if (appearances == null) appearances = new Appearance[palette.length][8];
+        Appearance[] variants = appearances[voxel.material];
+        if (variants[pose] == null) {
+            SemanticValue state = pose == 0 ? value.localState
+                : semantics.transformState(value.identity, value.localState, orientation(voxel));
+            variants[pose] = new Appearance(value.identity, state);
+        }
+        return variants[pose];
     }
 
     /** 预览可按真实内容身份分色，材料槽未绑定时与正式发布一样报告错误。 */
