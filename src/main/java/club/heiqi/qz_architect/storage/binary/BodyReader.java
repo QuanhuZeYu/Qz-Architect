@@ -447,6 +447,34 @@ public final class BodyReader implements ContentReader {
         }
     }
 
+    /** 先按原编号复制记录，再复制空间页。只允许改动普通内容，已有组合引用和附属索引仍指向原编号。 */
+    public void copyRecord(long ordinal, BodyWriter writer, java.util.function.UnaryOperator<ContentRecord> rewrite)
+        throws IOException {
+        ContentRecord value = record(ordinal);
+        switch (value.ref.partition) {
+            case ContentRecord.ENTRY:
+                ContentRecord replaced = rewrite.apply(value);
+                if (!value.ref.equals(replaced.ref)) throw new IOException("换材不能改变记录编号或分区");
+                writer.append(replaced);
+                break;
+            case ContentRecord.ANNEX:
+                long[] cell = position(value.value);
+                writer.appendAttachment(cell[0], cell[1], cell[2], value);
+                break;
+            case ContentRecord.ENTITY:
+                double[] point = entityPosition(value.value);
+                writer.appendEntity(point[0], point[1], point[2], value);
+                break;
+            default:
+                writer.append(value);
+        }
+    }
+
+    public void copyPage(long ordinal, BodyWriter writer) throws IOException {
+        Page page = page(ordinal);
+        writer.appendPage(page.x, page.y, page.z, cells(page, true));
+    }
+
     private ContentRecord record(long id) throws IOException {
         if (id < 0 || id >= recordCount) throw new IOException("悬空记录引用：" + id);
         ContentRecord found = cache.get(id);

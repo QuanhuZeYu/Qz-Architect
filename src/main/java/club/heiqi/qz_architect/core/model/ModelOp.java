@@ -41,6 +41,7 @@ public enum ModelOp {
     SHELL(GEOMETRY, geometry()),
     SCALE(GEOMETRY, geometry(), number("x", 2), number("y", 2), number("z", 2)),
     MATERIAL(Kind.MATERIAL, number("slot", 0)),
+    MATERIAL_PARAMETER(Kind.MATERIAL),
     SWITCH_MATERIAL(Kind.MATERIAL, bool("selection", true), material("yes", 1), material("no", 0)),
     VALUE(NUMBER, number("value", 1)),
     X(NUMBER),

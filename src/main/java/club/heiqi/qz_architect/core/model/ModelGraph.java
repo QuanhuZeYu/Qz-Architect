@@ -1,6 +1,7 @@
 package club.heiqi.qz_architect.core.model;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -48,11 +49,21 @@ public final class ModelGraph {
         public final Map<String, String> values;
         public final Map<String, Integer> inputs;
         public final ModelCard card;
+        public final ModelRecipe.Material parameter;
+        private final List<Socket> ports;
         public final ModelGraph group;
         public final String name;
 
         public Node(int id, ModelOp op, int x, int y, Map<String, String> values, Map<String, Integer> inputs,
             ModelCard card, ModelGraph group, String name) {
+            this(id, op, x, y, values, inputs, card, group, name, null);
+        }
+
+        Node(int id, ModelOp op, int x, int y, Map<String, String> values, Map<String, Integer> inputs,
+            ModelCard card, ModelGraph group, String name, ModelRecipe.Material parameter) {
+            if (parameter != null && op != ModelOp.MATERIAL_PARAMETER) {
+                throw new IllegalArgumentException("该节点不承载建材参数");
+            }
             if ((op == ModelOp.GROUP) != (group != null) || card != null && op != ModelOp.BLUEPRINT) {
                 throw new IllegalArgumentException("节点内容类型不匹配");
             }
@@ -68,6 +79,8 @@ public final class ModelGraph {
             this.card = card;
             this.group = group;
             this.name = Objects.requireNonNull(name);
+            this.parameter = parameter;
+            ports = op == ModelOp.REPLACE ? ModelReplacements.ports(this) : group == null ? op.sockets : group.ports;
             for (String key : values.keySet()) {
                 if (!socket(key).kind.scalar() || values.get(key) == null) throw new IllegalArgumentException("端口值类型错误");
             }
@@ -82,7 +95,11 @@ public final class ModelGraph {
         }
 
         public List<Socket> sockets() {
-            return group == null ? op.sockets : group.ports;
+            return ports;
+        }
+
+        public Node parameter(ModelRecipe.Material material) {
+            return new Node(id, op, x, y, values, inputs, card, group, name, material);
         }
 
         // 公开端口可能指向断开的节点。只在组内输出需要时求值，外层覆盖优先于组自身连线。
@@ -118,26 +135,26 @@ public final class ModelGraph {
             Map<String, String> copy = new LinkedHashMap<>(values);
             if (text == null) copy.remove(key);
             else copy.put(key, text);
-            return new Node(id, op, x, y, copy, inputs, card, group, name);
+            return new Node(id, op, x, y, copy, inputs, card, group, name, parameter);
         }
 
         public Node link(String key, int source) {
             Map<String, Integer> copy = new LinkedHashMap<>(inputs);
             if (source < 0) copy.remove(key);
             else copy.put(key, source);
-            return new Node(id, op, x, y, values, copy, card, group, name);
+            return new Node(id, op, x, y, values, copy, card, group, name, parameter);
         }
 
         public Node at(int left, int top) {
-            return new Node(id, op, left, top, values, inputs, card, group, name);
+            return new Node(id, op, left, top, values, inputs, card, group, name, parameter);
         }
 
         public Node card(ModelCard card) {
-            return new Node(id, op, x, y, values, inputs, card, group, name);
+            return new Node(id, op, x, y, values, inputs, card, group, name, parameter);
         }
 
         public Node name(String name) {
-            return new Node(id, op, x, y, values, inputs, card, group, name);
+            return new Node(id, op, x, y, values, inputs, card, group, name, parameter);
         }
     }
 
@@ -145,6 +162,7 @@ public final class ModelGraph {
     public final int output;
     public final List<Pin> exposed;
     public final Kind kind;
+    public final Map<Node, Integer> materialParameters;
     private final Map<Integer, Node> index = new LinkedHashMap<>();
     private final List<Socket> ports;
     private final int total, depth;
@@ -178,8 +196,47 @@ public final class ModelGraph {
         }
         ports = Collections.unmodifiableList(sockets);
         EnumMap<ModelSite.Input, Node> inputs = new EnumMap<>(ModelSite.Input.class);
-        collect(output, new HashSet<>(), Collections.emptyMap(), inputs);
+        Set<Node> used = new HashSet<>();
+        collect(output, new HashSet<>(), Collections.emptyMap(), inputs, used);
         site = new ModelSite(inputs);
+        materialParameters = bindMaterials(used);
+    }
+
+    // 编号端口沿用原意。命名参数使用未占用的高位槽，插入组、改线和撤销时按当前整图重新分配。
+    private Map<Node, Integer> bindMaterials(Set<Node> usedParameters) {
+        Map<Node, Integer> bindings = new LinkedHashMap<>();
+        for (Node node : nodes) {
+            if (node.op == ModelOp.MATERIAL_PARAMETER) bindings.put(node, -1);
+            if (node.group != null) bindings.putAll(node.group.materialParameters);
+        }
+        bindings.keySet().retainAll(usedParameters);
+        if (bindings.isEmpty()) return Collections.emptyMap();
+        BitSet used = new BitSet(ModelRecipe.MAX_SLOTS);
+        used.set(0, 2);
+        reserveSlots(used);
+        int next = ModelRecipe.MAX_SLOTS;
+        for (Map.Entry<Node, Integer> item : bindings.entrySet()) {
+            next = used.previousClearBit(next - 1);
+            if (next < 0) throw new IllegalArgumentException("建材参数已超出材料表容量");
+            item.setValue(next);
+        }
+        return Collections.unmodifiableMap(bindings);
+    }
+
+    void reserveSlots(BitSet used) {
+        for (Node node : nodes) {
+            if (node.group != null) node.group.reserveSlots(used);
+            for (Socket port : node.sockets()) {
+                if (port.kind != Kind.MATERIAL && node.op != ModelOp.MATERIAL) continue;
+                if (node.inputs.containsKey(port.key) || node.value(port.key) == null) continue;
+                try {
+                    double slot = Double.parseDouble(node.value(port.key));
+                    if (slot >= 0 && slot < ModelRecipe.MAX_SLOTS && Math.rint(slot) == slot) used.set((int) slot);
+                } catch (NumberFormatException pending) {
+                    // 正在输入的未完成数字由编译器定位到具体端口。
+                }
+            }
+        }
     }
 
     private int visit(Node target, Map<Integer, Integer> visited, int level) {
@@ -218,20 +275,21 @@ public final class ModelGraph {
 
     // 按编译顺序访问输入，组实例各自去重。显式字面量也会截断组内连线。
     private Void collect(int id, Set<Integer> visited, Map<String, Supplier<Void>> overrides,
-        EnumMap<ModelSite.Input, Node> inputs) {
+        EnumMap<ModelSite.Input, Node> inputs, Set<Node> parameters) {
         if (!visited.add(id)) return null;
         Node node = node(id);
         if (node.op.site != null) inputs.putIfAbsent(node.op.site, node);
+        if (node.op == ModelOp.MATERIAL_PARAMETER) parameters.add(node);
         if (node.group != null) {
             Map<String, Supplier<Void>> links = node.groupInputs(overrides,
-                source -> collect(source, visited, overrides, inputs), socket -> null);
-            return node.group.collect(node.group.output, new HashSet<>(), links, inputs);
+                source -> collect(source, visited, overrides, inputs, parameters), socket -> null);
+            return node.group.collect(node.group.output, new HashSet<>(), links, inputs, parameters);
         }
         for (Socket socket : node.sockets()) {
             Supplier<Void> override = overrides.get(Pin.key(id, socket.key));
             Integer upstream = node.inputs.get(socket.key);
             if (override != null) override.get();
-            else if (upstream != null) collect(upstream, visited, overrides, inputs);
+            else if (upstream != null) collect(upstream, visited, overrides, inputs, parameters);
         }
         return null;
     }
@@ -240,6 +298,19 @@ public final class ModelGraph {
         int next = 1;
         for (Node node : nodes) next = Math.max(next, node.id + 1);
         return next;
+    }
+
+    /** 按节点引用更新同一参数。组实例可以独立改默认材料，其他节点保持原引用。 */
+    public ModelGraph parameter(Node target, ModelRecipe.Material material) {
+        if (!materialParameters.containsKey(target)) throw new IllegalArgumentException("未找到建材参数");
+        if (index.get(target.id) == target) return with(target.parameter(material));
+        for (Node group : nodes) {
+            if (group.group == null || !group.group.materialParameters.containsKey(target)) continue;
+            ModelGraph changed = group.group.parameter(target, material);
+            return with(new Node(group.id, group.op, group.x, group.y, group.values, group.inputs,
+                group.card, changed, group.name));
+        }
+        throw new IllegalArgumentException("未找到建材参数所在组");
     }
 
     public ModelGraph with(Node node) {

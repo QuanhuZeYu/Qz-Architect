@@ -82,7 +82,7 @@ public final class ModelGroups {
         if (local.size() == node.inputs.size()) {
             return node;
         }
-        return new Node(node.id, node.op, node.x, node.y, node.values, local, node.card, node.group, node.name);
+        return new Node(node.id, node.op, node.x, node.y, node.values, local, node.card, node.group, node.name, node.parameter);
     }
 
     public static ModelGraph unpack(ModelGraph graph, int id) {
@@ -167,6 +167,6 @@ public final class ModelGroups {
         }
         int x = wrapper.x + (child.x - output.x);
         int y = wrapper.y + (child.y - output.y);
-        return new Node(ids.get(child.id), child.op, x, y, values, inputs, child.card, child.group, child.name);
+        return new Node(ids.get(child.id), child.op, x, y, values, inputs, child.card, child.group, child.name, child.parameter);
     }
 }

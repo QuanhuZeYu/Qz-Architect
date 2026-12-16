@@ -12,6 +12,13 @@ public final class Voxel {
             if (source.card != null) throw new IOException("来源无法查询材料");
             return source.material == slot;
         }
+
+        default int replacement(Voxel source, ModelField[] from, int x, int y, int z, long index) throws IOException {
+            for (int i = 0; i < from.length; i++) {
+                if (matches(source, Geometry.integer(from[i].value(x, y, z, index)))) return i;
+            }
+            return -1;
+        }
     }
 
     private static final Voxel[] PALETTE = new Voxel[256];

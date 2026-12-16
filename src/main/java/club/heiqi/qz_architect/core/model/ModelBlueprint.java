@@ -1,6 +1,5 @@
 package club.heiqi.qz_architect.core.model;
 
-import java.io.Closeable;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -19,11 +18,12 @@ import club.heiqi.qz_architect.core.content.SemanticValue;
 import club.heiqi.qz_architect.core.library.BlueprintIdentity;
 import club.heiqi.qz_architect.core.library.BlueprintIndex;
 import club.heiqi.qz_architect.core.library.BlueprintKind;
+import club.heiqi.qz_architect.core.library.BlueprintJob;
 import club.heiqi.qz_architect.core.library.BlueprintLibrary;
 import club.heiqi.qz_architect.storage.binary.BodyWriter;
 
 /** 固定一次编译的几何、素材和来源。只在图库后台展开当前页，取消和失败不发布半张卡。 */
-public final class ModelBlueprint implements Closeable {
+public final class ModelBlueprint implements BlueprintJob {
 
     private static final int PAGE = BodyWriter.PAGE_SIZE;
     private final Geometry geometry;

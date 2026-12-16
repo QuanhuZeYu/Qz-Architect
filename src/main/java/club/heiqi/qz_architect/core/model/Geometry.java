@@ -191,6 +191,17 @@ public final class Geometry {
         }, source.work + 1);
     }
 
+    /** 整批规则匹配同一输入格，命中第一条后结束，互换和多对一不会级联。 */
+    static Geometry replace(Geometry source, ModelField[] from, ModelField[] to) {
+        return new Geometry(source.bounds, (x, y, z, lookup) -> {
+            Voxel value = source.at(x, y, z, lookup);
+            if (value == null) return null;
+            long index = source.bounds.index(x, y, z);
+            int match = lookup.replacement(value, from, x, y, z, index);
+            return match < 0 ? value : material(to[match], x, y, z, index);
+        }, source.work + from.length);
+    }
+
     /** 六邻接表皮，边界短路，闭区间端点不做越界加减。 */
     public static Geometry shell(Geometry source) {
         Bounds b = source.bounds;

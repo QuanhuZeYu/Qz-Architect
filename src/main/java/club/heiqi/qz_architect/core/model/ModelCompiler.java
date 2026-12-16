@@ -77,7 +77,7 @@ public final class ModelCompiler {
     public synchronized Evaluation evaluate(ModelGraph graph, List<long[]> path, int cornerX, int cornerZ,
         ModelSurface surface) {
         if (graph.kind != ModelOp.Kind.GEOMETRY) throw new IllegalArgumentException("输出应为几何");
-        Run run = new Run(path, cornerX, cornerZ, surface);
+        Run run = new Run(graph.materialParameters, path, cornerX, cornerZ, surface);
         Result output = run.resolve(graph, graph.output, "", Collections.emptyMap());
         Geometry geometry = (Geometry) output.value;
         if (geometry.bounds.isEmpty()) throw new IllegalArgumentException("当前选择没有几何输出");
@@ -91,6 +91,7 @@ public final class ModelCompiler {
 
     private final class Run {
         final Map<String, Result> cache = new HashMap<>();
+        final Map<Node, Integer> parameters;
         final List<long[]> path;
         final boolean pathChanged;
         ModelCurve firstPath;
@@ -100,7 +101,8 @@ public final class ModelCompiler {
         int points, placements, instances;
         long roadArea;
 
-        Run(List<long[]> source, int cornerX, int cornerZ, ModelSurface surface) {
+        Run(Map<Node, Integer> parameters, List<long[]> source, int cornerX, int cornerZ, ModelSurface surface) {
+            this.parameters = parameters;
             this.surface = surface;
             this.cornerX = cornerX;
             this.cornerZ = cornerZ;
@@ -166,6 +168,12 @@ public final class ModelCompiler {
         private Result evaluate(String key, Node node, Map<String, Result> links) {
             Result old = previous.get(key);
             boolean reuse = old != null && old.reusable(node, links) && !changed(node.op.site);
+            if (node.op == ModelOp.MATERIAL_PARAMETER) {
+                if (node.parameter == null) throw new IllegalArgumentException("请选择建材参数：" + node.name);
+                int slot = parameters.get(node);
+                if (reuse && ((ModelFields.Constant) old.value).number == slot) return old;
+                return new Result(node, links, new ModelFields.Constant(slot), 1);
+            }
             int cost = 1;
             for (Result input : links.values()) cost += input.cost;
             if (cost > 4096) throw new IllegalArgumentException("单次字段运算分支过多");
@@ -299,7 +307,14 @@ public final class ModelCompiler {
                 case MATCH:
                     return Geometry.select(source(), field("from"), null);
                 case REPLACE:
-                    return Geometry.select(source(), field("from"), field("material"));
+                    int count = ModelReplacements.count(node);
+                    ModelField[] from = new ModelField[count];
+                    ModelField[] to = new ModelField[count];
+                    for (int i = 0; i < count; i++) {
+                        from[i] = field(ModelReplacements.from(i));
+                        to[i] = field(ModelReplacements.to(i));
+                    }
+                    return Geometry.replace(source(), from, to);
                 case SHELL:
                     return Geometry.shell(source());
                 case SCALE:

@@ -40,7 +40,12 @@ public final class BlueprintLibrary {
 
     /** 节点源图随卡片保存，不参与投影本体的身份计算。 */
     public Publication beginPublish(Path body, CaptureRequest request, byte[] model) throws IOException {
-        return new Publication(body, request, model);
+        return new Publication(body, request, model, null);
+    }
+
+    public Publication beginRevision(Path body, CaptureRequest request, byte[] model, BlueprintIndex.Revision old)
+        throws IOException {
+        return new Publication(body, request, model, java.util.Objects.requireNonNull(old));
     }
 
     public BlueprintIdentity publish(Path body, Path temporary, CaptureRequest request) throws IOException {
@@ -58,12 +63,15 @@ public final class BlueprintLibrary {
     public final class Publication implements java.io.Closeable {
 
         private final Path staged;
+        private final BlueprintIndex.Revision original;
         private final String name, world;
         private final PngCardWriter.WriteSession writer;
         private BlueprintIdentity published;
         private boolean closed;
 
-        private Publication(Path body, CaptureRequest request, byte[] model) throws IOException {
+        private Publication(Path body, CaptureRequest request, byte[] model, BlueprintIndex.Revision original)
+            throws IOException {
+            this.original = original;
             name = request.name;
             world = request.world;
             staged = Files.createTempFile(directory, ".capture-", ".tmp");
@@ -102,7 +110,9 @@ public final class BlueprintLibrary {
             synchronized (index) {
                 if (!active.getAsBoolean()) return null;
                 BlueprintIndex.Entry entry = index.find(identity.id);
-                if (entry != null) {
+                if (original != null) {
+                    index.revise(original, staged, identity, name, world, active);
+                } else if (entry != null) {
                     if (!identity.equals(entry.identity)) throw new IOException("同 UUID 不同本体，拒绝覆盖");
                     try (PngCardReader existing = PngCardReader.openStreaming(entry.file, active)) {
                         if (!existing.identity().equals(identity)) throw new IOException("蓝图身份已变化，请刷新列表");

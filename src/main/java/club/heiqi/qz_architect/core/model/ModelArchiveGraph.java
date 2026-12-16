@@ -22,6 +22,7 @@ final class ModelArchiveGraph {
 
     // 依赖目录按节点先序首次出现的身份排列，同一内容只附带一次。
     final Map<BlueprintIdentity, ModelCard> cards = new LinkedHashMap<>();
+    private long materialBytes;
     private int remaining = ModelGraph.MAX_NODES;
     private int remainingPorts = MAX_PORTS * 4;
 
@@ -89,6 +90,13 @@ final class ModelArchiveGraph {
             }
             if (node.op == ModelOp.BLUEPRINT) {
                 writeCard(out, node.card);
+            } else if (node.op == ModelOp.MATERIAL_PARAMETER) {
+                out.writeBoolean(node.parameter != null);
+                if (node.parameter != null) {
+                    accountMaterial(node.parameter.state.memoryBytes());
+                    text(out, node.parameter.identity);
+                    ValueCodec.write(out, node.parameter.state);
+                }
             } else if (node.group != null) {
                 write(out, node.group);
             }
@@ -157,7 +165,20 @@ final class ModelArchiveGraph {
         }
         ModelCard card = op == ModelOp.BLUEPRINT ? readCard(in) : null;
         ModelGraph group = op == ModelOp.GROUP ? read(in, depth + 1) : null;
-        return new Node(id, op, x, y, values, inputs, card, group, name);
+        ModelRecipe.Material parameter = null;
+        if (op == ModelOp.MATERIAL_PARAMETER && in.readBoolean()) {
+            String identity = text(in);
+            in.mark(in.available());
+            accountMaterial(ValueCodec.scanMemory(in).retainedBytes);
+            in.reset();
+            parameter = new ModelRecipe.Material(identity, ValueCodec.read(in));
+        }
+        return new Node(id, op, x, y, values, inputs, card, group, name, parameter);
+    }
+
+    private void accountMaterial(long bytes) throws IOException {
+        materialBytes = Math.addExact(materialBytes, bytes);
+        if (materialBytes > ModelRecipe.MAX_MATERIAL_BYTES) throw new IOException("节点建材参数过大");
     }
 
     private ModelCard readCard(DataInputStream in) throws IOException {

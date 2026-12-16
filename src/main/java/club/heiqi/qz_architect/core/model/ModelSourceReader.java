@@ -56,6 +56,10 @@ final class ModelSourceReader implements Closeable {
         }
     }
 
+    void cells(ContentReader.CellConsumer receiver) throws IOException {
+        body.readCells(0, 0, 0, bounds.maxX, bounds.maxY, bounds.maxZ, receiver);
+    }
+
     ContentRecord cell(int x, int y, int z) throws IOException {
         if (!bounds.contains(x, y, z)) {
             throw new IOException("蓝图实例源格位越界");

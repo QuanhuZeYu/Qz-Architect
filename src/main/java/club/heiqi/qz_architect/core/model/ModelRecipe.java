@@ -7,8 +7,11 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
 
@@ -25,16 +28,19 @@ public final class ModelRecipe {
     private static final int MAGIC = 0x515a4701;
     private static final int FIXED_PATH_MAGIC = 0x515a4702;
     private static final int DYNAMIC_MAGIC = 0x515a4703;
-    private static final int MAX_SLOTS = 256;
-    private static final int MAX_MATERIAL_BYTES = 1024 * 1024;
+    public static final int MAX_SLOTS = 256;
+    static final int MAX_MATERIAL_BYTES = 1024 * 1024;
 
     public static final class Material {
         public final String identity;
         public final SemanticValue state;
 
-        private Material(String identity, SemanticValue state) {
-            this.identity = identity;
-            this.state = state;
+        public Material(String identity, SemanticValue state) {
+            this.identity = Objects.requireNonNull(identity);
+            this.state = Objects.requireNonNull(state);
+            if (identity.isEmpty() || state.memoryBytes() > MAX_MATERIAL_BYTES) {
+                throw new IllegalArgumentException("建材参数内容无效或过大");
+            }
         }
     }
 
@@ -108,6 +114,107 @@ public final class ModelRecipe {
             if (bytes == null) throw new IOException("几何节点蓝图缺少源图");
             return decode(bytes);
         }
+    }
+
+    /** 纯几何模型直接改默认值，使用者换过的部位在参数页仍可各自改回原材。 */
+    private ModelRecipe replaceDefaults(List<MaterialEdit.Change> changes) {
+        List<Material> next = new ArrayList<>(materials);
+        ModelGraph edited = graph;
+        BitSet used = new BitSet(MAX_SLOTS);
+        graph.reserveSlots(used);
+        graph.materialParameters.values().forEach(used::set);
+        BitSet found = new BitSet(changes.size());
+        for (int i = used.nextSetBit(0); i >= 0 && i < materials.size(); i = used.nextSetBit(i + 1)) {
+            Material original = materials.get(i);
+            if (original == null) continue;
+            for (int rule = 0; rule < changes.size(); rule++) {
+                MaterialEdit.Change change = changes.get(rule);
+                if (!change.matches(original)) continue;
+                next.set(i, change.to);
+                found.set(rule);
+                break;
+            }
+        }
+        // 由动态槽或姿态变换才产生的建材不能靠改默认值完整表达。
+        if (found.cardinality() != changes.size()) return null;
+        for (Map.Entry<ModelGraph.Node, Integer> entry : graph.materialParameters.entrySet()) {
+            int slot = entry.getValue();
+            if (slot < next.size() && next.get(slot) != materials.get(slot)) {
+                edited = edited.parameter(entry.getKey(), next.get(slot));
+            }
+        }
+        return new ModelRecipe(edited, path, cornerX, cornerZ, surface, next, dynamic);
+    }
+
+    private static boolean usesMaterialValues(ModelGraph graph) {
+        for (ModelGraph.Node node : graph.nodes) {
+            if (node.op == ModelOp.BLUEPRINT || node.op == ModelOp.MATCH || node.op == ModelOp.REPLACE) return true;
+            if (node.op == ModelOp.MATERIAL && node.inputs.containsKey("slot")) return true;
+            if (node.group != null && usesMaterialValues(node.group)) return true;
+        }
+        return false;
+    }
+
+    /** 含蓝图输入或材质判断的模型保留作者选择逻辑，规则只匹配最终输出。 */
+    ModelRecipe replaced(ModelCard source, List<MaterialEdit.Change> changes) throws IOException {
+        if (!usesMaterialValues(graph)) {
+            ModelRecipe changed = replaceDefaults(changes);
+            if (changed != null) return changed;
+        }
+        List<ModelGraph.Node> nodes = new ArrayList<>(graph.nodes);
+        ModelGraph.Node output = graph.node(graph.output);
+        int input = output.id;
+        boolean terminal = output.op == ModelOp.OUTPUT && output.inputs.containsKey("geometry");
+        if (terminal) input = output.inputs.get("geometry");
+        ModelGraph.Node last = graph.node(input);
+        // 仅封装单张外部蓝图的空壳模型，用本次确实可读的成品作为依赖，避免把失效的旧目录传给使用者。
+        if (last.op == ModelOp.BLUEPRINT && graph.nodes.size() == (terminal ? 2 : 1)
+            && graph.exposed.isEmpty()) {
+            nodes.set(nodes.indexOf(last), last.card(source));
+        }
+        BitSet reserved = new BitSet(MAX_SLOTS);
+        graph.reserveSlots(reserved);
+        // 主辅材即使尚未指定也可随时更改，图库规则必须始终指向已选的实际建材。
+        BitSet variable = new BitSet(MAX_SLOTS);
+        variable.set(0, 2);
+        graph.materialParameters.values().forEach(variable::set);
+        reserved.or(variable);
+        List<Material> bindings = new ArrayList<>(materials);
+        for (int i = 0; i < bindings.size(); i++) {
+            if (bindings.get(i) != null) reserved.set(i);
+        }
+        Map<String, String> rules = new LinkedHashMap<>();
+        for (int i = 0; i < changes.size(); i++) {
+            MaterialEdit.Change change = changes.get(i);
+            rules.put(ModelReplacements.from(i), Integer.toString(bind(reserved, bindings, variable, change.from)));
+            rules.put(ModelReplacements.to(i), Integer.toString(bind(reserved, bindings, variable, change.to)));
+        }
+        int id = graph.nextId();
+        int x = Math.min(1000000, last.x + 320);
+        ModelGraph.Node swap = new ModelGraph.Node(id, ModelOp.REPLACE, x, last.y, rules,
+            Collections.singletonMap("geometry", input), null, null, "");
+        if (terminal) {
+            nodes.set(nodes.indexOf(output), output.link("geometry", id).at(Math.min(1000000, x + 320), output.y));
+        }
+        nodes.add(swap);
+        ModelGraph result = new ModelGraph(nodes, terminal ? output.id : id, graph.exposed);
+        return new ModelRecipe(result, path, cornerX, cornerZ, surface, bindings, dynamic);
+    }
+
+    private static int bind(BitSet reserved, List<Material> palette, BitSet variable, Material material)
+        throws IOException {
+        for (int i = 0; i < palette.size(); i++) {
+            if (variable.get(i)) continue;
+            Material known = palette.get(i);
+            if (known != null && known.identity.equals(material.identity)
+                && ModelSources.sameMaterialState(known.state, material.state)) return i;
+        }
+        int slot = reserved.nextClearBit(0);
+        if (slot >= MAX_SLOTS) throw new IOException("模型的材料表已满");
+        reserved.set(slot);
+        while (palette.size() <= slot) palette.add(null);
+        palette.set(slot, material);
+        return slot;
     }
 
     byte[] encode() throws IOException {

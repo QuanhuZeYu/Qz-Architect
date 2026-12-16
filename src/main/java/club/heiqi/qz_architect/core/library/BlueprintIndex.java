@@ -193,6 +193,64 @@ public final class BlueprintIndex {
             throw new IOException("蓝图身份或文件位置已变化，请刷新列表");
     }
 
+    /** 修订固定源卡和文件版本，后台转写期间旧的卡片仍能按原身份读取。 */
+    public static final class Revision {
+        private final Entry original;
+        private final BasicFileAttributes stamp;
+
+        private Revision(Entry original, BasicFileAttributes stamp) {
+            this.original = original;
+            this.stamp = stamp;
+        }
+
+        public Path file() {
+            return original.file;
+        }
+    }
+
+    public synchronized Revision revision(BlueprintIdentity expected) throws IOException {
+        Path file = file(expected.id);
+        requireCurrent(expected, file);
+        Entry entry = entries.get(expected.id);
+        BasicFileAttributes stamp = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        if (!stamp.isRegularFile()) throw new IOException("不是普通卡片文件");
+        return new Revision(entry, stamp);
+    }
+
+    synchronized void revise(Revision version, Path staged, BlueprintIdentity identity, String name, String world,
+        BooleanSupplier active) throws IOException {
+        Entry old = version.original;
+        requireCurrent(old.identity, old.file);
+        if (entries.get(identity.id) != null) throw new IOException("新版本身份已被占用");
+        if (duplicates.contains(old.id)) throw new IOException("图库有同一蓝图的多个文件，请先整理或另存副本");
+        if (!old.name.equals(name) || old.kind != BlueprintKind.fromWorld(world)) {
+            throw new IOException("换材不能改变原图名称和分类");
+        }
+        if (!old.marks.problem.isEmpty() || !old.marks.equals(entries.get(old.id).marks)
+            || !old.marks.equals(marks.load(old.identity, null).marks)) {
+            throw new IOException("蓝图标记已变化，请刷新后重试");
+        }
+        checkCapacity(Files.size(staged), active);
+        Files.createDirectories(archive);
+        if (!Files.isDirectory(archive, LinkOption.NOFOLLOW_LINKS)) throw new IOException("无效的蓝图归档目录");
+        Path prior = archive.resolve(old.id + ".png");
+        // 已放实例和其他模型锁定旧身份。先留住旧文件，再以一次原子替换发布新正文。
+        try (BlueprintMarkStore.Update update = marks.new Update(identity, BlueprintMarkStore.Record.EMPTY, old.marks)) {
+            update.stage();
+            if (!sameVersion(version.stamp, Files.readAttributes(old.file, BasicFileAttributes.class,
+                LinkOption.NOFOLLOW_LINKS))) throw new IOException("原蓝图已变化，请刷新列表");
+            if (!active.getAsBoolean()) throw new java.io.InterruptedIOException("蓝图修订已停止");
+            PngCardRewriter.revise(staged, old.file, prior, update::publish, active);
+        } catch (PngCardRewriter.PublicationUnknown unknown) {
+            throw unknown;
+        } catch (IOException | RuntimeException error) {
+            marks.remove(identity);
+            throw error;
+        }
+        published(old.identity, prior, old.name, old.kind);
+        published(identity, old.file, name, old.kind);
+    }
+
     /** 仅在所属会话确认仍有发布权、重写器验证原文件版本之后调用。封面写回不改变路径。 */
     public synchronized void replace(Path staged, Path source, BlueprintIdentity identity, String name)
         throws IOException {

@@ -56,6 +56,41 @@ public final class PngCardRewriter {
         });
     }
 
+    @FunctionalInterface
+    public interface RevisionMarks {
+        void publish() throws IOException;
+    }
+
+    /** 旧版仍有固定身份的引用。只有原址发布结果确定为失败时，才清理由本次创建的归档。 */
+    public static void revise(Path staged, Path source, Path archived, RevisionMarks marks, BooleanSupplier active)
+        throws IOException {
+        CardFileAccess.publish(source, () -> {
+            try {
+                Files.createLink(archived, source);
+            } catch (UnsupportedOperationException | java.nio.file.FileSystemException unsupported) {
+                if (Files.exists(archived, java.nio.file.LinkOption.NOFOLLOW_LINKS)) throw new IOException("原图归档已存在");
+                // 不支持硬链接的文件系统仍须先保存旧版本，目标从不覆盖。
+                Files.copy(source, archived);
+            }
+            try {
+                if (!active.getAsBoolean()) throw new java.io.InterruptedIOException("蓝图修订已停止");
+                marks.publish();
+            } catch (IOException | RuntimeException error) {
+                try {
+                    Files.delete(archived);
+                } catch (IOException cleanup) {
+                    error.addSuppressed(cleanup);
+                }
+                throw error;
+            }
+            try {
+                Files.move(staged, source, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException | RuntimeException error) {
+                throw new PublicationUnknown("蓝图更新结果未知，原版保存在 " + archived, error);
+            }
+        });
+    }
+
     /** 先取得旧文件的发布权，再公开新名称；旧读者忙时还没有产生第二份正式卡。 */
     public static void publishRename(Path staged, Path source, Path target) throws IOException {
         if (source.equals(target)) {
@@ -104,8 +139,13 @@ public final class PngCardRewriter {
     }
 
     /** 沿重写的完整块校验路径只读核对来源，既不生成副本也不取得发布权。 */
+    public static RewriteSession beginVerify(Path card, BlueprintIdentity expected, BooleanSupplier active)
+        throws IOException {
+        return new RewriteSession(card, expected, null, null, null, active);
+    }
+
     public static void verify(Path card, BlueprintIdentity expected, BooleanSupplier active) throws IOException {
-        try (RewriteSession check = new RewriteSession(card, expected, null, null, null, active)) {
+        try (RewriteSession check = beginVerify(card, expected, active)) {
             while (!check.advance(Long.MAX_VALUE)) {}
         }
     }

@@ -111,6 +111,32 @@ public final class ModelSources implements Closeable, Voxel.Lookup {
         return variants[pose];
     }
 
+    @FunctionalInterface
+    public interface MaterialVisitor {
+        void accept(Appearance material, boolean independent) throws IOException;
+    }
+
+    /**
+     * 按源卡空间页枚举替换节点实际匹配的身份和局部状态。组成成员与独立方块可能同名同态，
+     * 调用者须能识别会拆散组成的替换。与外观预览不同，这里不旋转状态、不抽样。
+     */
+    public void visitMaterials(ModelCard card, MaterialVisitor visitor) throws IOException {
+        ModelSourceReader input = reader(card);
+        input.cells((x, y, z, root) -> {
+            check();
+            ContentRecord entry = leaf(input, root, Math.toIntExact(x), Math.toIntExact(y), Math.toIntExact(z));
+            if (!transparent.test(entry.contract)) {
+                visitor.accept(new Appearance(entry.contract, entry.value), entry == root);
+            }
+        });
+    }
+
+    /** 直接查询换材的原始局部状态，不解析实际施工才需要的附件和空间关系。 */
+    public Appearance sourceMaterial(Voxel voxel) throws IOException {
+        ContentRecord source = entry(voxel);
+        return new Appearance(source.contract, source.value);
+    }
+
     /** 预览可按真实内容身份分色，材料槽未绑定时与正式发布一样报告错误。 */
     public String identity(Voxel voxel) throws IOException {
         return voxel.card == null ? material(voxel.material).identity : entry(voxel).contract;
@@ -121,7 +147,37 @@ public final class ModelSources implements Closeable, Voxel.Lookup {
         Interpretation material = material(slot);
         if (voxel.card == null) return voxel.material == slot;
         ContentRecord entry = entry(voxel);
-        return entry.contract.equals(material.identity) && entry.value.equals(material.localState);
+        return entry.contract.equals(material.identity) && sameMaterialState(entry.value, material.localState);
+    }
+
+    @Override
+    public int replacement(Voxel voxel, ModelField[] from, int x, int y, int z, long index) throws IOException {
+        // 每格只读一次源状态；动态端口仍在该格求值。按实际建材匹配，作者可把不同槽绑定成同一种方块。
+        ContentRecord record = voxel.card == null ? null : entry(voxel);
+        Interpretation generated = record == null ? material(voxel.material) : null;
+        String identity = record == null ? generated.identity : record.contract;
+        SemanticValue state = record == null ? generated.localState : record.value;
+        for (int i = 0; i < from.length; i++) {
+            Interpretation candidate = material(Geometry.integer(from[i].value(x, y, z, index)));
+            if (identity.equals(candidate.identity) && sameMaterialState(state, candidate.localState)) return i;
+        }
+        return -1;
+    }
+
+    /** 早期源卡省略默认的完整标记。只容许显式 true 与缺省互认，缺口、方向和变体仍逐项匹配。 */
+    public static boolean sameMaterialState(SemanticValue a, SemanticValue b) {
+        if (Objects.equals(a, b)) return true;
+        if (a == null || b == null) return false;
+        if (a.type != SemanticValue.Type.PROPERTIES || b.type != SemanticValue.Type.PROPERTIES) return false;
+        boolean marked = SemanticFields.flag(a, "semantic_complete");
+        if (marked == SemanticFields.flag(b, "semantic_complete")) return false;
+        Map<String, SemanticValue> full = (marked ? a : b).propertyValues();
+        Map<String, SemanticValue> legacy = (marked ? b : a).propertyValues();
+        if (full.size() != legacy.size() + 1 || legacy.containsKey("semantic_complete")) return false;
+        for (Map.Entry<String, SemanticValue> field : legacy.entrySet()) {
+            if (!field.getValue().equals(full.get(field.getKey()))) return false;
+        }
+        return true;
     }
 
     private void check() throws IOException {
