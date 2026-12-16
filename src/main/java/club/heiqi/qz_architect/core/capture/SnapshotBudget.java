@@ -6,12 +6,13 @@ import java.util.Map;
 import club.heiqi.qz_architect.core.job.JobScheduler;
 
 /**
- * 全部捕获共享快照字节额度，读取世界前预留，覆盖采集、排队和处理阶段。
+ * 捕获和施工共享快照字节额度，读取前预留，覆盖采集、排队和处理阶段。
  * 字节数采用平台声明的保守占用估算；后台页引用和编码工作区分别受固定或片段上限约束。
  */
 public final class SnapshotBudget {
 
     private final JobScheduler scheduler;
+    private final long prefetchBytes;
     private final Map<JobScheduler.Job, Long> waiters = new LinkedHashMap<>();
     private static final int SESSION_LIMIT = 4;
     private final java.util.Set<JobScheduler.Job> sessions = new java.util.HashSet<>();
@@ -19,7 +20,14 @@ public final class SnapshotBudget {
     private long limit, used, peak;
 
     public SnapshotBudget(JobScheduler scheduler, long limit) {
+        this(scheduler, limit, Long.MAX_VALUE);
+    }
+
+    /** 单次按最低需求准入，额外预读单独限量。共享上限只约束同时在途的资料，不预分配内存。 */
+    public SnapshotBudget(JobScheduler scheduler, long limit, long prefetchBytes) {
+        if (prefetchBytes < 0) throw new IllegalArgumentException("预读额度不能为负");
         this.scheduler = scheduler;
+        this.prefetchBytes = prefetchBytes;
         setLimit(limit);
     }
 
@@ -37,7 +45,9 @@ public final class SnapshotBudget {
     /** 按批次上限预留，执行中与待准备的资料共同占用共享额度。 */
     public synchronized long acquire(JobScheduler.Job job, long minimum, long maximum) {
         if (minimum <= 0 || maximum < minimum) throw new IllegalArgumentException("快照预留范围非法");
-        long available = Math.min(maximum, Math.max(0, limit - used));
+        // 只限制可选的预读量。单格需要较大工作区时仍可等待其他批次归还后一次取得。
+        long target = minimum + Math.min(prefetchBytes, maximum - minimum);
+        long available = Math.min(target, Math.max(0, limit - used));
         if (available < minimum) {
             waiters.put(job, minimum);
             return 0;

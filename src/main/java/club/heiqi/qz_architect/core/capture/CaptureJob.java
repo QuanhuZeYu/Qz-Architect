@@ -486,17 +486,12 @@ public final class CaptureJob implements JobScheduler.Job {
                 batch = collect(deadline, reserved);
             } catch (SnapshotSpaceException e) {
                 releaseSnapshot(reserved);
-                if (reserved >= budget.limit()) throw e;
-                // 单格快照需要更大额度时释放本次预留，登记等待完整额度后重读。
-                minimumBytes = budget.limit();
+                long ceiling = budget.limit();
+                if (reserved >= ceiling) throw e;
+                // 捕获端只能报告这一格放不下。逐步扩大重读窗口，下一轮照常准入或登记等待。
+                minimumBytes = reserved + Math.min(reserved, ceiling - reserved);
                 waiting = Waiting.CELL_SNAPSHOT;
-                long retry = budget.acquire(this, minimumBytes);
-                if (retry != 0) {
-                    reserveSnapshot(retry);
-                    releaseSnapshot(retry);
-                    return JobStep.CONTINUE;
-                }
-                return JobStep.WAIT;
+                return JobStep.CONTINUE;
             } catch (IOException | RuntimeException e) {
                 releaseSnapshot(reserved);
                 throw e;

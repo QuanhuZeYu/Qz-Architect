@@ -531,10 +531,14 @@ public final class BuildJob implements JobScheduler.Job {
             observeMaterialUsageYield("hard-fit");
             executor.materialUsage.yieldBudget();
         }
-        if (preparing.minimum > budget.limit()) throw new IOException("单项生存建造资料超过当前快照额度");
+        long limit = budget.limit();
+        if (preparing.minimum > limit) {
+            throw new IOException("单个施工目标需要的内存过多，建造已停止",
+                new IOException("建造工作区不足，需要 " + preparing.minimum + " 字节，上限 " + limit + " 字节"));
+        }
         // 上一目标的下界只作温启动申请提示，真实硬门槛仍由当前目标声明。
         long maximum = Math.max(preparing.minimum,
-            Math.max(budget.limit() / 2, Math.min(readHint, budget.limit())));
+            Math.max(limit / 2, Math.min(readHint, limit)));
         if (preparing.held < preparing.minimum) {
             long added = budget.acquire(
                 this,
