@@ -7,6 +7,7 @@ import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -61,8 +62,11 @@ public final class ModelGraph {
 
         Node(int id, ModelOp op, int x, int y, Map<String, String> values, Map<String, Integer> inputs,
             ModelCard card, ModelGraph group, String name, ModelRecipe.Material parameter) {
-            if (parameter != null && op != ModelOp.MATERIAL_PARAMETER) {
-                throw new IllegalArgumentException("该节点不承载建材参数");
+            if (parameter != null && !op.storesBlock()) {
+                throw new IllegalArgumentException("该节点不承载方块值");
+            }
+            if ((op.variable() || op == ModelOp.BLOCK_VALUE) && !inputs.isEmpty()) {
+                throw new IllegalArgumentException("变量定义和方块常量不能接入连线");
             }
             if ((op == ModelOp.GROUP) != (group != null) || card != null && op != ModelOp.BLUEPRINT) {
                 throw new IllegalArgumentException("节点内容类型不匹配");
@@ -159,6 +163,10 @@ public final class ModelGraph {
     }
 
     public final List<Node> nodes;
+    /** 定义与引用共享本图的标识空间，连线按标识解析，重命名不会影响读取位置。 */
+    public final List<Node> variables;
+    public final List<Node> operations;
+    public final Set<Node> activeVariables;
     public final int output;
     public final List<Pin> exposed;
     public final Kind kind;
@@ -170,11 +178,26 @@ public final class ModelGraph {
 
     public ModelGraph(List<Node> nodes, int output, List<Pin> exposed) {
         if (nodes.isEmpty() || nodes.size() > MAX_NODES) throw new IllegalArgumentException("节点数量越界");
-        this.nodes = Collections.unmodifiableList(new ArrayList<>(nodes));
+        List<Node> kept = new ArrayList<>();
+        List<Node> definitions = new ArrayList<>();
+        List<Node> operations = new ArrayList<>();
+        Set<Integer> referenced = new HashSet<>();
+        referenced.add(output);
+        for (Node node : nodes) referenced.addAll(node.inputs.values());
+        for (Node node : nodes) {
+            // 方块常量与输入同寿命，断开或删去该输入不会留下无主的常量。变量则始终保留。
+            if (node.op == ModelOp.BLOCK_VALUE && !referenced.contains(node.id)) continue;
+            kept.add(node);
+            if (node.op.variable()) definitions.add(node);
+            if (node.id == output || !node.op.variable() && node.op != ModelOp.BLOCK_VALUE) operations.add(node);
+        }
+        this.nodes = Collections.unmodifiableList(kept);
+        this.variables = Collections.unmodifiableList(definitions);
+        this.operations = Collections.unmodifiableList(operations);
         this.output = output;
         this.exposed = Collections.unmodifiableList(new ArrayList<>(exposed));
-        int size = nodes.size();
-        for (Node node : nodes) {
+        int size = kept.size();
+        for (Node node : kept) {
             if (index.put(node.id, node) != null) throw new IllegalArgumentException("重复节点：" + node.id);
             if (node.group != null) size += node.group.total;
         }
@@ -183,36 +206,38 @@ public final class ModelGraph {
         kind = node(output).kind();
         Map<Integer, Integer> visited = new HashMap<>();
         int longest = 0;
-        for (Node node : nodes) longest = Math.max(longest, visit(node, visited, 1));
+        for (Node node : kept) longest = Math.max(longest, visit(node, visited, 1));
         depth = longest;
         List<Socket> sockets = new ArrayList<>();
         Set<String> unique = new HashSet<>();
         for (Pin pin : exposed) {
             if (!unique.add(pin.key())) throw new IllegalArgumentException("重复公开端口");
             Node target = node(pin.node);
+            if (target.op.variable()) throw new IllegalArgumentException("变量自身已经提供输入值");
             Kind type = target.socket(pin.port).kind;
             String initial = target.inputs.containsKey(pin.port) ? null : target.value(pin.port);
             sockets.add(new Socket(pin.key(), type, initial));
         }
         ports = Collections.unmodifiableList(sockets);
         EnumMap<ModelSite.Input, Node> inputs = new EnumMap<>(ModelSite.Input.class);
-        Set<Node> used = new HashSet<>();
+        Set<Node> used = new LinkedHashSet<>();
         collect(output, new HashSet<>(), Collections.emptyMap(), inputs, used);
         site = new ModelSite(inputs);
         materialParameters = bindMaterials(used);
+        used.removeIf(node -> !node.op.variable());
+        activeVariables = Collections.unmodifiableSet(used);
     }
 
-    // 编号端口沿用原意。命名参数使用未占用的高位槽，插入组、改线和撤销时按当前整图重新分配。
+    // 材料表只服务于这次编译。按依赖选取变量或常量，避开已有模型中仍在使用的编号。
     private Map<Node, Integer> bindMaterials(Set<Node> usedParameters) {
         Map<Node, Integer> bindings = new LinkedHashMap<>();
         for (Node node : nodes) {
-            if (node.op == ModelOp.MATERIAL_PARAMETER) bindings.put(node, -1);
+            if (node.op.storesBlock()) bindings.put(node, -1);
             if (node.group != null) bindings.putAll(node.group.materialParameters);
         }
         bindings.keySet().retainAll(usedParameters);
         if (bindings.isEmpty()) return Collections.emptyMap();
         BitSet used = new BitSet(ModelRecipe.MAX_SLOTS);
-        used.set(0, 2);
         reserveSlots(used);
         int next = ModelRecipe.MAX_SLOTS;
         for (Map.Entry<Node, Integer> item : bindings.entrySet()) {
@@ -279,7 +304,7 @@ public final class ModelGraph {
         if (!visited.add(id)) return null;
         Node node = node(id);
         if (node.op.site != null) inputs.putIfAbsent(node.op.site, node);
-        if (node.op == ModelOp.MATERIAL_PARAMETER) parameters.add(node);
+        if (node.op.variable() || node.op == ModelOp.BLOCK_VALUE) parameters.add(node);
         if (node.group != null) {
             Map<String, Supplier<Void>> links = node.groupInputs(overrides,
                 source -> collect(source, visited, overrides, inputs, parameters), socket -> null);
@@ -300,17 +325,49 @@ public final class ModelGraph {
         return next;
     }
 
-    /** 按节点引用更新同一参数。组实例可以独立改默认材料，其他节点保持原引用。 */
+    /** 更换一个端口的具体方块，其他输入即使原来取了同一个值也保持原状。 */
+    public ModelGraph block(int id, String port, ModelRecipe.Material material) {
+        Node owner = node(id);
+        if (owner.socket(port).kind != Kind.MATERIAL) throw new IllegalArgumentException("此处需要建材输入");
+        Objects.requireNonNull(material);
+        Integer previous = owner.inputs.get(port);
+        int uses = 0;
+        for (Node node : nodes) {
+            if (node.op == ModelOp.BLOCK_VALUE && node.parameter != null
+                && node.parameter.identity.equals(material.identity) && node.parameter.state.equals(material.state)) {
+                return Objects.equals(previous, node.id) ? this : with(owner.link(port, node.id));
+            }
+            if (previous != null) uses += Collections.frequency(node.inputs.values(), previous);
+        }
+        // 只有最后一个引用可原位更新。其他输入仍指向旧值，变量定义也不受影响。
+        if (uses == 1 && previous != output && node(previous).op == ModelOp.BLOCK_VALUE) {
+            return with(node(previous).parameter(material));
+        }
+        int constant = nextId();
+        List<Node> changed = new ArrayList<>(nodes);
+        changed.set(nodes.indexOf(owner), owner.link(port, constant));
+        changed.add(Node.create(constant, ModelOp.BLOCK_VALUE, 0, 0).parameter(material));
+        return new ModelGraph(changed, output, exposed);
+    }
+
+    /** 按定义的实际归属更新。嵌套组可有同名、同编号的局部变量。 */
     public ModelGraph parameter(Node target, ModelRecipe.Material material) {
-        if (!materialParameters.containsKey(target)) throw new IllegalArgumentException("未找到建材参数");
-        if (index.get(target.id) == target) return with(target.parameter(material));
+        return definition(target, target.parameter(material));
+    }
+
+    public ModelGraph definition(Node target, Node value) {
+        if (target.id != value.id || target.op != value.op || !target.op.variable() && !target.op.storesBlock()) {
+            throw new IllegalArgumentException("变量标识和类型必须保持不变");
+        }
+        if (index.get(target.id) == target) return with(value);
         for (Node group : nodes) {
-            if (group.group == null || !group.group.materialParameters.containsKey(target)) continue;
-            ModelGraph changed = group.group.parameter(target, material);
+            if (group.group == null || !group.group.materialParameters.containsKey(target)
+                && !group.group.activeVariables.contains(target)) continue;
+            ModelGraph changed = group.group.definition(target, value);
             return with(new Node(group.id, group.op, group.x, group.y, group.values, group.inputs,
                 group.card, changed, group.name));
         }
-        throw new IllegalArgumentException("未找到建材参数所在组");
+        throw new IllegalArgumentException("未找到变量所在的节点组");
     }
 
     public ModelGraph with(Node node) {

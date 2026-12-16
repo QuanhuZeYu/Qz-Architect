@@ -90,7 +90,7 @@ final class ModelArchiveGraph {
             }
             if (node.op == ModelOp.BLUEPRINT) {
                 writeCard(out, node.card);
-            } else if (node.op == ModelOp.MATERIAL_PARAMETER) {
+            } else if (node.op.storesBlock()) {
                 out.writeBoolean(node.parameter != null);
                 if (node.parameter != null) {
                     accountMaterial(node.parameter.state.memoryBytes());
@@ -166,7 +166,7 @@ final class ModelArchiveGraph {
         ModelCard card = op == ModelOp.BLUEPRINT ? readCard(in) : null;
         ModelGraph group = op == ModelOp.GROUP ? read(in, depth + 1) : null;
         ModelRecipe.Material parameter = null;
-        if (op == ModelOp.MATERIAL_PARAMETER && in.readBoolean()) {
+        if (op.storesBlock() && in.readBoolean()) {
             String identity = text(in);
             in.mark(in.available());
             accountMaterial(ValueCodec.scanMemory(in).retainedBytes);

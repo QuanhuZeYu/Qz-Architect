@@ -168,8 +168,8 @@ public final class ModelCompiler {
         private Result evaluate(String key, Node node, Map<String, Result> links) {
             Result old = previous.get(key);
             boolean reuse = old != null && old.reusable(node, links) && !changed(node.op.site);
-            if (node.op == ModelOp.MATERIAL_PARAMETER) {
-                if (node.parameter == null) throw new IllegalArgumentException("请选择建材参数：" + node.name);
+            if (node.op.storesBlock()) {
+                if (node.parameter == null) throw new IllegalArgumentException("请选择方块 " + node.name);
                 int slot = parameters.get(node);
                 if (reuse && ((ModelFields.Constant) old.value).number == slot) return old;
                 return new Result(node, links, new ModelFields.Constant(slot), 1);
@@ -251,6 +251,9 @@ public final class ModelCompiler {
 
         Object execute(Run run) {
             if (node.op == ModelOp.SURFACE) return run.requireSurface();
+            if (node.op == ModelOp.INTEGER_PARAMETER) return new ModelFields.Constant(integer("value"));
+            if (node.op == ModelOp.BOOLEAN_PARAMETER) return field("value");
+            if (node.op.readsVariable()) return field("variable");
             if (node.kind().scalar()) {
                 ModelField[] args = new ModelField[node.sockets().size()];
                 int i = 0;

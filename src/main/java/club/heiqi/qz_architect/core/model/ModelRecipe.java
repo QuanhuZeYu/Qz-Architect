@@ -174,9 +174,8 @@ public final class ModelRecipe {
         }
         BitSet reserved = new BitSet(MAX_SLOTS);
         graph.reserveSlots(reserved);
-        // 主辅材即使尚未指定也可随时更改，图库规则必须始终指向已选的实际建材。
+        // 图库规则只复用稳定的常量，不能引用下一次编译会重新分配的变量。
         BitSet variable = new BitSet(MAX_SLOTS);
-        variable.set(0, 2);
         graph.materialParameters.values().forEach(variable::set);
         reserved.or(variable);
         List<Material> bindings = new ArrayList<>(materials);

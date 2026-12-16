@@ -42,6 +42,12 @@ public enum ModelOp {
     SCALE(GEOMETRY, geometry(), number("x", 2), number("y", 2), number("z", 2)),
     MATERIAL(Kind.MATERIAL, number("slot", 0)),
     MATERIAL_PARAMETER(Kind.MATERIAL),
+    INTEGER_PARAMETER(NUMBER, number("value", 1)),
+    BOOLEAN_PARAMETER(BOOLEAN, bool("value", true)),
+    BLOCK_VALUE(Kind.MATERIAL),
+    MATERIAL_READ(Kind.MATERIAL, input("variable", Kind.MATERIAL)),
+    INTEGER_READ(NUMBER, input("variable", NUMBER)),
+    BOOLEAN_READ(BOOLEAN, input("variable", BOOLEAN)),
     SWITCH_MATERIAL(Kind.MATERIAL, bool("selection", true), material("yes", 1), material("no", 0)),
     VALUE(NUMBER, number("value", 1)),
     X(NUMBER),
@@ -113,6 +119,31 @@ public enum ModelOp {
         this.site = site;
         this.kind = kind;
         this.sockets = Collections.unmodifiableList(Arrays.asList(sockets));
+    }
+
+    public boolean variable() {
+        return this == MATERIAL_PARAMETER || this == INTEGER_PARAMETER || this == BOOLEAN_PARAMETER;
+    }
+
+    public boolean storesBlock() {
+        return this == MATERIAL_PARAMETER || this == BLOCK_VALUE;
+    }
+
+    public boolean readsVariable() {
+        return this == MATERIAL_READ || this == INTEGER_READ || this == BOOLEAN_READ;
+    }
+
+    public ModelOp reader() {
+        switch (this) {
+            case MATERIAL_PARAMETER:
+                return MATERIAL_READ;
+            case INTEGER_PARAMETER:
+                return INTEGER_READ;
+            case BOOLEAN_PARAMETER:
+                return BOOLEAN_READ;
+            default:
+                throw new IllegalArgumentException("该节点不是变量");
+        }
     }
 
     private static Socket input(String key, Kind kind) {
