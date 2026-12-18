@@ -43,4 +43,4 @@ dependencies {
 
 这样，即使本机没有安装原模组，独立程序也能解释蓝图里的内容。实际捕获、安装和外观仍需要相应的宿主扩展。
 
-[0.1.0-beta1 更新说明](.changelogs/0.1.0-beta1.md) · [构建选项](build.gradle.kts) · [维护索引](Agent.Readme.md) · [MIT](LICENSE)
+[0.1.0-beta2 更新说明](.changelogs/0.1.0-beta2.md) · [构建选项](build.gradle.kts) · [维护索引](Agent.Readme.md) · [MIT](LICENSE)
