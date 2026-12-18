@@ -11,6 +11,7 @@
 | 从 PNG 卡片读取蓝图或写入带预览图的成品 | [PngCardReader](src/main/java/club/heiqi/qz_architect/storage/png/PngCardReader.java) · [PngCardWriter](src/main/java/club/heiqi/qz_architect/storage/png/PngCardWriter.java) |
 | 处理旋转、镜像和材料需求 | [SpatialTransform](src/main/java/club/heiqi/qz_architect/core/space/SpatialTransform.java) · [MaterialDemandResolver](src/main/java/club/heiqi/qz_architect/core/material/MaterialDemandResolver.java) |
 | 用节点图生成蓝图 | [ModelGraph](src/main/java/club/heiqi/qz_architect/core/model/ModelGraph.java) → [ModelCompiler](src/main/java/club/heiqi/qz_architect/core/model/ModelCompiler.java) → [ModelBlueprint](src/main/java/club/heiqi/qz_architect/core/model/ModelBlueprint.java) |
+| 批量替换成品中的独立建材 | [MaterialEdit](src/main/java/club/heiqi/qz_architect/core/model/MaterialEdit.java) |
 | 接入其他模组的方块或设备 | [ContentSemanticsProvider](src/main/java/club/heiqi/qz_architect/core/content/ContentSemanticsProvider.java) · [ContentSemantics](src/main/java/club/heiqi/qz_architect/core/content/ContentSemantics.java) |
 
 ## 构建和引用
